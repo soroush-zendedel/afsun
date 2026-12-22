@@ -23,6 +23,7 @@ impl TestService {
     fn command(&self, args: &str) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_afsun"));
         c.args(args.split_whitespace())
+            .env_remove("SUDO_UID")
             .env("AFSUN_CONFIG", self.dir.join("config.toml"))
             .env("XDG_RUNTIME_DIR", &self.dir)
             .env("XDG_CONFIG_HOME", &self.dir)

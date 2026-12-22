@@ -38,7 +38,14 @@ pub fn home() -> Result<PathBuf> {
 }
 fn path() -> Result<PathBuf> {
     if let Some(p) = env::var_os("AFSUN_CONFIG") {
-        return Ok(p.into());
+        let path = PathBuf::from(p);
+        if path.is_file() || env::var_os("SUDO_UID").is_none() {
+            return Ok(path);
+        }
+        eprintln!(
+            "AFSUN_CONFIG={} is missing under sudo. Using the invoking user's standard config location.",
+            path.display()
+        );
     }
     let base = if let Ok(uid) = env::var("SUDO_UID") {
         let accounts = fs::read_to_string("/etc/passwd")?;
