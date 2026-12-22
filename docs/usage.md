@@ -286,8 +286,9 @@ mouse launch. A zero window disables rejection. The standard and high
 resolution streams each reject direction changes strictly inside the
 window since their own last accepted event. Same-direction events pass.
 
-Remote rotation uses its own profile setting dial_reversal_ms, initially
-zero. Set `afsun dial-ms 10` for a simple window. For experimental direction
+Remote rotation has its own profile setting dial_reversal_ms, defaulting
+to 10 ms for new configurations. Change the active mode profile with
+`afsun dial-ms 15`, or disable the filter with `afsun dial-ms 0`. For experimental direction
 locking try `afsun dial-ms 100` then `afsun dial-confirmations 5`. After
 an idle gap of 100 ms the first report selects direction. Otherwise five
 consecutive opposite reports are needed to reverse. Reset confirmations

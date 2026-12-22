@@ -90,8 +90,8 @@ fn custom_center_and_group_changes_leave_scroll_active() {
     assert_eq!(e.press("DIAL_PRESS", 0).unwrap(), [Key(K::KEY_ENTER, true)]);
     assert_eq!(e.up("DIAL_PRESS"), [Key(K::KEY_ENTER, false)]);
     e.select("group", "next").unwrap();
-    assert_eq!(e.press("+", 1).unwrap(), [Scroll(0, -1)]);
-    assert_eq!(e.press("-", 2).unwrap(), [Scroll(0, 1)]);
+    assert_eq!(e.press("+", 10_000).unwrap(), [Scroll(0, -1)]);
+    assert_eq!(e.press("-", 20_000).unwrap(), [Scroll(0, 1)]);
 }
 #[test]
 fn invalid_actions_selections_versions_and_duplicate_names_fail() {
@@ -169,4 +169,11 @@ fn default_filter_replays_two_mosart_runs() {
         }
     }
     assert_eq!((kept, rejected), (301, 6));
+}
+
+#[test]
+fn dial_reversal_defaults_to_ten_milliseconds_when_omitted() {
+    let text = DEFAULT.replace("dial_reversal_ms = 10\n", "");
+    let cfg = Config::parse(&text).unwrap();
+    assert_eq!(cfg.profiles[0].dial_reversal_ms, 10);
 }

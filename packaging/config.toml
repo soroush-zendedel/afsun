@@ -8,7 +8,7 @@ name = "personal"
 group = "drawing"
 mode = "zoom"
 center = "dial.next_mode"
-dial_reversal_ms = 0
+dial_reversal_ms = 10
 
 [[profiles.groups]]
 name = "drawing"

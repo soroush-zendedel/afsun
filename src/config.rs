@@ -37,7 +37,7 @@ pub struct Profile {
     pub mode: String,
     #[serde(default = "cycle")]
     pub center: String,
-    #[serde(default)]
+    #[serde(default = "window")]
     pub dial_reversal_ms: u32,
     #[serde(default)]
     pub dial_confirmations: u16,
