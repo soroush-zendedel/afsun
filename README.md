@@ -5,15 +5,56 @@
 **Executable:** `afsun`  
 **Repository:** `soroush-zendedel/afsun`  
 **Platform:** Linux  
-**Preferred Language:** Rust  
-**Alternative Language:** Modern C++  
+**Language:** Rust (edition 2024)<br>
 **Architecture:** Native Linux Userspace  
 **Distribution:** Standalone Executable  
 **Initial Hardware:** XP-Pen Wireless Shortcut Remote  
-**Document Version:** 1.0  
+**Document Version:** 1.1<br>
 **Target Initial Release:** v0.1.0
 
 ---
+
+## Current status and setup
+
+This checkout is in hardware discovery. The numbered sections below describe
+the product specification. The Rust diagnostic supports `discover` and
+`monitor`. Debug and release builds passed, and USB discovery found the
+remote. The daemon, TUI, persistent profiles and Rust remapping engine
+are planned.
+
+- [Rust decision and build checks](docs/architecture/0001-rust.md)
+- [USB identity, interfaces and descriptors](docs/hardware/initial-investigation.md)
+- [Button map, dial experiments and mouse wheel tests](docs/hardware/control-discovery.md)
+
+### Install Rust on Linux
+
+Run the [official rustup installer](https://rust-lang.org/tools/install/) as
+your regular development user, without sudo. The [minimal profile](https://rust-lang.github.io/rustup/concepts/profiles.html)
+plus rustfmt and Clippy skips the local documentation download. The installer
+sets up a per-user toolchain and may update shell startup files.
+
+```sh
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --component rustfmt --component clippy
+. "$HOME/.cargo/env"
+rustc --version
+cargo --version
+```
+
+From the repository root, run the following without hardware access.
+The initial Cargo build needs registry access unless dependencies are cached.
+
+```sh
+python3 -B -m unittest discover -s tests
+cargo build --locked
+cargo test --locked
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo build --release --locked
+```
+
+Use the same account for Cargo and Codex. Load `$HOME/.cargo/env` in
+pre-existing shells if Cargo is missing from PATH. Only individual hardware
+diagnostics may require elevated access.
 
 # 1. Project Vision
 
@@ -23,7 +64,7 @@ Its initial hardware target is the wireless shortcut remote supplied with my XP-
 
 The remote is expected to be an XP-Pen ACK05, but its exact hardware identity, protocol, and supported capabilities must be verified directly against the connected device.
 
-Linux already recognizes the remote as an input device, apparently as a mouse.
+Linux exposes the USB remote through keyboard, mouse and digitizer interfaces. Observed button and dial actions use keyboard reports.
 
 The objective is to transform this physical remote into a fully programmable virtual keyboard and mouse using the native Linux input subsystem, without requiring the proprietary XP-Pen software.
 
@@ -204,9 +245,9 @@ The previous requirement to implement Afsun in Go has been removed.
 
 Language selection must be based on technical suitability for a native Linux hardware service.
 
-## 4.1 Preferred Language: Rust
+## 4.1 Selected Language: Rust
 
-Rust is the preferred production implementation language.
+The project selected stable Rust in [ADR 0001](docs/architecture/0001-rust.md).
 
 Reasons include:
 
@@ -332,12 +373,12 @@ Expected remote characteristics:
 - Wired and wireless connection capabilities.
 - Possible hardware-managed operating modes.
 
-An externally reported USB identifier for the ACK05 is:
+The connected USB remote reported the following identifier:
 
     Vendor ID:  28bd
     Product ID: 0202
 
-These identifiers must be treated as research leads rather than confirmed properties of the owner's device.
+The ID alone does not establish full ACK05 compatibility or wireless behavior.
 
 The supplied screenshot of the official XP-Pen application is a functional reference for understanding:
 
@@ -955,7 +996,17 @@ The user must be able to:
 
 ## 15.2 Center-Button Behavior
 
-The physical center button should be capable of switching between dial modes if independently accessible.
+When the hardware exposes an independent center press, its default binding is
+`dial.next_mode`. Each physical press advances once through the configured
+dial modes in order, wrapping from the last to the first. Holding the button
+or releasing it must not advance again. With a single mode, rotation stays
+in that mode. Cycling leaves the active button group and all ten keys unchanged.
+
+The center binding belongs to the profile's dial settings and applies across
+all dial modes and button groups. An explicit binding replaces the default.
+For example, binding the center to `Enter` sends Enter while rotation keeps
+its current scroll or zoom actions. Only an explicit switching action changes
+the corresponding mode, group, or profile.
 
 Example cycle:
 
@@ -997,7 +1048,14 @@ Where meaningful and experimentally supported, implement:
 
 Ensure that high-speed rotation does not silently lose events or produce unbounded output bursts.
 
-Document the exact event processing behavior.
+Apply dial direction correction before dispatching the active mode's actions.
+The USB remote currently emits zoom shortcuts. Its high-speed reversal
+filter is experimental. Keep its tuning independent of ordinary mouse wheels.
+
+For supported mouse wheels, the diagnostic defaults to a 10 ms reversal
+window. The user can increase it or set it to zero. See the
+[wheel correction procedure](docs/hardware/control-discovery.md#experimental-mouse-wheel-correction)
+for the current command-line option and limitations.
 
 ---
 
@@ -1395,9 +1453,9 @@ The following is conceptual and must be refined during implementation.
     K8 = "End"
     K9 = "Ctrl+A"
     K10 = "group.next"
-    DIAL_PRESS = "dial.next_mode"
 
     [profiles.personal.dial]
+    DIAL_PRESS = "dial.next_mode"  # Default when omitted. Set to "Enter" for a key press.
     modes = [
         "navigation",
         "scroll",
@@ -1545,7 +1603,7 @@ Hardware diagnostics must coordinate with an active remapping service rather tha
 
 The interactive TUI must be implemented after the native input engine has been experimentally validated.
 
-If Rust is selected, prefer Ratatui and Crossterm.
+For the Rust TUI, prefer Ratatui and Crossterm.
 
 If C++ is selected, evaluate FTXUI.
 

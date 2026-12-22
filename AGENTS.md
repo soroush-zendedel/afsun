@@ -2,13 +2,13 @@
 
 ## Project Structure & Module Organization
 
-Afsun is a native Linux input remapping engine. This checkout currently contains only `README.md`, the project specification; source code, tests, and build configuration are not yet present.
+Afsun is a native Linux input remapping engine. The README specifies the target product. The current checkout contains a Rust discovery and monitoring diagnostic in `src/main.rs`, temporary Python tools, offline tests and hardware evidence.
 
 Follow the README’s proposed Rust layout as implementation develops: `src/hardware/` for discovery and device decoding, `src/engine/` for remapping, `src/output/uinput/` for virtual input, and separate configuration, daemon, IPC, CLI, and TUI modules. Place fixtures and integration tests under `tests/`, investigation notes under `docs/hardware/`, and deployment files under `packaging/`. Create modules only when needed.
 
 ## Build, Test, and Development Commands
 
-Rust with Cargo is preferred; document the language decision before establishing the implementation. Once `Cargo.toml` exists, use:
+Stable Rust and Cargo are selected in `docs/architecture/0001-rust.md`. Follow the README setup as the regular user. Run `python3 -B -m unittest discover -s tests` for offline tool checks. For Rust use:
 
 - `cargo build`: compile a development executable.
 - `cargo build --release`: build the optimized executable.
@@ -16,7 +16,7 @@ Rust with Cargo is preferred; document the language decision before establishing
 - `cargo fmt --check`: verify Rust formatting.
 - `cargo clippy`: check code for common mistakes.
 
-These commands are planned, not currently runnable. The README also proposes Makefile wrappers; do not assume they exist.
+Keep Cargo.lock in version control. Use `--frozen` for offline Cargo builds with cached dependencies. No Makefile wrappers exist.
 
 ## Coding Style & Naming Conventions
 
@@ -32,8 +32,15 @@ Report automated and physical hardware validation separately. Do not claim ACK05
 
 ## Commit & Pull Request Guidelines
 
-No usable Git history is available to establish an existing message convention. Write concise, imperative commit subjects and keep changes focused. PR descriptions should explain behavior, validation commands and results, hardware evidence where relevant, and remaining limitations. Link relevant issues when available.
+Write concise, imperative commit subjects and keep changes focused. PR descriptions should explain behavior, validation commands and results, hardware evidence where relevant, and remaining limitations. Link relevant issues when available.
 
 ## Hardware Safety
 
 Use least-privilege device access. Never capture unrelated keyboard input or silently change permissions, driver bindings, or persistent hardware state. Explain privileged operations and request approval before performing them. Preserve tablet, stylus, mouse, and keyboard operation.
+
+Keep button groups and dial modes independent. The default center action cycles
+dial modes once per press when detectable. An explicit assignment replaces it.
+Do not infer center presses from neutral reports alone. The mouse wheel window
+defaults to 10 ms in the Python tool. Test dial filtering separately. Treat
+`--live` as a privileged physical test that temporarily grabs and re-emits
+mouse input. Keep diagnostic logs outside the repository.

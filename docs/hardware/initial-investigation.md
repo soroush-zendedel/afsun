@@ -47,13 +47,12 @@ usb-1 bf02c04df6f2f40910db38cb91da5666650f6e269d69ed844c967e3eb85f61fe
 usb-2 e0e38409b97c7333222f8e33bb0b21a83f126ff7b62d0a439281a150cb8cb17b
 ```
 
-## Permissions and current blocker
+## Permissions during discovery
 
 Event nodes are `root:input` mode 0660; hidraw and uinput nodes are `root:root`
-mode 0600. The current user is not in the input group. `sudo -n true` reports
-that a password is required. The owner authorized read-only elevated inspection,
-but this agent session cannot authenticate it. No permissions, drivers, services,
-or persistent hardware settings were changed.
+mode 0600. The regular development account needs elevation for some device reads.
+Discovery through sysfs works without elevation. Later tests used temporary
+evdev grabs for the remote. No persistent permissions or bindings changed.
 
 ## External research
 
@@ -69,33 +68,29 @@ No third-party implementation code has been incorporated.
 
 ## Backend decision and physical validation
 
-Backend selection remains open. Compare all evdev interfaces and hidraw reports
-for every physical control before deciding whether evdev alone is sufficient.
-If controls are missing, document that evidence before proposing a vendor mode.
-Bluetooth, wireless receiver transport, input suppression, uinput injection,
-terminal/console/SSH behavior, and reconnect handling have not been tested.
+The USB tests identified ten distinct shortcut reports and both dial signs.
+The owner confirmed row order. Neutral reports alone cannot distinguish the
+center button from ordinary releases. Keep hidraw for report comparisons and
+evdev for Linux input events and temporary grabs. The production backend
+remains open. Wireless remote transports, center detection, reconnect recovery,
+live mouse forwarding and console behavior still need physical validation.
 
-Follow [control-discovery.md](control-discovery.md) for the next physical test.
+The HP 8711 host uses an Intel Comet Lake xHCI controller (`8086:06ed`).
+The remote, HP mouse and MOSART receiver were directly connected. No controller
+error appeared in the inspected boot log. The owner also saw poor HP wheel
+behavior on Android, while the MOSART mouse worked well there. The Ubuntu
+MOSART capture contained reversals in both hidraw and evdev. These observations
+cannot identify a faulty component or establish an operating-system cause.
 
-## Validation and outstanding work
+See [control discovery](control-discovery.md) for measurements and test procedures.
 
-- `python3 -m unittest discover -s tests -v`: three offline tests passed for
-  event record parsing (including negative values and truncation), exact USB
-  identity filtering, and rejection of ordinary files as input nodes.
-- `python3 tools/capture-controls.py`: found exactly the six remote nodes in
-  the table without opening them.
-- `--seconds 0`: rejected before opening devices. `--seconds 1` as the normal
-  user failed with permission denied on hidraw3, as expected. No input captured.
-- `git diff --check`: passed.
-- Rust bootstrap: the 21 MB rustup installer downloaded less than half after
-  several minutes. A second bounded request timed out after 30 seconds. The
-  installer was stopped; no Rust toolchain or shell changes were installed.
-  Temporary download files remain only under `/tmp`.
-- Rust source and Cargo manifest are unbuilt. Cargo.lock, cargo test, rustfmt,
-  clippy, and release build validation are pending toolchain availability.
-  The evdev 0.13.2 API was checked against its downloaded source, which does not
-  substitute for compiler verification.
+## Validation
 
-Next: run the temporary read-only Python capture with sudo locally, operate the
-controls in the documented order, and analyze the resulting log before selecting
-a backend. Resolve Rust installation and validate the Rust diagnostic separately.
+- Discovery located six remote nodes. Invalid durations were rejected.
+- The Python suite passed 24 offline tests. Hardware evidence is separate.
+- The developer installed Rust and Cargo 1.100.1 after the original timeout.
+  Cargo registry TLS failed during initial resolution. The dependencies were
+  downloaded over HTTPS with curl and verified against crates.io index checksums.
+  Cargo.lock was generated. Debug and release builds, two Rust tests, rustfmt
+  and strict Clippy checks passed offline. The release binary discovered the
+  six remote nodes as the ordinary user without reading events.
