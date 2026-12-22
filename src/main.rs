@@ -1,111 +1,10 @@
+use afsun::hardware::{discover, open_remote};
 use std::env;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read};
-use std::os::fd::{AsRawFd, OwnedFd};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::io;
 use std::time::{Duration, Instant};
-
-use evdev::raw_stream::RawDevice;
-
-// Discovery and descriptor checks never open unrelated input devices.
-fn is_remote(path: &Path) -> bool {
-    let Ok(path) = path.canonicalize() else {
-        return false;
-    };
-    path.ancestors().any(|ancestor| {
-        fs::read_to_string(ancestor.join("uevent"))
-            .map(|s| {
-                s.lines()
-                    .any(|line| line.eq_ignore_ascii_case("HID_ID=0003:000028BD:00000202"))
-            })
-            .unwrap_or(false)
-    })
-}
-
-fn discover() -> io::Result<Vec<PathBuf>> {
-    let mut nodes = Vec::new();
-    for (class, prefix, directory) in [
-        ("/sys/class/input", "event", "/dev/input"),
-        ("/sys/class/hidraw", "hidraw", "/dev"),
-    ] {
-        for entry in fs::read_dir(class)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            if name.to_string_lossy().starts_with(prefix) && is_remote(&entry.path()) {
-                nodes.push(Path::new(directory).join(name));
-            }
-        }
-    }
-    nodes.sort();
-    Ok(nodes)
-}
-
-enum Reader {
-    Events(RawDevice),
-    Reports(File),
-}
-
-impl Reader {
-    fn fd(&self) -> i32 {
-        match self {
-            Self::Events(device) => device.as_raw_fd(),
-            Self::Reports(file) => file.as_raw_fd(),
-        }
-    }
-
-    fn print_ready(&mut self, path: &Path, elapsed: Duration) -> io::Result<()> {
-        match self {
-            Self::Events(device) => {
-                for event in device.fetch_events()? {
-                    println!("{:.3} {} {event:?}", elapsed.as_secs_f64(), path.display());
-                }
-            }
-            Self::Reports(file) => {
-                let mut buffer = [0; 4096];
-                let size = file.read(&mut buffer)?;
-                if size == 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "device disconnected",
-                    ));
-                }
-                let hex = buffer[..size]
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                println!("{:.3} {} {hex}", elapsed.as_secs_f64(), path.display());
-            }
-        }
-        Ok(())
-    }
-}
-
-fn open_remote(path: &Path) -> io::Result<Reader> {
-    // Read-only, nonblocking: never grab, write reports, or change device state.
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)?;
-    let id = file.metadata()?.rdev();
-    let sysfs = PathBuf::from(format!(
-        "/sys/dev/char/{}:{}",
-        libc::major(id),
-        libc::minor(id)
-    ));
-    if !is_remote(&sysfs) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "opened device is not USB 28bd:0202",
-        ));
-    }
-    if path.starts_with("/dev/input") {
-        Ok(Reader::Events(RawDevice::from_fd(OwnedFd::from(file))?))
-    } else {
-        Ok(Reader::Reports(file))
-    }
-}
+mod cli;
+mod daemon;
+mod wheel;
 
 fn parse_seconds(value: &str) -> Result<u64, &'static str> {
     match value.parse::<u64>() {
@@ -116,7 +15,13 @@ fn parse_seconds(value: &str) -> Result<u64, &'static str> {
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = env::args().skip(1).collect();
-    if args.is_empty() || args == ["--help"] {
+    if !matches!(
+        args.first().map(String::as_str),
+        Some("discover" | "monitor")
+    ) {
+        return cli::run(&args);
+    }
+    if args == ["monitor", "--help"] {
         println!(
             "afsun discover\nafsun monitor SECONDS\n\nRead-only USB 28bd:0202 diagnostics. Monitor reads all matching evdev and hidraw nodes.\nNo grabbing or output: existing shortcuts still reach applications. Maximum 600 seconds."
         );
@@ -210,7 +115,11 @@ mod tests {
 
     #[test]
     fn unrelated_sysfs_path_is_rejected() {
-        assert!(!is_remote(Path::new("/sys/devices/virtual")));
-        assert!(!is_remote(Path::new("/does-not-exist")));
+        assert!(!afsun::hardware::is_remote(std::path::Path::new(
+            "/sys/devices/virtual"
+        )));
+        assert!(!afsun::hardware::is_remote(std::path::Path::new(
+            "/does-not-exist"
+        )));
     }
 }
