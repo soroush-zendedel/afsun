@@ -412,7 +412,7 @@ pub fn start(option: Option<&str>) -> Result<()> {
         .args(option)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     // SAFETY: setsid is async-signal-safe and the child has no controlling terminal afterward.
     unsafe {
         cmd.pre_exec(|| {
@@ -425,8 +425,14 @@ pub fn start(option: Option<&str>) -> Result<()> {
     }
     let mut child = cmd.spawn()?;
     for _ in 0..60 {
-        if child.try_wait()?.is_some() {
-            return Err("startup failed; check afsun doctor or run afsun daemon in the foreground for details".into());
+        if let Some(status) = child.try_wait()? {
+            let detail = child
+                .wait_with_output()
+                .ok()
+                .map(|output| String::from_utf8_lossy(&output.stderr).trim().to_string())
+                .filter(|text| !text.is_empty())
+                .unwrap_or_else(|| format!("daemon exited during startup ({status})"));
+            return Err(detail.into());
         }
         if let Ok(status) = client("status") {
             println!("{status}");

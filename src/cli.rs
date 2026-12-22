@@ -40,11 +40,27 @@ fn path() -> Result<PathBuf> {
     if let Some(p) = env::var_os("AFSUN_CONFIG") {
         return Ok(p.into());
     }
-    Ok(env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or(home()?.join(".config"))
-        .join("afsun/config.toml"))
+    let base = if let Ok(uid) = env::var("SUDO_UID") {
+        let accounts = fs::read_to_string("/etc/passwd")?;
+        PathBuf::from(
+            accounts
+                .lines()
+                .find_map(|line| {
+                    let f: Vec<_> = line.split(':').collect();
+                    (f.get(2) == Some(&uid.as_str()))
+                        .then(|| f.get(5).copied())
+                        .flatten()
+                })
+                .ok_or("cannot find invoking user's home; set AFSUN_CONFIG")?,
+        )
+    } else {
+        env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .unwrap_or(home()?.join(".config"))
+    };
+    Ok(base.join("afsun/config.toml"))
 }
+
 fn tui() -> Result<()> {
     let mut message = String::new();
     loop {
@@ -99,26 +115,7 @@ pub fn run(args: &[String]) -> Result<()> {
         ["test"] => crate::control_test::run()?,
         ["check", "--replay", log] => crate::check::replay(Config::load(&path()?)?, log)?,
         ["check"] | ["check", "hp" | "mosart"] => {
-            let config = if env::var_os("AFSUN_CONFIG").is_none()
-                && let Ok(uid) = env::var("SUDO_UID")
-            {
-                // sudo resets HOME. Resolve the original account for the preview only.
-                let accounts = fs::read_to_string("/etc/passwd")?;
-                let dir = accounts
-                    .lines()
-                    .find_map(|line| {
-                        let fields: Vec<_> = line.split(':').collect();
-                        if fields.get(2) == Some(&uid.as_str()) {
-                            fields.get(5).copied()
-                        } else {
-                            None
-                        }
-                    })
-                    .ok_or("cannot find original account; set AFSUN_CONFIG")?;
-                PathBuf::from(dir).join(".config/afsun/config.toml")
-            } else {
-                path()?
-            };
+            let config = path()?;
             let cfg = Config::load(&config)?;
             println!("Previewing {}", config.display());
             crate::check::run(cfg, parts.get(1).copied())?;
