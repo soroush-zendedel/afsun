@@ -127,6 +127,14 @@ pub fn raw_node(hid: &Path) -> AppResult<PathBuf> {
     Ok(Path::new("/dev").join(entries[0].file_name()))
 }
 
+fn require_idle(keys: &RawDevice) -> AppResult<()> {
+    let held: Vec<_> = keys.get_key_state()?.iter().collect();
+    if !held.is_empty() {
+        return Err(format!("remote still reports {held:?} held. Release the controls or reconnect the remote, then retry.").into());
+    }
+    Ok(())
+}
+
 pub struct Remote {
     _grab: RawDevice,
     raw: File,
@@ -180,10 +188,9 @@ impl Remote {
             return Err("unexpected remote node".into());
         }
         let raw_path = raw_node(&hid)?;
+        require_idle(&keys)?;
         keys.grab()?;
-        if keys.get_key_state()?.iter().next().is_some() {
-            return Err("release remote buttons before connecting".into());
-        }
+        require_idle(&keys)?;
         let Reader::Reports(raw) = open_remote(&raw_path)? else {
             unreachable!()
         };

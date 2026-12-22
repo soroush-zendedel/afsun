@@ -10,7 +10,9 @@ use std::{
     path::PathBuf,
 };
 const HELP: &str = r#"afsun • Linux input remapper
-  test                            isolated remote check, Enter advances, q exits
+  test                            raw remote test, Enter advances, q exits
+  check [mosart|hp]               preview saved bindings and filtering, Enter exits
+  check --replay LOG              preview a saved raw dial trace offline
   inspect | doctor                 verify interface or check current access
   discover | monitor SECONDS       USB remote diagnostics (shortcuts stay active)
   init | validate                  create or check the user TOML configuration
@@ -95,6 +97,33 @@ pub fn run(args: &[String]) -> Result<()> {
         [] | ["--help" | "-h" | "help"] => println!("{HELP}"),
         ["--version"] => println!("afsun {}", env!("CARGO_PKG_VERSION")),
         ["test"] => crate::control_test::run()?,
+        ["check", "--replay", log] => crate::check::replay(Config::load(&path()?)?, log)?,
+        ["check"] | ["check", "hp" | "mosart"] => {
+            let config = if env::var_os("AFSUN_CONFIG").is_none()
+                && let Ok(uid) = env::var("SUDO_UID")
+            {
+                // sudo resets HOME. Resolve the original account for the preview only.
+                let accounts = fs::read_to_string("/etc/passwd")?;
+                let dir = accounts
+                    .lines()
+                    .find_map(|line| {
+                        let fields: Vec<_> = line.split(':').collect();
+                        if fields.get(2) == Some(&uid.as_str()) {
+                            fields.get(5).copied()
+                        } else {
+                            None
+                        }
+                    })
+                    .ok_or("cannot find original account; set AFSUN_CONFIG")?;
+                PathBuf::from(dir).join(".config/afsun/config.toml")
+            } else {
+                path()?
+            };
+            let cfg = Config::load(&config)?;
+            println!("Previewing {}", config.display());
+            crate::check::run(cfg, parts.get(1).copied())?;
+        }
+        ["check", ..] => return Err("usage: afsun check [mosart|hp]".into()),
         ["doctor"] => {
             let nodes = afsun::hardware::remote_nodes()?;
             if nodes.len() != 1 {

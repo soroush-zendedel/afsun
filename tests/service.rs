@@ -168,3 +168,19 @@ fn command_bindings_and_private_history_with_configurable_tail() {
         );
     }
 }
+
+#[test]
+fn check_replays_saved_window_and_resets_each_phase_without_logging() {
+    let dir = std::env::temp_dir().join(format!("afsun-replay-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let s = TestService { dir, child: None };
+    let mut cfg = afsun::config::Config::parse(afsun::config::DEFAULT).unwrap();
+    cfg.profiles[0].dial_reversal_ms = 10;
+    cfg.save(&s.dir.join("config.toml")).unwrap();
+    let trace = s.dir.join("trace.log");
+    fs::write(&trace,"trace phase=+ read_us=100 /dev/hidraw3 report=0601570000000000\ntrace phase=+ read_us=8100 /dev/hidraw3 report=0601560000000000\ntrace phase=- read_us=9100 /dev/hidraw3 report=0601560000000000\n").unwrap();
+    let output = s.ok(&format!("check --replay {}", trace.display()));
+    assert_eq!(output.matches("FILTERED").count(), 1);
+    assert_eq!(output.matches("ACCEPTED").count(), 2);
+    assert!(s.ok("--log").is_empty());
+}

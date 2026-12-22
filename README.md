@@ -23,7 +23,8 @@ The numbered sections below are the wider specification. See the
 [operator guide](docs/usage.md) for implemented commands, device access and
 known limits. The physical dial center remains unresolved.
 
-For a physical check, see [the guided input-only test](docs/usage.md#test-the-physical-buttons-and-dial).
+Use [`afsun check`](docs/usage.md#preview-configured-controls) for a physical preview with saved bindings and filters.
+For raw reports, see [the guided input-only test](docs/usage.md#test-the-physical-buttons-and-dial).
 It isolates the USB remote and prints reports without executing shortcuts.
 
 Try the software without devices from the repository root. Run `init` only

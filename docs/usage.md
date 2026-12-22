@@ -155,6 +155,42 @@ History lives in `$XDG_STATE_HOME/afsun/history/` (default
 one previous file retained. History includes shortcut names but omits
 script bodies and program output.
 
+## Preview configured controls
+
+Use `afsun check` to try physical remote buttons and dial movements with
+the saved configuration. Stop the live daemon first. It uses the same
+verified keyboard grab, raw decoder, bindings and direction filters as
+the live daemon. It needs read access to that event node and its hidraw
+sibling. It does not open uinput, execute commands, append history or save
+changes. A button bound to switch a profile, group or mode changes only
+the current preview. Unsaved daemon selections are not loaded.
+
+Wait for READY, press buttons and turn the dial in any order, then press
+Enter on your regular keyboard to finish. A dial row shows the raw sign,
+time since the previous raw turn report, decision and proposed action.
+The simple filter compares to the last **accepted** turn. At 10 ms,
+a reversal 8 ms later is discarded. A reversal exactly 10 ms later passes.
+Button presses and same-direction turns are immediate. Neutral reports
+do not establish that the center button was pressed.
+
+Optional `afsun check mosart` and `afsun check hp` display the selected
+mouse's standard vertical wheel stream using wheel_reversal_ms. The
+desktop still receives the original mouse events. These previews work
+without grabbing the mouse or forwarding input. Stop any running wheel
+proxy before checking. Avoid sensitive applications.
+
+If access requires elevation, use a trusted installation and run only
+the preview, for example `sudo "$HOME/.local/bin/afsun" check`. Under
+sudo the preview looks up the invoking local user's default config.
+For another path use `sudo AFSUN_CONFIG="$HOME/path/to/config.toml" "$HOME/.local/bin/afsun" check`.
+Check the printed path and active settings before testing. If startup reports
+a held key, release all buttons. Reconnect the remote if the report persists.
+
+For an offline preview use `afsun check --replay /tmp/afsun-dial-fast.log`
+with a saved trace from `tools/capture-controls.py --dial-test`. The replay
+uses raw report timestamps, starts each direction phase from the saved
+configuration and ignores duplicate evdev records. No sudo is needed.
+
 ## Test the physical buttons and dial
 
 Use `afsun test` in a terminal with read access to all three evdev and

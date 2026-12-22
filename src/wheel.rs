@@ -10,7 +10,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-fn open(model: &str) -> Result<RawDevice> {
+pub(crate) fn open(model: &str) -> Result<RawDevice> {
     let (vendor, product) = match model {
         "hp" => ("03f0", "094a"),
         "mosart" => ("062a", "4101"),
@@ -62,6 +62,14 @@ fn open(model: &str) -> Result<RawDevice> {
     Ok(d)
 }
 
+#[derive(Default)]
+pub(crate) struct WheelFilters([Filter; 2]);
+impl WheelFilters {
+    pub fn accept(&mut self, code: u16, value: i32, us: u64, window: u32) -> bool {
+        !matches!(code, 8 | 11) || self.0[usize::from(code == 11)].accept(us, value > 0, window)
+    }
+}
+
 pub fn run(model: &str, ms: u32) -> Result<()> {
     let mut d = open(model)?;
     let mut out = VirtualDevice::builder()?
@@ -76,7 +84,7 @@ pub fn run(model: &str, ms: u32) -> Result<()> {
     if d.get_key_state()?.iter().next().is_some() {
         return Err("release mouse buttons before startup".into());
     }
-    let mut filters = [Filter::default(), Filter::default()];
+    let mut filters = WheelFilters::default();
     let mut frame: Vec<InputEvent> = vec![];
     eprintln!("Filtering {model} wheel at {ms} ms. Ctrl-C stops.");
     while !daemon::stopping() {
@@ -116,13 +124,12 @@ pub fn run(model: &str, ms: u32) -> Result<()> {
                 }
                 EventType::RELATIVE => {
                     let code = ev.code();
-                    if (code == 8 || code == 11)
-                        && !filters[usize::from(code == 11)].accept(
-                            ev.timestamp().duration_since(start)?.as_micros() as u64,
-                            ev.value() > 0,
-                            ms,
-                        )
-                    {
+                    if !filters.accept(
+                        code,
+                        ev.value(),
+                        ev.timestamp().duration_since(start)?.as_micros() as u64,
+                        ms,
+                    ) {
                         continue;
                     }
                     frame.push(ev)
