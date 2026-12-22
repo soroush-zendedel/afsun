@@ -262,3 +262,49 @@ impl Decoder {
         Ok(changes)
     }
 }
+
+/// Keep every grab alive together. A failed check drops all open descriptors.
+pub fn test_interfaces() -> AppResult<Vec<(PathBuf, Reader)>> {
+    let nodes = remote_nodes()?;
+    let [(_, hid)] = nodes.as_slice() else {
+        return Err("connect exactly one supported USB remote".into());
+    };
+    let usb = hid.ancestors().nth(2).ok_or("missing USB parent")?;
+    let mut readers = Vec::new();
+    let mut events = 0;
+    let mut reports = 0;
+    for path in discover()? {
+        let reader = open_remote(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let actual = match &reader {
+            Reader::Events(d) => {
+                events += 1;
+                sys_path(d)?
+            }
+            Reader::Reports(f) => {
+                reports += 1;
+                sys_path(f)?
+            }
+        };
+        if !actual.starts_with(usb) {
+            return Err("multiple or changed USB remotes".into());
+        }
+        readers.push((path, reader));
+    }
+    if (events, reports) != (3, 3) {
+        return Err("expected three evdev and three raw nodes on the verified remote".into());
+    }
+    for (path, reader) in &mut readers {
+        if let Reader::Events(d) = reader {
+            d.grab().map_err(|e| {
+                format!(
+                    "cannot grab {}: {e}. Stop any live remapper first.",
+                    path.display()
+                )
+            })?;
+            if d.get_key_state()?.iter().next().is_some() {
+                return Err("release all remote buttons before testing".into());
+            }
+        }
+    }
+    Ok(readers)
+}

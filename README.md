@@ -23,6 +23,9 @@ The numbered sections below are the wider specification. See the
 [operator guide](docs/usage.md) for implemented commands, device access and
 known limits. The physical dial center remains unresolved.
 
+For a physical check, see [the guided input-only test](docs/usage.md#test-the-physical-buttons-and-dial).
+It isolates the USB remote and prints reports without executing shortcuts.
+
 Try the software without devices from the repository root. Run `init` only
 once. The simulator uses the same profile file as the live daemon.
 
@@ -1530,7 +1533,7 @@ Provide useful help messages, meaningful exit codes, shell completions, and mach
 
 ## 23.3 Binding Commands
 
-    afsun bind K1 "Ctrl+C"
+    afsun bind K1 "F13"
     afsun bind K2 "Escape"
     afsun bind K3 "Mouse.LeftClick"
     afsun bind DIAL_PRESS "dial.next_mode"

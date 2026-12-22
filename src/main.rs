@@ -3,6 +3,7 @@ use std::env;
 use std::io;
 use std::time::{Duration, Instant};
 mod cli;
+mod control_test;
 mod daemon;
 mod wheel;
 

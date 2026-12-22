@@ -10,6 +10,7 @@ use std::{
     path::PathBuf,
 };
 const HELP: &str = r#"afsun • Linux input remapper
+  test                            isolated remote check, Enter advances, q exits
   inspect | doctor                 verify interface or check current access
   discover | monitor SECONDS       USB remote diagnostics (shortcuts stay active)
   init | validate                  create or check the user TOML configuration
@@ -18,7 +19,7 @@ const HELP: &str = r#"afsun • Linux input remapper
   status | show | save | reload | stop | tui
   profile|group|dial list | next | previous | activate NAME | create NAME
   profile|group|dial rename OLD NEW | delete NAME
-  bind K1..K10|DIAL_PRESS|+|- ACTION    e.g. bind K1 Ctrl+Z
+  bind K1..K10|DIAL_PRESS|+|- ACTION    e.g. bind K1 F13
   unbind CONTROL | dial-ms MS | dial-confirmations COUNT | wheel-ms MS
   tap|press|release CONTROL        simulated daemon only
   disconnect                       simulate release and reset
@@ -61,7 +62,7 @@ fn tui() -> Result<()> {
             mode.clockwise, mode.counterclockwise, p.center
         );
         println!("[p] next profile   [g] next group   [d] next dial   [s] save   [q] quit");
-        println!("Or enter a command such as bind K1 Ctrl+Z, dial create brush, reload\n{message}");
+        println!("Or enter a command such as bind K1 F13, dial create brush, reload\n{message}");
         print!("afsun > ");
         io::stdout().flush()?;
         let mut s = String::new();
@@ -89,6 +90,7 @@ pub fn run(args: &[String]) -> Result<()> {
     match parts.as_slice() {
         [] | ["--help" | "-h" | "help"] => println!("{HELP}"),
         ["--version"] => println!("afsun {}", env!("CARGO_PKG_VERSION")),
+        ["test"] => crate::control_test::run()?,
         ["doctor"] => {
             let nodes = afsun::hardware::remote_nodes()?;
             if nodes.len() != 1 {

@@ -12,7 +12,7 @@ dial_reversal_ms = 0
 [[profiles.groups]]
 name = "drawing"
 [profiles.groups.buttons]
-K1 = "Ctrl+Z"
+K1 = "F13"
 K2 = "Shift"
 K3 = "Ctrl+O"
 K4 = "Space"
@@ -20,8 +20,8 @@ K5 = "Ctrl"
 K6 = "Ctrl+N"
 K7 = "Alt"
 K8 = "F5"
-K9 = "Ctrl+Shift+Z"
-K10 = "Ctrl+S"
+K9 = "F14"
+K10 = "F15"
 
 [[profiles.groups]]
 name = "navigation"

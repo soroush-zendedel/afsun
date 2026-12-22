@@ -64,7 +64,7 @@ afsun profile activate work
 afsun group next
 afsun dial activate scroll
 afsun bind DIAL_PRESS Enter
-afsun bind K1 Ctrl+Shift+Z
+afsun bind K1 F13
 afsun bind K2 dial.next_mode
 afsun bind + Mouse.ScrollUp
 afsun bind - Mouse.ScrollDown
@@ -92,8 +92,38 @@ without KEY_ (codes 1–255), chords such as Ctrl+KPPlus, Mouse.LeftClick,
 Mouse.MiddleClick, Mouse.RightClick, Mouse.ScrollUp, Mouse.ScrollDown,
 Mouse.ScrollLeft, Mouse.ScrollRight, disabled, profile.next, profile.previous,
 group.next, group.previous, dial.next_mode and dial.previous_mode.
-A bounded macro such as `macro:Ctrl+C,Tab,Ctrl+V` taps up to 32 simple
+A bounded macro such as `macro:F13,Tab,F14` taps up to 32 simple
 actions in sequence without delays. External programs are not executed.
+
+## Test the physical buttons and dial
+
+Use `afsun test` in a terminal with read access to all three evdev and
+three hidraw nodes of the supported USB remote. Stop any live remapper
+first. This test needs no configuration file, running daemon or uinput
+access. If your account lacks access, run only the test with elevation
+using a trusted binary. For example, from the checkout after a release build:
+
+```sh
+sudo ./target/release/afsun test | tee "$HOME/afsun-controls-test.log"
+```
+
+Wait for READY. The test temporarily grabs the remote's evdev nodes.
+Its factory keyboard reports appear as hex data and control labels. The
+test sends no keys, clicks, scrolls or commands. Other software reading
+hidraw directly can still react. After exit, factory shortcuts resume.
+This is different from the read-only monitor, which leaves shortcuts active.
+
+1. Press and release K1 through K10 individually in any order.
+2. Press and release only the dial center three times without rotating it.
+3. Turn clockwise for five slow steps, then try a quick burst.
+4. Repeat counterclockwise.
+
+Release the remote, pause briefly and press Enter on your regular keyboard
+between stages. Enter after stage four finishes. Type q then Enter to quit
+early. There is no timer. Compare the signed report counts for the two
+rotation stages. A neutral report cannot uniquely identify the center.
+The center stage records all raw reports and non-sync evdev activity to
+help distinguish an independent signal. No physical direction is assumed.
 
 ## Hardware access and live operation
 

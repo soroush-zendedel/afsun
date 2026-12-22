@@ -57,11 +57,11 @@ fn simulated_service_maps_reports_persists_edits_and_rejects_bad_reload() {
     assert!(s.ok("status").contains("simulation"));
     assert!(
         s.ok("report 06 01 1d 00 00 00 00 00")
-            .contains("KEY_Z, true")
+            .contains("KEY_F13, true")
     );
     assert!(
         s.ok("report 06 00 00 00 00 00 00 00")
-            .contains("KEY_LEFTCTRL, false")
+            .contains("KEY_F13, false")
     );
     for _ in 0..2 {
         assert!(

@@ -52,12 +52,15 @@ fn observed_usb_buttons_round_trip_and_neutral_never_press_center() {
 #[test]
 fn shared_modifiers_survive_release_and_disconnect_resets_state() {
     let mut e = engine();
+    e.cfg.profiles[0].groups[0]
+        .buttons
+        .insert("K1".into(), "Ctrl+F13".into());
     assert_eq!(
         e.press("K1", 0).unwrap(),
-        [Key(K::KEY_LEFTCTRL, true), Key(K::KEY_Z, true)]
+        [Key(K::KEY_LEFTCTRL, true), Key(K::KEY_F13, true)]
     );
     assert_eq!(e.press("K3", 1).unwrap(), [Key(K::KEY_O, true)]);
-    assert_eq!(e.up("K1"), [Key(K::KEY_Z, false)]);
+    assert_eq!(e.up("K1"), [Key(K::KEY_F13, false)]);
     assert_eq!(
         e.release_all(),
         [Key(K::KEY_O, false), Key(K::KEY_LEFTCTRL, false)]
@@ -93,7 +96,7 @@ fn custom_center_and_group_changes_leave_scroll_active() {
 #[test]
 fn invalid_actions_selections_versions_and_duplicate_names_fail() {
     for text in [
-        DEFAULT.replace("Ctrl+Z", "Ctrl+Bogus"),
+        DEFAULT.replace("F13", "Ctrl+Bogus"),
         DEFAULT.replace("K5 =", "K12 ="),
         DEFAULT.replace("version = 1", "version = 9"),
         DEFAULT.replace("name = \"volume\"", "name = \"zoom\""),
@@ -139,11 +142,11 @@ fn confirmation_lock_requires_a_streak_or_idle_gap() {
 #[test]
 fn macro_taps_do_not_release_existing_modifiers() {
     let mut e = engine();
-    e.cfg.profiles[0].center = "macro:Ctrl+Z,Mouse.ScrollUp".into();
+    e.cfg.profiles[0].center = "macro:Ctrl+F13,Mouse.ScrollUp".into();
     e.press("K5", 1).unwrap();
     assert_eq!(
         e.press("DIAL_PRESS", 2).unwrap(),
-        [Key(K::KEY_Z, true), Key(K::KEY_Z, false), Scroll(0, 1)]
+        [Key(K::KEY_F13, true), Key(K::KEY_F13, false), Scroll(0, 1)]
     );
     assert_eq!(e.up("K5"), [Key(K::KEY_LEFTCTRL, false)]);
 }
