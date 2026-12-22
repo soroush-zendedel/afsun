@@ -1,0 +1,53 @@
+version = 1
+active_profile = "personal"
+wheel_reversal_ms = 10
+
+[[profiles]]
+name = "personal"
+group = "drawing"
+mode = "zoom"
+center = "dial.next_mode"
+dial_reversal_ms = 0
+
+[[profiles.groups]]
+name = "drawing"
+[profiles.groups.buttons]
+K1 = "Ctrl+Z"
+K2 = "Shift"
+K3 = "Ctrl+O"
+K4 = "Space"
+K5 = "Ctrl"
+K6 = "Ctrl+N"
+K7 = "Alt"
+K8 = "F5"
+K9 = "Ctrl+Shift+Z"
+K10 = "Ctrl+S"
+
+[[profiles.groups]]
+name = "navigation"
+[profiles.groups.buttons]
+K1 = "Home"
+K2 = "Up"
+K3 = "End"
+K4 = "Left"
+K5 = "Enter"
+K6 = "Right"
+K7 = "PageUp"
+K8 = "Down"
+K9 = "PageDown"
+K10 = "dial.next_mode"
+
+[[profiles.modes]]
+name = "zoom"
+clockwise = "Ctrl+KPPlus"
+counterclockwise = "Ctrl+KPMinus"
+
+[[profiles.modes]]
+name = "scroll"
+clockwise = "Mouse.ScrollDown"
+counterclockwise = "Mouse.ScrollUp"
+
+[[profiles.modes]]
+name = "volume"
+clockwise = "VolumeUp"
+counterclockwise = "VolumeDown"

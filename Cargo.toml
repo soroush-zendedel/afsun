@@ -3,8 +3,10 @@ name = "afsun"
 version = "0.1.0"
 edition = "2024"
 publish = false
-description = "Native Linux input remote diagnostics"
+description = "Native Linux input remapper"
 
 [dependencies]
 evdev = "0.13.2"
 libc = "0.2"
+toml = "0.8"
+serde = { version = "1", features = ["derive"] }
