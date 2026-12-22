@@ -14,7 +14,11 @@ const HELP: &str = r#"afsun • Linux input remapper
   inspect | doctor                 verify interface or check current access
   discover | monitor SECONDS       USB remote diagnostics (shortcuts stay active)
   init | validate                  create or check the user TOML configuration
-  daemon [--simulate]              foreground service, optional hardware-free backend
+  daemon | start [--simulate | --allow-bash]   foreground or detached service
+  command set NAME 'BASH SCRIPT'   save a local command, then bind K1 bash:NAME
+  command run NAME                explicitly test a saved command as this user
+  --log [N]                        newest button actions first (default 33)
+  log-limit N                      persist display count, 0 stops recording
   wheel hp|mosart [MILLISECONDS]   filter a mouse via uinput until Ctrl-C
   status | show | save | reload | stop | tui
   profile|group|dial list | next | previous | activate NAME | create NAME
@@ -140,8 +144,33 @@ pub fn run(args: &[String]) -> Result<()> {
             println!("{}", path.display())
         }
         ["validate"] => println!("{}", Engine::new(Config::load(&path()?)?).status()),
-        ["daemon"] => daemon::run(&path()?, false)?,
-        ["daemon", "--simulate"] => daemon::run(&path()?, true)?,
+        ["daemon"] => daemon::run(&path()?, false, false)?,
+        ["daemon", "--simulate"] => daemon::run(&path()?, true, false)?,
+        ["daemon", "--allow-bash"] => daemon::run(&path()?, false, true)?,
+        ["start"] => daemon::start(None)?,
+        ["start", flag @ ("--allow-bash" | "--simulate")] => daemon::start(Some(flag))?,
+        ["command", "set", name, body] => {
+            crate::activity::define(name, body)?;
+            println!("Saved bash:{name}")
+        }
+        ["command", "run", name] => crate::activity::Commands::run_once(name)?,
+        ["command", ..] => return Err("usage: afsun command set NAME 'SCRIPT'".into()),
+        ["--log"] | ["--log", _] => {
+            let count = if parts.len() == 2 {
+                parts[1].parse()?
+            } else {
+                let file = path()?;
+                if file.exists() {
+                    Config::load(&file)?.log_limit
+                } else {
+                    afsun::config::default_log_limit()
+                }
+            };
+            let text = crate::activity::show(count)?;
+            if !text.is_empty() {
+                println!("{text}")
+            }
+        }
         ["wheel", model] => crate::wheel::run(model, Config::load(&path()?)?.wheel_reversal_ms)?,
         ["wheel", model, ms] => crate::wheel::run(model, ms.parse()?)?,
         ["tui"] => tui()?,

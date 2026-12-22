@@ -1225,7 +1225,10 @@ After the core is stable, macros may support:
 - Sequential actions.
 - Explicit delays.
 
-Local command execution may be considered later as an optional action type.
+The Rust daemon supports [named Bash commands](docs/usage.md#run-a-named-bash-command-from-a-button)
+with explicit `--allow-bash` startup. Use `afsun start` for detached operation.
+Use `afsun --log` for recent button actions. The top-level `log_limit` setting
+defaults to 33.
 
 It must be disabled by default.
 

@@ -2,6 +2,7 @@ use afsun::hardware::{discover, open_remote};
 use std::env;
 use std::io;
 use std::time::{Duration, Instant};
+mod activity;
 mod cli;
 mod control_test;
 mod daemon;

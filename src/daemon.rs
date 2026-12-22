@@ -67,6 +67,7 @@ pub fn client(request: &str) -> Result<String> {
 }
 
 struct Session {
+    commands: crate::activity::Commands,
     engine: Engine,
     decoder: Decoder,
     output: Option<Output>,
@@ -75,6 +76,24 @@ struct Session {
     detail: String,
 }
 impl Session {
+    fn press(&mut self, key: &str) -> Result<Vec<Event>> {
+        let p = &self.engine.cfg.profiles[self.engine.indices().0];
+        let context = format!("{}/{}/{}", p.name, p.group, p.mode);
+        let Some((binding, events)) = self
+            .engine
+            .activate(key, self.since.elapsed().as_micros() as u64)?
+        else {
+            return Ok(vec![]);
+        };
+        let status = self.commands.dispatch(&binding, self.output.is_none());
+        if self.engine.cfg.log_limit != 0
+            && let Err(e) = crate::activity::record(&context, key, &binding, status)
+        {
+            eprintln!("history unavailable: {e}");
+        }
+        Ok(events)
+    }
+
     fn emit(&mut self, events: Vec<Event>) -> Result<String> {
         if let Some(output) = &mut self.output {
             output.send(&events)?;
@@ -94,7 +113,27 @@ impl Session {
         let p = &mut cfg.profiles[i];
         let mut save = false;
         match words.as_slice() {
-            ["status"] => return Ok(format!("{} {}", self.detail, self.engine.status())),
+            ["status"] => {
+                return Ok(format!(
+                    "{} {} bash={} log_limit={}",
+                    self.detail,
+                    self.engine.status(),
+                    self.commands.enabled,
+                    cfg.log_limit
+                ));
+            }
+            ["log-limit", value] => {
+                cfg.log_limit = value.parse()?;
+                save = true;
+            }
+            ["--log"] => {
+                let text = crate::activity::show(cfg.log_limit)?;
+                return Ok(if text.is_empty() {
+                    "No recent buttons".into()
+                } else {
+                    text
+                });
+            }
             ["show"] => return Ok(toml::to_string_pretty(&cfg)?),
             ["stop"] => {
                 STOP.store(true, Ordering::Relaxed);
@@ -108,9 +147,7 @@ impl Session {
             ["tap" | "press" | "release", key] if self.output.is_none() => {
                 let mut events = vec![];
                 if words[0] != "release" {
-                    events = self
-                        .engine
-                        .press(key, self.since.elapsed().as_micros() as u64)?
+                    events = self.press(key)?
                 }
                 if words[0] != "press" {
                     events.extend(self.engine.up(key))
@@ -236,10 +273,7 @@ impl Session {
         let mut events = vec![];
         for (key, down) in self.decoder.decode(data)? {
             if down {
-                events.extend(
-                    self.engine
-                        .press(key, self.since.elapsed().as_micros() as u64)?,
-                )
+                events.extend(self.press(key)?);
             } else {
                 events.extend(self.engine.up(key))
             }
@@ -263,6 +297,7 @@ impl Session {
     fn serve(&mut self, listener: UnixListener, path: &Path) -> Result<()> {
         let mut next = Instant::now();
         while !stopping() {
+            self.commands.reap();
             if self.output.is_some() && self.remote.is_none() && Instant::now() >= next {
                 next = Instant::now() + Duration::from_secs(1);
                 match Remote::connect() {
@@ -327,7 +362,8 @@ impl Drop for SocketGuard {
         let _ = fs::remove_file(&self.0);
     }
 }
-pub fn run(path: &Path, simulate: bool) -> Result<()> {
+pub fn run(path: &Path, simulate: bool, allow_bash: bool) -> Result<()> {
+    let commands = crate::activity::Commands::new(allow_bash && !simulate)?;
     let cfg = Config::load(path)?;
     let sock = socket()?;
     let lock = fs::OpenOptions::new()
@@ -350,6 +386,7 @@ pub fn run(path: &Path, simulate: bool) -> Result<()> {
         Some(out)
     };
     let mut state = Session {
+        commands,
         engine: Engine::new(cfg),
         decoder: Decoder::default(),
         remote: None,
@@ -360,4 +397,44 @@ pub fn run(path: &Path, simulate: bool) -> Result<()> {
     let result = state.serve(listener, path);
     state.release()?;
     result
+}
+
+pub fn start(option: Option<&str>) -> Result<()> {
+    use std::{
+        os::unix::process::CommandExt,
+        process::{Command, Stdio},
+    };
+    if client("status").is_ok() {
+        return Err("already running; stop the daemon before changing options".into());
+    }
+    let mut cmd = Command::new(env::current_exe()?);
+    cmd.arg("daemon")
+        .args(option)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: setsid is async-signal-safe and the child has no controlling terminal afterward.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
+    }
+    let mut child = cmd.spawn()?;
+    for _ in 0..60 {
+        if child.try_wait()?.is_some() {
+            return Err("startup failed; check afsun doctor or run afsun daemon in the foreground for details".into());
+        }
+        if let Ok(status) = client("status") {
+            println!("{status}");
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    Err("daemon startup timed out".into())
 }

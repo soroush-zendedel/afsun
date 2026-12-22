@@ -40,11 +40,12 @@ afsun tui
 afsun stop
 ```
 
-The foreground daemon serves clients over a Unix socket in a private
+The daemon serves clients over a Unix socket in a private
 afsun directory under XDG_RUNTIME_DIR, falling back to ~/.cache.
-Only one instance can own the socket. For a background process use
-`afsun daemon --simulate &` within a running shell. Stop with `afsun stop`,
-Ctrl-C, SIGTERM or SIGHUP. The line-oriented terminal UI accepts commands
+Only one instance can own the socket. Use `afsun start --simulate` for a
+detached simulator, or `afsun start` for a detached live daemon. Closing
+the terminal leaves the detached daemon running. Stop it with `afsun stop`.
+This does not configure automatic startup or guarantee survival at logout. The line-oriented terminal UI accepts commands
 and p, g, d, s, q shortcuts followed by Enter. Quitting the UI leaves the
 daemon running. Synthetic press, release, tap, disconnect and hex report commands are
 available only in simulation.
@@ -93,7 +94,66 @@ Mouse.MiddleClick, Mouse.RightClick, Mouse.ScrollUp, Mouse.ScrollDown,
 Mouse.ScrollLeft, Mouse.ScrollRight, disabled, profile.next, profile.previous,
 group.next, group.previous, dial.next_mode and dial.previous_mode.
 A bounded macro such as `macro:F13,Tab,F14` taps up to 32 simple
-actions in sequence without delays. External programs are not executed.
+actions in sequence without delays. Named Bash actions are separate from macros.
+
+## Run a named Bash command from a button
+
+The following example appends a timestamp when K1 is pressed in the active
+group. Run the setup as your regular user. Check `afsun doctor` first for
+live access. If a daemon is already running, stop it before changing startup
+options. Once started, the daemon works with the terminal closed.
+
+```sh
+afsun command set stamp 'date -Is >> "$HOME/afsun-presses.txt"'
+afsun start --allow-bash
+afsun bind K1 bash:stamp
+afsun status
+```
+
+This replaces the K1 binding. Use `afsun bind K1 F13` to restore the
+shipped drawing binding. Any K1–K10 button, +, - or DIAL_PRESS accepts a
+named action. The physical center still lacks a distinct verified signal.
+Rotation can launch many commands. At most eight direct Bash children may
+run at once. A held key triggers once until released.
+
+`afsun command run stamp` explicitly executes the saved command once without
+a device and waits for completion. Bash runs with HOME as its working
+directory, without a terminal, with standard streams discarded. Redirect
+output to a file if needed. A graphical application needs the appropriate
+session environment when the daemon starts. Scripts run with your account's
+permissions. Do not put secrets in command-line arguments.
+
+The local script store is `$XDG_CONFIG_HOME/afsun/commands/` (default
+`~/.config/afsun/commands/`) even with AFSUN_CONFIG set. The set command
+creates or replaces a private script. Only its name appears in the TOML.
+Review scripts and bindings before enabling Bash. The opt-in authorizes
+all local named scripts for that session. Normal startup blocks them,
+simulation never executes them and privileged Bash execution is refused.
+Use `afsun daemon --allow-bash` for foreground diagnostics. No live hardware
+permissions are necessary to create a command or test it with command run.
+
+## Recent button history
+
+```sh
+afsun --log          # newest 33 actions by default, even after shutdown
+afsun --log 5        # one-time count
+afsun log-limit 50   # save a new default through the running daemon
+```
+
+Set top-level `log_limit = 33` in config.toml and reload to configure it
+manually. Values range from 0 to 1000. Zero stops recording and hides the
+default view. It does not erase existing entries. An explicit count still
+reads existing history. The daemon records each accepted remote press and
+dial action once. Releases, filtered turns, unrelated input, diagnostics and
+direct command runs are excluded. Rows contain UTC time, profile/group/mode,
+control, binding and status. Simulated actions are marked simulated. Bash
+rows show the name and launched, blocked or failed. Launched indicates a
+successful process start, without waiting for a script's exit status.
+
+History lives in `$XDG_STATE_HOME/afsun/history/` (default
+`~/.local/state/afsun/history/`). The private file rotates at 2 MiB with
+one previous file retained. History includes shortcut names but omits
+script bodies and program output.
 
 ## Test the physical buttons and dial
 

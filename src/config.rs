@@ -17,6 +17,11 @@ pub struct Config {
     pub profiles: Vec<Profile>,
     #[serde(default = "window")]
     pub wheel_reversal_ms: u32,
+    #[serde(default = "default_log_limit")]
+    pub log_limit: usize,
+}
+pub fn default_log_limit() -> usize {
+    33
 }
 fn window() -> u32 {
     10
@@ -84,6 +89,9 @@ impl Config {
         Self::parse(&fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?)
     }
     pub fn validate(&self) -> Result<()> {
+        if self.log_limit > 1000 {
+            return Err("log_limit must be 0..1000".into());
+        }
         if self.version != 1 {
             return Err("unsupported config version".into());
         }

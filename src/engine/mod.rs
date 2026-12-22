@@ -15,10 +15,23 @@ pub enum Action {
     Scroll(i32, i32),
     Switch(&'static str, &'static str),
     Sequence(Vec<Action>),
+    Bash,
     Disabled,
+}
+pub fn command_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
 }
 pub fn action(s: &str) -> Result<Action> {
     use Action::*;
+    if let Some(name) = s.strip_prefix("bash:") {
+        if !command_name(name) {
+            return Err("invalid Bash command name".into());
+        }
+        return Ok(Bash);
+    }
     if let Some(steps) = s.strip_prefix("macro:") {
         let mut sequence = Vec::new();
         for step in steps.split(',') {
@@ -225,8 +238,14 @@ impl Engine {
         out
     }
     pub fn press(&mut self, key: &str, us: u64) -> Result<Vec<Event>> {
+        Ok(self
+            .activate(key, us)?
+            .map_or_else(Vec::new, |(_, events)| events))
+    }
+    /// Return the original binding even if dispatch changes the current group.
+    pub fn activate(&mut self, key: &str, us: u64) -> Result<Option<(String, Vec<Event>)>> {
         if self.held.contains_key(key) {
-            return Ok(vec![]);
+            return Ok(None);
         }
         let (i, g, m) = self.indices();
         let p = &self.cfg.profiles[i];
@@ -237,7 +256,7 @@ impl Engine {
                     .dial
                     .accept(us, key == "+", p.dial_reversal_ms, p.dial_confirmations)
                 {
-                    return Ok(vec![]);
+                    return Ok(None);
                 }
                 if key == "+" {
                     &p.modes[m].clockwise
@@ -252,10 +271,11 @@ impl Engine {
                 .unwrap_or("disabled"),
             _ => return Err(format!("unknown control {key}").into()),
         };
+        let binding = binding.to_owned();
         let mut out = vec![];
         let mut held = vec![];
-        match action(binding)? {
-            Action::Disabled => (),
+        match action(&binding)? {
+            Action::Disabled | Action::Bash => (),
             Action::Sequence(steps) => {
                 for item in steps {
                     match item {
@@ -288,6 +308,6 @@ impl Engine {
         if matches!(key, "+" | "-") {
             out.extend(self.up(key))
         }
-        Ok(out)
+        Ok(Some((binding, out)))
     }
 }

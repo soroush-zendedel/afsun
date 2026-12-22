@@ -1,6 +1,7 @@
 version = 1
 active_profile = "personal"
 wheel_reversal_ms = 10
+log_limit = 33
 
 [[profiles]]
 name = "personal"
