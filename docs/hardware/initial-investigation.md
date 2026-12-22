@@ -94,3 +94,24 @@ See [control discovery](control-discovery.md) for measurements and test procedur
   Cargo.lock was generated. Debug and release builds, two Rust tests, rustfmt
   and strict Clippy checks passed offline. The release binary discovered the
   six remote nodes as the ordinary user without reading events.
+
+
+## Native implementation follow-up
+
+The Rust remapper now selects the keyboard interface by its exact descriptor,
+USB ancestry and Z key capability. The read-only inspect command selected
+event10 on this host. It pairs this with the hidraw child on the same interface.
+See the [operator guide](../usage.md). Simulated output and recorded reports
+exercise software behavior only. Full physical remapping, mouse forwarding,
+reconnection and the remote center still require separate testing.
+
+### Temporary live startup check
+
+On 2026-12-23 the owner approved a bounded startup check using an isolated
+runtime directory and a temporary configuration with all bindings disabled.
+The daemon reported connected. Its only physical device descriptors were
+event10 and hidraw3. Two uinput descriptors created Afsun keyboard and Afsun
+pointer. After the stop request, the daemon exited and the virtual devices and
+control socket disappeared. No synthetic actions were requested. The regular
+account still lacked access to both input nodes and /dev/uinput. No permission
+changes were applied. Run `afsun doctor` to check the current paths and access.

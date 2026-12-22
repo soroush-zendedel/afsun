@@ -2,7 +2,7 @@
 
 ## Project Structure & Module Organization
 
-Afsun is a native Linux input remapping engine. The README specifies the target product. The current checkout contains a Rust discovery and monitoring diagnostic in `src/main.rs`, temporary Python tools, offline tests and hardware evidence.
+Afsun is a native Linux input remapping engine. The README specifies the target product. The current checkout contains the Rust remapper, diagnostic tools, offline tests and hardware evidence. See `docs/usage.md` for current behavior.
 
 Follow the README’s proposed Rust layout as implementation develops: `src/hardware/` for discovery and device decoding, `src/engine/` for remapping, `src/output/uinput/` for virtual input, and separate configuration, daemon, IPC, CLI, and TUI modules. Place fixtures and integration tests under `tests/`, investigation notes under `docs/hardware/`, and deployment files under `packaging/`. Create modules only when needed.
 
@@ -16,7 +16,7 @@ Stable Rust and Cargo are selected in `docs/architecture/0001-rust.md`. Follow t
 - `cargo fmt --check`: verify Rust formatting.
 - `cargo clippy`: check code for common mistakes.
 
-Keep Cargo.lock in version control. Use `--frozen` for offline Cargo builds with cached dependencies. No Makefile wrappers exist.
+Keep Cargo.lock in version control. Use `--frozen` for offline Cargo builds with cached dependencies. Use `make check` for both test suites, formatting and strict Clippy. Use `make package` for a release archive.
 
 ## Coding Style & Naming Conventions
 
@@ -41,6 +41,6 @@ Use least-privilege device access. Never capture unrelated keyboard input or sil
 Keep button groups and dial modes independent. The default center action cycles
 dial modes once per press when detectable. An explicit assignment replaces it.
 Do not infer center presses from neutral reports alone. The mouse wheel window
-defaults to 10 ms in the Python tool. Test dial filtering separately. Treat
+defaults to 10 ms in both implementations. Test dial filtering separately. Treat
 `--live` as a privileged physical test that temporarily grabs and re-emits
 mouse input. Keep diagnostic logs outside the repository.

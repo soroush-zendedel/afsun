@@ -16,12 +16,27 @@
 
 ## Current status and setup
 
-This checkout is in hardware discovery. The numbered sections below describe
-the product specification. The Rust diagnostic supports `discover` and
-`monitor`. Debug and release builds passed, and USB discovery found the
-remote. The daemon, TUI, persistent profiles and Rust remapping engine
-are planned.
+Afsun now has an experimental native Rust remapper. It supports the recorded
+USB remote format, virtual keyboard and mouse output, configurable wheel
+filtering, TOML profiles, a Unix socket daemon, CLI and line-oriented TUI.
+The numbered sections below are the wider specification. See the
+[operator guide](docs/usage.md) for implemented commands, device access and
+known limits. The physical dial center remains unresolved.
 
+Try the software without devices from the repository root. Run `init` only
+once. The simulator uses the same profile file as the live daemon.
+
+```sh
+cargo build --locked
+./target/debug/afsun init
+./target/debug/afsun daemon --simulate
+```
+
+In another terminal, try `./target/debug/afsun tui` and enter `tap K1`,
+`tap DIAL_PRESS`, `tap +`, then `stop`. The simulation never emits input.
+For a release build, use `make check`, `make package` or `make install`.
+
+- [Current TOML defaults](packaging/config.toml)
 - [Rust decision and build checks](docs/architecture/0001-rust.md)
 - [USB identity, interfaces and descriptors](docs/hardware/initial-investigation.md)
 - [Button map, dial experiments and mouse wheel tests](docs/hardware/control-discovery.md)
@@ -1430,58 +1445,33 @@ Configuration should support:
 
 ## 22.1 Example Configuration
 
-The following is conceptual and must be refined during implementation.
+The complete schema example is in [packaging/config.toml](packaging/config.toml).
+The following minimal profile binds the center to Enter while retaining
+scrolling. Omit `center` to restore the default `dial.next_mode` behavior.
+The simulator accepts `DIAL_PRESS` while the hardware binding remains unverified.
 
-    schema_version = 1
+```toml
+version = 1
+active_profile = "personal"
+wheel_reversal_ms = 10
 
-    [device]
-    backend = "auto"
+[[profiles]]
+name = "personal"
+group = "navigation"
+mode = "scroll"
+center = "Enter"
 
-    [state]
-    active_profile = "personal"
-    active_group = "terminal"
-    active_dial_mode = "navigation"
+[[profiles.groups]]
+name = "navigation"
+[profiles.groups.buttons]
+K1 = "Home"
+K2 = "End"
 
-    [profiles.personal.groups.terminal.buttons]
-    K1 = "Ctrl+C"
-    K2 = "Escape"
-    K3 = "Enter"
-    K4 = "Ctrl+R"
-    K5 = "Tab"
-    K6 = "Ctrl+L"
-    K7 = "Home"
-    K8 = "End"
-    K9 = "Ctrl+A"
-    K10 = "group.next"
-
-    [profiles.personal.dial]
-    DIAL_PRESS = "dial.next_mode"  # Default when omitted. Set to "Enter" for a key press.
-    modes = [
-        "navigation",
-        "scroll",
-        "cursor",
-        "volume"
-    ]
-
-    [profiles.personal.dial.modes.navigation]
-    clockwise = "Down"
-    counterclockwise = "Up"
-
-    [profiles.personal.dial.modes.scroll]
-    clockwise = "Mouse.ScrollDown"
-    counterclockwise = "Mouse.ScrollUp"
-
-    [profiles.personal.dial.modes.cursor]
-    clockwise = "Right"
-    counterclockwise = "Left"
-
-    [profiles.personal.dial.modes.volume]
-    clockwise = "VolumeUp"
-    counterclockwise = "VolumeDown"
-
-Do not treat this example as the final configuration schema.
-
-Prefer a structured, validated representation of actions where necessary.
+[[profiles.modes]]
+name = "scroll"
+clockwise = "Mouse.ScrollDown"
+counterclockwise = "Mouse.ScrollUp"
+```
 
 ## 22.2 Configuration Reliability
 

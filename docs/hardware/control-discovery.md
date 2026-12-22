@@ -95,14 +95,16 @@ and plus. Identical reports sometimes repeat before release. Direction and
 reports per detent need physical confirmation. Retain hidraw for investigation
 alongside evdev grabs because evdev alone misses repeated identical states.
 
-## Planned assignment behavior
+## Assignment behavior
 
 The ten keys switch groups together. Rotation starts with zoom and follows
 the independently selected dial mode. Once a distinct center press can be
 detected, it should advance one dial mode per press and wrap around.
 A binding such as Enter replaces cycling without changing either selection.
-The [configuration example](../../README.md#221-example-configuration)
-is a design proposal. The diagnostics do not load these profiles.
+The [Rust remapper](../usage.md) loads these profiles. The Python diagnostics
+operate independently. `afsun inspect` verifies the descriptor and keyboard
+capabilities without consuming events. `afsun daemon --simulate` accepts
+`tap DIAL_PRESS` for testing independent mode selection.
 
 ## Identify unlabeled buttons
 

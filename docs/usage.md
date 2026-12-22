@@ -1,0 +1,170 @@
+# Afsun operator guide
+
+Afsun is an experimental Linux user process. No desktop, network service,
+Python interpreter or service manager is needed to run the Rust binary.
+The x86-64 GNU/Linux build uses the system loader, libc and libgcc_s.
+
+## Build and install
+
+From source, run `make check`, then `make install` as your regular user.
+This installs the binary in `~/.local/bin` and documentation and an example
+under `~/.local/share`. Override PREFIX or use DESTDIR to stage the files.
+Use `make package` for a compressed archive in target/. An extracted archive
+can run in place with `./afsun`. No command here installs a boot service,
+sets up automatic start, or changes access to hardware.
+
+Add the binary directory to PATH or use the full path in the commands below.
+
+## Exercise the daemon without devices
+
+Run these commands as the same user. The first command creates a new file
+and refuses to overwrite an existing one. Skip it on subsequent runs.
+
+```sh
+afsun init
+afsun validate
+afsun daemon --simulate
+```
+
+In a second terminal try the following commands. The simulator prints
+proposed output events. It opens no physical input or output devices.
+
+```sh
+afsun status
+afsun tap K1
+afsun report 06 01 1d 00 00 00 00 00
+afsun report 06 00 00 00 00 00 00 00
+afsun tap DIAL_PRESS
+afsun tap +
+afsun tui
+afsun stop
+```
+
+The foreground daemon serves clients over a Unix socket in a private
+afsun directory under XDG_RUNTIME_DIR, falling back to ~/.cache.
+Only one instance can own the socket. For a background process use
+`afsun daemon --simulate &` within a running shell. Stop with `afsun stop`,
+Ctrl-C, SIGTERM or SIGHUP. The line-oriented terminal UI accepts commands
+and p, g, d, s, q shortcuts followed by Enter. Quitting the UI leaves the
+daemon running. Synthetic press, release, tap, disconnect and hex report commands are
+available only in simulation.
+
+## Configure
+
+The default path is `$XDG_CONFIG_HOME/afsun/config.toml`, falling back to
+`~/.config/afsun/config.toml`. AFSUN_CONFIG overrides the entire filename.
+The sample config shipped with the binary defines ordered arrays of
+profiles, button groups and dial modes. The active profile chooses a
+group and a mode independently. Use unique names containing ASCII letters,
+digits, underscores or hyphens. The words next and previous are reserved.
+
+```sh
+afsun profile create work
+afsun profile activate work
+afsun group next
+afsun dial activate scroll
+afsun bind DIAL_PRESS Enter
+afsun bind K1 Ctrl+Shift+Z
+afsun bind K2 dial.next_mode
+afsun bind + Mouse.ScrollUp
+afsun bind - Mouse.ScrollDown
+afsun save
+```
+
+Use profile, group or dial with list, next, previous, activate NAME,
+create NAME, rename OLD NEW or delete NAME. Creation copies the current
+item. Select another item before deleting. Changes to selections are
+in memory until save or a configuration edit. Binding edits and create,
+rename, delete and filter settings save the full current configuration
+by atomic replacement. Rewriting TOML loses comments. Reload hand edits
+with `afsun reload` before using persistence commands. Invalid reloads
+leave the active configuration intact. `afsun show` prints current TOML.
+
+K1 through K10 map to A through J in the observed remote row order.
+Missing bindings are disabled. The center action defaults to dial.next_mode,
+cycles once per press and wraps. Binding Enter replaces cycling. The physical
+center signal is unresolved. Use a button bound to dial.next_mode or a client
+command to switch modes on real hardware. Plus and minus refer to observed
+keypad signs. Swap their actions if orientation is reversed.
+
+Actions include Ctrl, Shift, Alt, Super, Escape, common Linux key names
+without KEY_ (codes 1–255), chords such as Ctrl+KPPlus, Mouse.LeftClick,
+Mouse.MiddleClick, Mouse.RightClick, Mouse.ScrollUp, Mouse.ScrollDown,
+Mouse.ScrollLeft, Mouse.ScrollRight, disabled, profile.next, profile.previous,
+group.next, group.previous, dial.next_mode and dial.previous_mode.
+A bounded macro such as `macro:Ctrl+C,Tab,Ctrl+V` taps up to 32 simple
+actions in sequence without delays. External programs are not executed.
+
+## Hardware access and live operation
+
+Run `afsun doctor` to check required remote and uinput access without opening devices.
+Run `afsun inspect` to identify the supported keyboard event node and its HID
+parent without reading input. `afsun discover` lists all matching remote nodes.
+The optional `afsun monitor 10` reads their events for ten seconds and leaves
+shortcuts active. Avoid sensitive applications during testing.
+
+An administrator must separately authorize read access to the verified
+remote keyboard event node and the hidraw child under the same HID parent,
+plus read and write access to /dev/uinput. Mouse mode requires its selected mouse
+event node instead of remote nodes. Uinput access permits system-wide
+input injection. Limit access to trusted accounts. Avoid broad input-group
+membership, blanket device permissions or running the daemon as root.
+Device numbers can change after reconnect. Inspect again before granting
+access. No installer changes device permissions.
+
+With access provisioned, start `afsun daemon` to enable physical remapping.
+Keep an independent keyboard available. Check `afsun status` in another
+terminal. The daemon waits for a unique matching USB 28bd:0202 keyboard
+with the recorded descriptor. It grabs that keyboard interface, reads its
+hidraw sibling and emits virtual keyboard and pointer events. Other remote
+interfaces stay untouched. On disconnect it releases synthetic keys and
+retries discovery. Stop with Ctrl-C to end the grab. Identical firmware
+shortcuts or overlapping physical combinations can be ambiguous.
+
+### Example temporary permissions for a local administrator
+
+Only use this example after checking the paths again with `afsun doctor` and
+`afsun inspect`. These numbers came from one session. Granting access to a
+stale path could expose another device. Inspect existing ACLs before editing.
+The example assumes the account has no existing named entries. It grants the
+current user input read access and the ability to inject system-wide input.
+Changes last until revoked or until the nodes are recreated. No access is
+granted by the installer.
+
+```sh
+getfacl /dev/input/event10 /dev/hidraw3 /dev/uinput
+sudo setfacl -m "u:$(id -un):r" /dev/input/event10 /dev/hidraw3
+sudo setfacl -m "u:$(id -un):rw" /dev/uinput
+afsun doctor
+```
+
+Stop the daemon before revoking access. Revocation does not close open
+file descriptors. Recheck paths and remove only grants created above.
+
+```sh
+sudo setfacl -x "u:$(id -un)" /dev/input/event10 /dev/hidraw3 /dev/uinput
+```
+
+## Direction correction
+
+`afsun wheel mosart` or `afsun wheel hp` runs a separate foreground mouse
+proxy. It temporarily grabs the selected mouse and forwards its buttons,
+motion and scroll frames to a virtual pointer. Keep the mouse idle during
+startup. Ctrl-C ends the grab. Restart after a disconnect. If the desktop
+does not recognize the virtual device, stop using the keyboard. Per-device
+desktop settings may differ.
+
+The default wheel_reversal_ms is 10. Run `afsun wheel mosart 15` for a
+one-run override or `afsun wheel-ms 15` through the daemon for the next
+mouse launch. A zero window disables rejection. The standard and high
+resolution streams each reject direction changes strictly inside the
+window since their own last accepted event. Same-direction events pass.
+
+Remote rotation uses its own profile setting dial_reversal_ms, initially
+zero. Set `afsun dial-ms 10` for a simple window. For experimental direction
+locking try `afsun dial-ms 100` then `afsun dial-confirmations 5`. After
+an idle gap of 100 ms the first report selects direction. Otherwise five
+consecutive opposite reports are needed to reverse. Reset confirmations
+to 0 before disabling the window. These filters can discard intentional
+reversals or lock onto the wrong initial direction. Raw report counts do
+not establish physical step counts.
