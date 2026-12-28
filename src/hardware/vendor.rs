@@ -1728,6 +1728,51 @@ mod tests {
     }
 
     #[test]
+    fn usb_and_bluetooth_vendor_center_press_release_and_dial_directions_match() {
+        let exercise = |transport: &str, expected_len: usize| {
+            let mut decoder = VendorDecoder::default();
+            let mut observed = Vec::new();
+            for report in [
+                frame(0, 0x04, 0x01), // K11 down and clockwise
+                frame(0, 0x04, 0x02), // held K11 and counterclockwise
+                frame(0, 0, 0),       // K11 up
+            ] {
+                let report = if expected_len == 32 {
+                    let mut padded = vec![0; expected_len];
+                    padded[..report.len()].copy_from_slice(&report);
+                    padded
+                } else {
+                    report.to_vec()
+                };
+                let inputs =
+                    decode_transport_report(&mut decoder, &report, expected_len, transport)
+                        .unwrap();
+                observed.extend(inputs.into_iter().map(|input| match input {
+                    Input::Turn(Control::Dial, direction) => (
+                        if direction > 0 { "+" } else { "-" }.to_owned(),
+                        "turn".to_owned(),
+                    ),
+                    input @ (Input::Press(_) | Input::Release(_)) => {
+                        let (control, down) = super::super::binding(input).unwrap();
+                        (control.to_owned(), down.to_string())
+                    }
+                    _ => panic!("unexpected vendor input: {input:?}"),
+                }));
+            }
+            observed
+        };
+
+        let expected = vec![
+            ("DIAL_PRESS".into(), "true".into()),
+            ("+".into(), "turn".into()),
+            ("-".into(), "turn".into()),
+            ("DIAL_PRESS".into(), "false".into()),
+        ];
+        assert_eq!(exercise("USB", 32), expected);
+        assert_eq!(exercise("Bluetooth", 10), expected);
+    }
+
+    #[test]
     fn simultaneous_buttons_emit_ordered_edges_and_hold_state() {
         let mut decoder = VendorDecoder::default();
         let first = decoder.decode(&frame(0x81, 0x05, 0)).unwrap();

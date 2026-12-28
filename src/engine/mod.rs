@@ -21,6 +21,71 @@ pub enum Action {
     Bash,
     Disabled,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InternalAction {
+    pub name: &'static str,
+    scope: &'static str,
+    operation: &'static str,
+    pub requires_dial: bool,
+}
+
+/// Canonical names accepted by the action parser and shown by interactive
+/// frontends. `requires_dial` marks actions that are meaningful only on a
+/// shortcut remote.
+pub const INTERNAL_ACTIONS: &[InternalAction] = &[
+    InternalAction {
+        name: "profile.next",
+        scope: "profile",
+        operation: "next",
+        requires_dial: false,
+    },
+    InternalAction {
+        name: "profile.previous",
+        scope: "profile",
+        operation: "previous",
+        requires_dial: false,
+    },
+    InternalAction {
+        name: "group.next",
+        scope: "group",
+        operation: "next",
+        requires_dial: false,
+    },
+    InternalAction {
+        name: "group.previous",
+        scope: "group",
+        operation: "previous",
+        requires_dial: false,
+    },
+    InternalAction {
+        name: "dial.next_mode",
+        scope: "dial",
+        operation: "next",
+        requires_dial: true,
+    },
+    InternalAction {
+        name: "dial.previous_mode",
+        scope: "dial",
+        operation: "previous",
+        requires_dial: true,
+    },
+];
+
+pub fn internal_action_names(include_dial: bool) -> Vec<&'static str> {
+    INTERNAL_ACTIONS
+        .iter()
+        .filter(|item| include_dial || !item.requires_dial)
+        .map(|item| item.name)
+        .collect()
+}
+
+pub fn internal_action_requires_dial(name: &str) -> bool {
+    INTERNAL_ACTIONS
+        .iter()
+        .any(|item| item.name == name && item.requires_dial)
+}
+
 pub fn command_name(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 64
@@ -29,6 +94,9 @@ pub fn command_name(s: &str) -> bool {
 }
 pub fn action(s: &str) -> Result<Action> {
     use Action::*;
+    if let Some(internal) = INTERNAL_ACTIONS.iter().find(|item| item.name == s) {
+        return Ok(Switch(internal.scope, internal.operation));
+    }
     if let Some(name) = s.strip_prefix("bash:") {
         if !command_name(name) {
             return Err("invalid Bash command name".into());
@@ -50,12 +118,6 @@ pub fn action(s: &str) -> Result<Action> {
     }
     Ok(match s {
         "disabled" => Disabled,
-        "profile.next" => Switch("profile", "next"),
-        "profile.previous" => Switch("profile", "previous"),
-        "group.next" => Switch("group", "next"),
-        "group.previous" => Switch("group", "previous"),
-        "dial.next_mode" => Switch("dial", "next"),
-        "dial.previous_mode" => Switch("dial", "previous"),
         "Mouse.ScrollUp" => Scroll(0, 1),
         "Mouse.ScrollDown" => Scroll(0, -1),
         "Mouse.ScrollLeft" => Scroll(-1, 0),

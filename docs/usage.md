@@ -122,6 +122,10 @@ without KEY_ (codes 1–255), chords such as Ctrl+KPPlus, Mouse.LeftClick,
 Mouse.MiddleClick, Mouse.RightClick, Mouse.ScrollUp, Mouse.ScrollDown,
 Mouse.ScrollLeft, Mouse.ScrollRight, disabled, profile.next, profile.previous,
 group.next, group.previous, dial.next_mode and dial.previous_mode.
+Afsun advertises the same canonical internal action names in `afsun --help`,
+the binding wizard and the TUI. For dial mode switching, use
+`dial.next_mode` or `dial.previous_mode`; `dial.next` is not an alias. An
+invalid wizard action is reported and the prompt remains open without saving.
 A bounded macro such as `macro:F13,Tab,F14` taps up to 32 simple
 actions in sequence without delays. Named Bash actions are separate from macros.
 

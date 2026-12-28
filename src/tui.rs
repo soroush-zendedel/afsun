@@ -196,7 +196,7 @@ struct BindingRow {
 fn control_supported(driver: &str, control: &str) -> bool {
     match driver {
         afsun::hardware::RemoteDriver::ID | afsun::hardware::RemoteDriver::BLUETOOTH_ID => {
-            afsun::config::button(control) || matches!(control, "DIAL_PRESS" | "+" | "-")
+            afsun::config::button(control) || matches!(control, "+" | "-")
         }
         afsun::hardware::keyboard::Keyboard::ID => afsun::config::keyboard_key(control),
         afsun::hardware::mouse::Mouse::ID => afsun::config::mouse_control(control),
@@ -252,7 +252,14 @@ fn binding_rows(cfg: &Config, id: &str) -> Result<Vec<BindingRow>> {
         }
         controls.extend(["+".to_owned(), "-".to_owned()]);
     }
-    controls.retain(|control| control_supported(&saved.driver, control));
+    let remote_driver = saved.driver == afsun::hardware::RemoteDriver::ID
+        || saved.driver == afsun::hardware::RemoteDriver::BLUETOOTH_ID;
+    controls.retain(|control| {
+        control_supported(&saved.driver, control)
+            || (control == "DIAL_PRESS"
+                && remote_driver
+                && saved.remote_mode == afsun::devices::RemoteMode::Vendor)
+    });
 
     Ok(controls
         .into_iter()
@@ -1657,8 +1664,15 @@ fn binding_editor(device: &DeviceRow, binding: &BindingRow) -> Result<()> {
             return Ok(());
         }
         if choice == "Edit action" {
-            let Some(action) =
-                line("Action (key, shortcut, mouse action, internal action, or disabled): ")?
+            let include_dial = matches!(
+                device.driver.as_deref(),
+                Some(afsun::hardware::RemoteDriver::ID)
+                    | Some(afsun::hardware::RemoteDriver::BLUETOOTH_ID)
+            );
+            let internal_actions = afsun::engine::internal_action_names(include_dial).join(", ");
+            let Some(action) = line(&format!(
+                "Action (key, shortcut, mouse action, disabled; internal: {internal_actions}): "
+            ))?
             else {
                 continue;
             };
@@ -3079,6 +3093,28 @@ mod tests {
         assert_eq!(cycle.action, "KEY_D → KEY_E");
         assert!(cycle.kind.starts_with("Cycle"));
         assert_eq!(cycle.source, "Profile");
+    }
+
+    #[test]
+    fn binding_browser_only_lists_dial_press_for_vendor_mode_remotes() {
+        let mut cfg = Config::initial().unwrap();
+        let mut device = saved(
+            "remote-id",
+            "Shortcut Remote",
+            afsun::hardware::RemoteDriver::ID,
+            true,
+        );
+        device
+            .bindings
+            .insert("DIAL_PRESS".into(), "dial.next_mode".into());
+        cfg.devices = Some(vec![device]);
+
+        let standard = binding_rows(&cfg, "remote-id").unwrap();
+        assert!(!standard.iter().any(|row| row.control == "DIAL_PRESS"));
+
+        cfg.devices.as_mut().unwrap()[0].remote_mode = afsun::devices::RemoteMode::Vendor;
+        let vendor = binding_rows(&cfg, "remote-id").unwrap();
+        assert!(vendor.iter().any(|row| row.control == "DIAL_PRESS"));
     }
 
     #[test]

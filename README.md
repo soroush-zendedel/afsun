@@ -17,6 +17,8 @@ permission setup. It does not need a desktop environment or systemd.
 - Shared profiles with per-device binding and filter overrides.
 - Keyboard and mouse remapping, wheel and dial reversal filters, Hold-to-Repeat,
   Cyclic Bindings, Cycle Repeat, a binding wizard, and a terminal dashboard.
+- Canonical internal actions shared by the CLI, TUI and binding wizard;
+  dial switching uses `dial.next_mode` and `dial.previous_mode`.
 
 Afsun does not claim universal Linux input compatibility. An input function
 must be identifiable and safely isolated before Afsun can manage it. Tablet,
@@ -103,6 +105,13 @@ hardware revisions or unrestricted simultaneous-button rollover.
 
 See docs/usage.md for full workflows and recovery steps. Hardware observations
 and their evidence status are under docs/hardware and docs/observations.
+
+## Draft alpha release notes
+
+The current release candidate notes are in
+[`docs/releases/v0.1.0-alpha.1.md`](docs/releases/v0.1.0-alpha.1.md). The
+alpha is not published yet. Stage 13.2 stabilization changes still require
+owner physical validation before release.
 
 ## Build from source
 

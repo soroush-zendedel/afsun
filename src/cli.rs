@@ -50,6 +50,13 @@ const HELP: &str = r#"afsun • Linux input remapper
 Use AFSUN_CONFIG to override the user config path. Bindings and edits
 save immediately. Use save to persist runtime selections. Live modes
 grab the selected device and need read access plus /dev/uinput."#;
+
+fn help_text() -> String {
+    format!(
+        "{HELP}\nInternal actions: {}",
+        afsun::engine::internal_action_names(true).join(", ")
+    )
+}
 pub fn home() -> Result<PathBuf> {
     Ok(env::var_os("HOME").ok_or("missing HOME")?.into())
 }
@@ -374,7 +381,7 @@ pub fn run(args: &[String]) -> Result<()> {
     let parts: Vec<_> = args.iter().map(String::as_str).collect();
     match parts.as_slice() {
         [] if interactive_terminal() => crate::tui::run()?,
-        [] | ["--help" | "-h" | "help"] => println!("{HELP}"),
+        [] | ["--help" | "-h" | "help"] => println!("{}", help_text()),
         ["--version"] => println!("afsun {}", env!("CARGO_PKG_VERSION")),
         ["setup"] => crate::permissions::setup(&path()?)?,
         ["permissions", rest @ ..] => crate::permissions::command(
@@ -523,6 +530,16 @@ mod permission_tests {
         assert!(!super::should_open_tui(false, true));
         assert!(!super::should_open_tui(true, false));
         assert!(!super::should_open_tui(false, false));
+    }
+
+    #[test]
+    fn cli_help_uses_only_canonical_internal_action_names() {
+        let help = help_text();
+        for action in afsun::engine::internal_action_names(true) {
+            assert!(help.contains(action), "missing {action} from help");
+            afsun::engine::action(action).expect("help action must be accepted");
+        }
+        assert!(!help.contains("dial.next,"));
     }
 
     #[test]

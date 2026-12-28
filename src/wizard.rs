@@ -391,41 +391,47 @@ pub(crate) fn yes_no(prompt: &str) -> io::Result<Option<bool>> {
 }
 
 fn action_prompt(control: &str, transport: &str) -> io::Result<Option<String>> {
+    action_prompt_with(control, transport, line)
+}
+
+fn action_prompt_with(
+    control: &str,
+    transport: &str,
+    mut read_line: impl FnMut(&str) -> io::Result<Option<String>>,
+) -> io::Result<Option<String>> {
+    let has_dial = supports_dial_actions(transport);
     loop {
         println!("\nChoose an action for {control}:");
         println!("  1. Keyboard key or shortcut (for example Ctrl+Shift+S)");
         println!("  2. Mouse button (for example Mouse.LeftClick or BTN_SIDE)");
         println!("  3. Wheel action (Mouse.ScrollUp/Down/Left/Right or a shortcut)");
-        println!("  4. Internal action (profile.next, group.next, dial.next)");
+        println!("  4. Internal action");
         println!("  5. Explicitly disable this control");
         println!("  6. Remove this override and inherit from the profile");
         println!("  7. Create or edit a cycle for this control");
         println!("  8. Cancel");
-        let Some(choice) = line("Choice: ")? else {
+        let Some(choice) = read_line("Choice: ")? else {
             return Ok(None);
         };
         let action = match choice.as_str() {
-            "1" => match line("Key or shortcut: ")? {
+            "1" => match read_line("Key or shortcut: ")? {
                 Some(value) => value,
                 None => return Ok(None),
             },
-            "2" => match line("Mouse button action: ")? {
+            "2" => match read_line("Mouse button action: ")? {
                 Some(value) => value,
                 None => return Ok(None),
             },
-            "3" => match line("Wheel action or shortcut: ")? {
+            "3" => match read_line("Wheel action or shortcut: ")? {
                 Some(value) => value,
                 None => return Ok(None),
             },
             "4" => {
-                if transport == "USB" || transport == "Bluetooth" {
-                    println!(
-                        "  profile.next · profile.previous · group.next · group.previous · dial.next"
-                    );
-                } else {
-                    println!("  profile.next · profile.previous · group.next · group.previous");
-                }
-                match line("Internal action: ")? {
+                println!(
+                    "  {}",
+                    afsun::engine::internal_action_names(has_dial).join(" · ")
+                );
+                match read_line("Internal action: ")? {
                     Some(value) => value,
                     None => return Ok(None),
                 }
@@ -443,17 +449,30 @@ fn action_prompt(control: &str, transport: &str) -> io::Result<Option<String>> {
             println!("Enter an action, or press Escape to cancel.");
             continue;
         }
-        if action.starts_with("bash:") {
-            return Err(io::Error::other(
-                "command actions are not offered by the wizard; use an existing explicitly authorized device command",
-            ));
-        }
-        afsun::engine::action(&action).map_err(|e| io::Error::other(e.to_string()))?;
-        if action.starts_with("dial.") && transport != "USB" && transport != "Bluetooth" {
-            return Err(io::Error::other("dial actions require a shortcut remote"));
+        if let Err(error) = validate_action_for_transport(&action, transport) {
+            println!("Invalid action: {error}. Try again, or press Escape to cancel.");
+            continue;
         }
         return Ok(Some(action));
     }
+}
+
+fn validate_action_for_transport(action: &str, transport: &str) -> std::result::Result<(), String> {
+    if action.starts_with("bash:") {
+        return Err(
+            "command actions are not offered by the wizard; use an existing explicitly authorized device command"
+                .into(),
+        );
+    }
+    afsun::engine::action(action).map_err(|error| error.to_string())?;
+    if afsun::engine::internal_action_requires_dial(action) && !supports_dial_actions(transport) {
+        return Err("dial actions require a shortcut remote".into());
+    }
+    Ok(())
+}
+
+fn supports_dial_actions(transport: &str) -> bool {
+    matches!(transport, "USB" | "Bluetooth")
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1408,6 +1427,36 @@ mod tests {
         assert_eq!(devices[1].state, "disconnected");
         assert_eq!(devices[1].capabilities, "K1-K10, dial");
         assert!(daemon::parse_managed_device_states("id-3\tIncomplete\tUSB").is_err());
+    }
+
+    #[test]
+    fn canonical_internal_actions_validate_and_invalid_suggestions_can_be_retried() {
+        assert!(validate_action_for_transport("dial.next", "Bluetooth").is_err());
+        assert_eq!(
+            validate_action_for_transport("dial.next_mode", "Bluetooth"),
+            Ok(())
+        );
+        assert!(validate_action_for_transport("dial.next_mode", "USB receiver").is_err());
+        assert!(validate_action_for_transport("bash:open", "Bluetooth").is_err());
+        let advertised = afsun::engine::internal_action_names(true);
+        assert!(advertised.contains(&"dial.next_mode"));
+        assert!(!advertised.contains(&"dial.next"));
+        for action in advertised {
+            afsun::engine::action(action).expect("every advertised action parses");
+        }
+        let mut input = std::collections::VecDeque::from([
+            "4".to_owned(),
+            "dial.next".to_owned(),
+            "4".to_owned(),
+            "dial.next_mode".to_owned(),
+        ]);
+        let selected =
+            action_prompt_with("DIAL_PRESS", "Bluetooth", |_| Ok(input.pop_front())).unwrap();
+        assert_eq!(selected.as_deref(), Some("dial.next_mode"));
+        assert!(
+            input.is_empty(),
+            "the invalid entry was reported and retried"
+        );
     }
 
     #[test]
