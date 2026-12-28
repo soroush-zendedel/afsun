@@ -11,7 +11,7 @@ use afsun::{
 };
 use std::{
     env, fs,
-    io::{self, Read, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     os::fd::AsRawFd,
     os::unix::{
         fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -23,6 +23,7 @@ use std::{
 };
 
 static STOP: AtomicBool = AtomicBool::new(false);
+const SHUTDOWN_DIAGNOSTIC_TIMEOUT: Duration = Duration::from_secs(10);
 extern "C" fn interrupt(_: i32) {
     STOP.store(true, Ordering::Relaxed)
 }
@@ -69,6 +70,110 @@ pub(crate) fn socket_location() -> Result<PathBuf> {
 
 pub(crate) fn status_readonly() -> Result<String> {
     read_only_request("status")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Lifecycle {
+    Running,
+    Stopped,
+    Starting,
+    ShuttingDown,
+    Unresponsive { pid: u32 },
+}
+
+/// Determine daemon lifecycle without creating files or changing locks.
+/// IPC is authoritative for a running daemon; `/proc/locks` distinguishes a
+/// stopped daemon from a process that still owns the lock but no longer serves.
+pub(crate) fn lifecycle() -> Result<Lifecycle> {
+    if status_readonly().is_ok() {
+        return Ok(Lifecycle::Running);
+    }
+    let socket = socket_path(false)?;
+    let lock_path = socket.with_extension("lock");
+    let metadata = match fs::symlink_metadata(&lock_path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(Lifecycle::Stopped);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    // Refuse to infer state from a replaced or unsafe lock path.
+    if !metadata.is_file() || metadata.uid() != unsafe { libc::geteuid() } || metadata.nlink() != 1
+    {
+        return Err("refusing unsafe daemon lock file while checking status".into());
+    }
+    let pid = lock_holder(&fs::read_to_string("/proc/locks")?, &metadata);
+    let marker = read_lock_marker(&lock_path, &metadata).unwrap_or_default();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    Ok(classify_lifecycle(false, pid, &marker, now))
+}
+
+fn classify_lifecycle(
+    ipc_responsive: bool,
+    holder: Option<u32>,
+    marker: &str,
+    now: u64,
+) -> Lifecycle {
+    if ipc_responsive {
+        return Lifecycle::Running;
+    }
+    let Some(pid) = holder else {
+        return Lifecycle::Stopped;
+    };
+    let (phase, timestamp) = marker
+        .split_once(' ')
+        .and_then(|(phase, timestamp)| timestamp.parse::<u64>().ok().map(|time| (phase, time)))
+        .unwrap_or(("", 0));
+    let recent = now.saturating_sub(timestamp) <= 10;
+    match (phase, recent) {
+        ("starting", true) => Lifecycle::Starting,
+        ("shutting-down", true) => Lifecycle::ShuttingDown,
+        _ => Lifecycle::Unresponsive { pid },
+    }
+}
+
+fn lock_holder(proc_locks: &str, metadata: &fs::Metadata) -> Option<u32> {
+    let device = format!(
+        "{:02x}:{:02x}:{}",
+        libc::major(metadata.dev()),
+        libc::minor(metadata.dev()),
+        metadata.ino()
+    );
+    proc_locks.lines().find_map(|line| {
+        let fields = line.split_whitespace().collect::<Vec<_>>();
+        if fields.get(1) != Some(&"FLOCK") || fields.get(5) != Some(&device.as_str()) {
+            return None;
+        }
+        fields.get(4)?.parse().ok()
+    })
+}
+
+fn read_lock_marker(path: &Path, expected: &fs::Metadata) -> io::Result<String> {
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(path)?;
+    let actual = file.metadata()?;
+    if actual.dev() != expected.dev() || actual.ino() != expected.ino() {
+        return Err(io::Error::other("daemon lock changed while reading status"));
+    }
+    let mut marker = String::new();
+    file.read_to_string(&mut marker)?;
+    Ok(marker)
+}
+
+fn write_lock_marker(lock: &mut fs::File, phase: &str) -> io::Result<()> {
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    lock.set_len(0)?;
+    lock.seek(SeekFrom::Start(0))?;
+    writeln!(lock, "{phase} {timestamp}")?;
+    lock.sync_data()
 }
 
 fn read_only_request(request: &str) -> Result<String> {
@@ -1469,7 +1574,8 @@ pub fn run(path: &Path, simulate: bool, allow_bash: bool) -> Result<()> {
     let commands = crate::activity::Commands::new(allow_bash && !simulate)?;
     let cfg = Config::load(path)?;
     let sock = socket_path(true)?;
-    let _lock = lock_socket(&sock)?;
+    let mut lock = lock_socket(&sock)?;
+    write_lock_marker(&mut lock, "starting")?;
     remove_stale_socket(&sock)?;
     let listener = UnixListener::bind(&sock)?;
     let _guard = SocketGuard::new(sock.clone())?;
@@ -1494,7 +1600,11 @@ pub fn run(path: &Path, simulate: bool, allow_bash: bool) -> Result<()> {
         wizard_capture: None,
         wizard_serial: 0,
     };
+    write_lock_marker(&mut lock, "running")?;
     let serve_result = state.serve(listener, path);
+    // Keep the exclusive lock and socket until every session has released its
+    // resources. Status clients can distinguish this bounded cleanup phase.
+    let _ = write_lock_marker(&mut lock, "shutting-down");
     // Always attempt both layers of synthetic release. In particular, a
     // failed fleet release must not skip cleanup of the legacy engine.
     let releases = state.fleet.stop();
@@ -1521,7 +1631,7 @@ pub fn stop() -> Result<String> {
         return Err(format!("unexpected daemon stop response: {}", reply.trim()).into());
     }
     eprintln!("Stopping Afsun; waiting for device sessions and synthetic input cleanup.");
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + SHUTDOWN_DIAGNOSTIC_TIMEOUT;
     loop {
         if stopping() {
             return Err(
@@ -1981,6 +2091,76 @@ mod lifecycle_path_tests {
         fs::write(&socket, "replacement").unwrap();
         drop(guard);
         assert_eq!(fs::read_to_string(&socket).unwrap(), "replacement");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn lifecycle_classifies_lock_holder_and_transitions_without_claiming_stopped() {
+        assert_eq!(classify_lifecycle(false, None, "", 100), Lifecycle::Stopped);
+        assert_eq!(
+            classify_lifecycle(false, Some(77), "starting 100", 105),
+            Lifecycle::Starting
+        );
+        assert_eq!(
+            classify_lifecycle(false, Some(77), "shutting-down 100", 105),
+            Lifecycle::ShuttingDown
+        );
+        assert_eq!(
+            classify_lifecycle(false, Some(77), "shutting-down 100", 111),
+            Lifecycle::Unresponsive { pid: 77 }
+        );
+        assert_eq!(
+            classify_lifecycle(false, Some(77), "", 100),
+            Lifecycle::Unresponsive { pid: 77 }
+        );
+        assert_eq!(
+            classify_lifecycle(true, Some(77), "shutting-down 100", 101),
+            Lifecycle::Running
+        );
+    }
+
+    #[test]
+    fn lock_holder_parser_matches_only_exact_flock_inode() {
+        let dir = temp_dir("lock-holder-parser");
+        let path = dir.join("control.lock");
+        let file = lock_socket(&path).unwrap();
+        let metadata = file.metadata().unwrap();
+        let device = format!(
+            "{:02x}:{:02x}:{}",
+            libc::major(metadata.dev()),
+            libc::minor(metadata.dev()),
+            metadata.ino()
+        );
+        let locks = format!(
+            "1: FLOCK ADVISORY WRITE 123 {device} 0 EOF\n2: POSIX ADVISORY WRITE 456 {device} 0 EOF\n"
+        );
+        assert_eq!(lock_holder(&locks, &metadata), Some(123));
+        let unrelated = format!("1: FLOCK ADVISORY WRITE 123 00:01:{} 0 EOF", metadata.ino());
+        assert_eq!(lock_holder(&unrelated, &metadata), None);
+        drop(file);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn lock_marker_writes_startup_and_shutdown_phase_atomically_in_place() {
+        let dir = temp_dir("lock-marker");
+        let path = dir.join("control.sock");
+        let mut file = lock_socket(&path).unwrap();
+        let inode = file.metadata().unwrap().ino();
+        write_lock_marker(&mut file, "starting").unwrap();
+        assert!(
+            fs::read_to_string(path.with_extension("lock"))
+                .unwrap()
+                .starts_with("starting ")
+        );
+        write_lock_marker(&mut file, "shutting-down").unwrap();
+        assert!(
+            fs::read_to_string(path.with_extension("lock"))
+                .unwrap()
+                .starts_with("shutting-down ")
+        );
+        assert_eq!(file.metadata().unwrap().ino(), inode);
+        drop(file);
         fs::remove_dir_all(dir).unwrap();
     }
 }

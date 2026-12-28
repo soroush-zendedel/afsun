@@ -10,6 +10,28 @@ use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+enum ServiceState {
+    Running,
+    Stopped,
+    Starting,
+    ShuttingDown,
+    Unresponsive,
+}
+
+impl ServiceState {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Running => "Running",
+            Self::Stopped => "Stopped",
+            Self::Starting => "Starting",
+            Self::ShuttingDown => "Shutting down",
+            Self::Unresponsive => "Unresponsive (lock held)",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 enum DeviceState {
     Active,
     Disabled,
@@ -26,7 +48,7 @@ impl DeviceState {
             Self::Active => "Active",
             Self::Disabled => "Disabled",
             Self::Disconnected => "Disconnected",
-            Self::ConnectionUnknown => "Unknown (daemon stopped)",
+            Self::ConnectionUnknown => "Connection unknown",
             Self::Paused => "Paused",
             Self::PermissionRequired => "Permission required",
             Self::DriverActivationFailed => "Driver activation failed",
@@ -85,6 +107,8 @@ struct StatusDevice {
 #[derive(Clone, Debug, Serialize)]
 struct StatusReport {
     schema_version: u8,
+    service_state: ServiceState,
+    daemon_pid: Option<u32>,
     daemon_running: bool,
     managed_mode: bool,
     enrolled_devices: usize,
@@ -122,7 +146,15 @@ fn print_json() -> afsun::Result<()> {
 
 fn collect_status() -> afsun::Result<StatusReport> {
     let config_path = cli::path()?;
-    let daemon_running = daemon::status_readonly().is_ok();
+    let lifecycle = daemon::lifecycle()?;
+    let (service_state, daemon_pid) = match lifecycle {
+        daemon::Lifecycle::Running => (ServiceState::Running, None),
+        daemon::Lifecycle::Stopped => (ServiceState::Stopped, None),
+        daemon::Lifecycle::Starting => (ServiceState::Starting, None),
+        daemon::Lifecycle::ShuttingDown => (ServiceState::ShuttingDown, None),
+        daemon::Lifecycle::Unresponsive { pid } => (ServiceState::Unresponsive, Some(pid)),
+    };
+    let daemon_running = service_state == ServiceState::Running;
     let mut warnings = Vec::new();
     let config = if config_path.exists() {
         match Config::load(&config_path) {
@@ -199,8 +231,21 @@ fn collect_status() -> afsun::Result<StatusReport> {
             runtime: daemon_running,
         }
     });
-    if !daemon_running && saved.iter().any(|device| device.enabled) {
+    if service_state == ServiceState::Stopped && saved.iter().any(|device| device.enabled) {
         warnings.push("The daemon is stopped; saved enabled devices are not active.".into());
+    }
+    match service_state {
+        ServiceState::Starting => warnings.push(
+            "The daemon holds its startup lock; device runtime state is not available yet.".into(),
+        ),
+        ServiceState::ShuttingDown => warnings.push(
+            "The daemon is releasing device sessions; startup must wait for cleanup.".into(),
+        ),
+        ServiceState::Unresponsive => warnings.push(format!(
+            "Daemon process {} holds the lifecycle lock but does not answer IPC; do not remove the lock file.",
+            daemon_pid.unwrap_or_default()
+        )),
+        ServiceState::Running | ServiceState::Stopped => {}
     }
     if !managed_mode {
         warnings.push(
@@ -239,10 +284,12 @@ fn collect_status() -> afsun::Result<StatusReport> {
     }
     Ok(StatusReport {
         schema_version: 1,
+        service_state,
+        daemon_pid,
         daemon_running,
         managed_mode,
         enrolled_devices: devices.len(),
-        active_devices: managed_mode.then_some(active),
+        active_devices: (managed_mode && daemon_running).then_some(active),
         paused_devices: paused,
         disconnected_devices: devices
             .iter()
@@ -277,7 +324,7 @@ fn device_state(
     if !daemon_running {
         return (
             DeviceState::ConnectionUnknown,
-            Some("connection state is unknown while the daemon is stopped".into()),
+            Some("connection state is unknown because the daemon is not responding".into()),
         );
     }
     match live {
@@ -564,15 +611,15 @@ fn color_allowed(is_terminal: bool, no_color: bool, term: &str) -> bool {
 fn render(report: &StatusReport, width: usize, color: bool, verbose: bool) -> String {
     let mut out = String::new();
     use std::fmt::Write as _;
-    let status = if report.daemon_running {
-        "Running"
-    } else {
-        "Stopped"
-    };
+    let status = report.service_state.label();
     let status = if color {
         format!(
             "\x1b[{}m{status}\x1b[0m",
-            if report.daemon_running { 32 } else { 33 }
+            match report.service_state {
+                ServiceState::Running => 32,
+                ServiceState::Unresponsive => 31,
+                ServiceState::Stopped | ServiceState::Starting | ServiceState::ShuttingDown => 33,
+            }
         )
     } else {
         status.to_owned()
@@ -580,30 +627,46 @@ fn render(report: &StatusReport, width: usize, color: bool, verbose: bool) -> St
     writeln!(out, "Afsun status\nService: {status}").unwrap();
     if report.managed_mode {
         if width < 82 {
-            writeln!(
-                out,
-                "Devices: {} enrolled · {} active",
-                report.enrolled_devices,
-                report.active_devices.unwrap_or_default()
-            )
-            .unwrap();
-            writeln!(
-                out,
-                "Paused: {} · disconnected: {} · disabled: {}",
-                report.paused_devices, report.disconnected_devices, report.disabled_devices
-            )
-            .unwrap();
+            if let Some(active) = report.active_devices {
+                writeln!(
+                    out,
+                    "Devices: {} enrolled · {active} active",
+                    report.enrolled_devices
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "Paused: {} · disconnected: {} · disabled: {}",
+                    report.paused_devices, report.disconnected_devices, report.disabled_devices
+                )
+                .unwrap();
+            } else {
+                writeln!(
+                    out,
+                    "Devices: {} enrolled · runtime state unavailable",
+                    report.enrolled_devices
+                )
+                .unwrap();
+            }
         } else {
-            writeln!(
-                out,
-                "Devices: {} enrolled · {} active · {} paused · {} disconnected · {} disabled",
-                report.enrolled_devices,
-                report.active_devices.unwrap_or_default(),
-                report.paused_devices,
-                report.disconnected_devices,
-                report.disabled_devices
-            )
-            .unwrap();
+            if let Some(active) = report.active_devices {
+                writeln!(
+                    out,
+                    "Devices: {} enrolled · {active} active · {} paused · {} disconnected · {} disabled",
+                    report.enrolled_devices,
+                    report.paused_devices,
+                    report.disconnected_devices,
+                    report.disabled_devices
+                )
+                .unwrap();
+            } else {
+                writeln!(
+                    out,
+                    "Devices: {} enrolled · runtime state unavailable",
+                    report.enrolled_devices
+                )
+                .unwrap();
+            }
         }
     } else {
         if width < 82 {
@@ -1110,6 +1173,8 @@ mod tests {
     fn wide_and_narrow_status_render_without_controlled_wrapping() {
         let mut report = StatusReport {
             schema_version: 1,
+            service_state: ServiceState::Running,
+            daemon_pid: None,
             daemon_running: true,
             managed_mode: true,
             enrolled_devices: 2,
@@ -1212,6 +1277,8 @@ mod tests {
         assert!(devices[1].display_name.contains("Bluetooth"));
         let report = StatusReport {
             schema_version: 1,
+            service_state: ServiceState::Running,
+            daemon_pid: None,
             daemon_running: true,
             managed_mode: true,
             enrolled_devices: 2,
@@ -1232,6 +1299,37 @@ mod tests {
     }
 
     #[test]
+    fn unresponsive_lock_holder_is_not_reported_as_stopped() {
+        let report = StatusReport {
+            schema_version: 1,
+            service_state: ServiceState::Unresponsive,
+            daemon_pid: Some(4669),
+            daemon_running: false,
+            managed_mode: true,
+            enrolled_devices: 1,
+            active_devices: None,
+            paused_devices: 0,
+            disconnected_devices: 0,
+            disabled_devices: 0,
+            permission_required_devices: 0,
+            activation_failed_devices: 0,
+            warnings: vec![
+                "Daemon process 4669 holds the lifecycle lock but does not answer IPC; do not remove the lock file.".into(),
+            ],
+            global_settings: None,
+            devices: Vec::new(),
+        };
+        let text = render(&report, 80, false, false);
+        assert!(text.contains("Service: Unresponsive (lock held)"));
+        assert!(text.contains("process 4669"));
+        assert!(!text.contains("Service: Stopped"));
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["service_state"], "unresponsive");
+        assert_eq!(json["daemon_pid"], 4669);
+        assert_eq!(json["daemon_running"], false);
+    }
+
+    #[test]
     fn compact_table_at_eighty_columns_preserves_duplicate_name_suffixes() {
         let one = truncate_unique_name("Shortcut Remote — Bluetooth (1)", 22);
         let two = truncate_unique_name("Shortcut Remote — Bluetooth (2)", 22);
@@ -1249,6 +1347,8 @@ mod tests {
         disambiguate_names(&mut devices);
         let report = StatusReport {
             schema_version: 1,
+            service_state: ServiceState::Running,
+            daemon_pid: None,
             daemon_running: true,
             managed_mode: true,
             enrolled_devices: 2,
@@ -1349,7 +1449,7 @@ mod tests {
         };
         let (state, reason) = device_state(&saved, None, false);
         assert_eq!(state, DeviceState::ConnectionUnknown);
-        assert_eq!(state.label(), "Unknown (daemon stopped)");
+        assert_eq!(state.label(), "Connection unknown");
         assert!(reason.unwrap().contains("unknown"));
         let json = serde_json::to_value(state).unwrap();
         assert_eq!(json, "connection_unknown");
@@ -1471,6 +1571,8 @@ mod tests {
     fn renderer_respects_no_color_and_json_schema_serializes_without_terminal_codes() {
         let report = StatusReport {
             schema_version: 1,
+            service_state: ServiceState::Stopped,
+            daemon_pid: None,
             daemon_running: false,
             managed_mode: true,
             enrolled_devices: 1,

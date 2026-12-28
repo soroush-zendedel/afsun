@@ -35,6 +35,9 @@ const USB_ENABLE: [u8; 32] = [
 const BLE_ENABLE: [u8; 10] = [0x02, 0xb0, 0x04, 0, 0, 0, 0, 0, 0, 0];
 const MAX_SECONDS: u64 = 120;
 const BLE_READY_SECONDS: u64 = 12;
+// Every synchronous BlueZ request must be bounded so closing the connection
+// can let the worker reach its cleanup and join path.
+const BLUEZ_METHOD_TIMEOUT: Duration = Duration::from_secs(2);
 
 const IFACE_DEVICE: &str = "org.bluez.Device1";
 const IFACE_SERVICE: &str = "org.bluez.GattService1";
@@ -550,7 +553,7 @@ fn discover_bluetooth() -> io::Result<(Connection, BluetoothTarget)> {
     // Keep service discovery, notification setup, and shutdown bounded when
     // BlueZ is unavailable or stops answering while a managed session closes.
     let connection = zbus::blocking::connection::Builder::system()
-        .and_then(|builder| builder.method_timeout(Duration::from_secs(2)).build())
+        .and_then(|builder| builder.method_timeout(BLUEZ_METHOD_TIMEOUT).build())
         .map_err(|e| {
             io::Error::other(format!(
                 "cannot connect to system D-Bus: {e}; verify that BlueZ is installed and running"
@@ -1644,6 +1647,12 @@ fn bluetooth_vendor_worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn synchronous_bluez_calls_are_bounded_within_daemon_shutdown_budget() {
+        assert_eq!(BLUEZ_METHOD_TIMEOUT, Duration::from_secs(2));
+        assert!(BLUEZ_METHOD_TIMEOUT < Duration::from_secs(10));
+    }
 
     fn frame(low: u8, high: u8, dial: u8) -> [u8; 10] {
         [0x02, 0xf0, low, high, 0, 0, 0, dial, 0, 0]
