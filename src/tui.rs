@@ -193,6 +193,77 @@ struct BindingRow {
     cycle_repeat_source: String,
 }
 
+fn binding_scope(source: &str) -> &'static str {
+    if source.contains("Device / Profile") {
+        "profile"
+    } else if source.contains("Device / All profiles") || source == "Device cycle disabled" {
+        "device"
+    } else if source == "Shared profile" {
+        "shared"
+    } else {
+        "profile"
+    }
+}
+
+fn binding_scope_command(
+    scope: &str,
+    device_id: &str,
+    profile: &str,
+    group: &str,
+    control: &str,
+    is_cycle: bool,
+    disable: bool,
+) -> Vec<String> {
+    match (scope, is_cycle, disable) {
+        ("profile", _, true) => vec![
+            "profile-disable-binding".into(),
+            device_id.into(),
+            profile.into(),
+            control.into(),
+        ],
+        ("shared", _, true) => vec![
+            "shared-disable-binding".into(),
+            profile.into(),
+            group.into(),
+            control.into(),
+        ],
+        (_, _, true) => vec!["disable-binding".into(), device_id.into(), control.into()],
+        ("profile", true, false) => vec![
+            "profile-cycle".into(),
+            device_id.into(),
+            profile.into(),
+            control.into(),
+            "inherit".into(),
+        ],
+        ("shared", true, false) => vec![
+            "cycle".into(),
+            profile.into(),
+            group.into(),
+            control.into(),
+            "clear".into(),
+        ],
+        (_, true, false) => vec![
+            "cycle".into(),
+            device_id.into(),
+            control.into(),
+            "inherit".into(),
+        ],
+        ("profile", false, false) => vec![
+            "profile-unbind".into(),
+            device_id.into(),
+            profile.into(),
+            control.into(),
+        ],
+        ("shared", false, false) => vec![
+            "shared-unbind".into(),
+            profile.into(),
+            group.into(),
+            control.into(),
+        ],
+        (_, false, false) => vec!["unbind".into(), device_id.into(), control.into()],
+    }
+}
+
 fn control_supported(driver: &str, control: &str) -> bool {
     match driver {
         afsun::hardware::RemoteDriver::ID | afsun::hardware::RemoteDriver::BLUETOOTH_ID => {
@@ -204,7 +275,11 @@ fn control_supported(driver: &str, control: &str) -> bool {
     }
 }
 
-fn binding_rows(cfg: &Config, id: &str) -> Result<Vec<BindingRow>> {
+fn binding_rows_for_profile(
+    cfg: &Config,
+    id: &str,
+    selected_profile: Option<&str>,
+) -> Result<Vec<BindingRow>> {
     use std::collections::BTreeSet;
     let saved = cfg
         .devices
@@ -212,18 +287,24 @@ fn binding_rows(cfg: &Config, id: &str) -> Result<Vec<BindingRow>> {
         .flatten()
         .find(|device| device.id == id)
         .ok_or("device is not saved")?;
+    let profile_name = selected_profile.unwrap_or(&saved.profile);
     let profile = cfg
         .profiles
         .iter()
-        .find(|profile| profile.name == saved.profile)
+        .find(|profile| profile.name == profile_name)
         .ok_or("device profile is unavailable")?;
-    let group_name = saved.group.as_deref().unwrap_or(&profile.group);
+    let profile_override = saved.profile_overrides.get(profile_name);
+    let group_name = profile_override
+        .and_then(|override_| override_.group.as_deref())
+        .or(saved.group.as_deref())
+        .unwrap_or(&profile.group);
     let group = profile
         .groups
         .iter()
         .find(|group| group.name == group_name)
         .ok_or("device group is unavailable")?;
-    let effective = saved.configuration(cfg);
+    let mut effective = saved.configuration(cfg);
+    effective.active_profile = profile_name.to_owned();
     let effective_profile = effective
         .profiles
         .iter()
@@ -244,6 +325,13 @@ fn binding_rows(cfg: &Config, id: &str) -> Result<Vec<BindingRow>> {
     controls.extend(saved.disabled_cycles.iter().cloned());
     controls.extend(saved.repeat.keys().cloned());
     controls.extend(saved.cycle_repeat.keys().cloned());
+    if let Some(override_) = profile_override {
+        controls.extend(override_.bindings.keys().cloned());
+        controls.extend(override_.repeat.keys().cloned());
+        controls.extend(override_.cycles.keys().cloned());
+        controls.extend(override_.cycle_repeat.keys().cloned());
+        controls.extend(override_.disabled_cycles.iter().cloned());
+    }
     if saved.driver == afsun::hardware::RemoteDriver::ID
         || saved.driver == afsun::hardware::RemoteDriver::BLUETOOTH_ID
     {
@@ -269,13 +357,23 @@ fn binding_rows(cfg: &Config, id: &str) -> Result<Vec<BindingRow>> {
                 .get(&control)
                 .cloned()
                 .unwrap_or_default();
-            let cycle_disabled = saved.disabled_cycles.contains(&control);
+            let profile_cycle_disabled = profile_override
+                .is_some_and(|override_| override_.disabled_cycles.contains(&control));
+            let cycle_disabled = profile_cycle_disabled || saved.disabled_cycles.contains(&control);
             let cycle_source = if cycle_disabled {
-                "Device: disabled cycle"
+                if profile_cycle_disabled {
+                    "Device / Profile: disabled cycle"
+                } else {
+                    "Device / All profiles: disabled cycle"
+                }
+            } else if profile_override
+                .is_some_and(|override_| override_.cycles.contains_key(&control))
+            {
+                "Device / Profile"
             } else if saved.cycles.contains_key(&control) {
-                "Device override"
+                "Device / All profiles"
             } else if group.cycles.contains_key(&control) {
-                "Profile"
+                "Shared profile"
             } else {
                 "None"
             };
@@ -295,6 +393,25 @@ fn binding_rows(cfg: &Config, id: &str) -> Result<Vec<BindingRow>> {
             let cycle_active = !cycle_actions.is_empty() && !cycle_disabled;
             let (action, source, kind) = if cycle_active {
                 (cycle_actions.join(" → "), cycle_source, "Cycle".to_owned())
+            } else if profile_override
+                .is_some_and(|override_| override_.bindings.contains_key(&control))
+            {
+                let action = ordinary_action.unwrap_or("disabled");
+                (
+                    if action == "disabled" {
+                        "Disabled"
+                    } else {
+                        action
+                    }
+                    .to_owned(),
+                    "Device / Profile",
+                    if action == "disabled" {
+                        "Disabled"
+                    } else {
+                        "Single"
+                    }
+                    .to_owned(),
+                )
             } else if saved.bindings.contains_key(&control) {
                 let action = ordinary_action.unwrap_or("disabled");
                 (
@@ -304,7 +421,7 @@ fn binding_rows(cfg: &Config, id: &str) -> Result<Vec<BindingRow>> {
                         action
                     }
                     .to_owned(),
-                    "Device override",
+                    "Device / All profiles",
                     if action == "disabled" {
                         "Disabled"
                     } else {
@@ -323,7 +440,7 @@ fn binding_rows(cfg: &Config, id: &str) -> Result<Vec<BindingRow>> {
                     if cycle_disabled && !saved.bindings.contains_key(&control) {
                         "Device cycle disabled"
                     } else {
-                        "Profile"
+                        "Shared profile"
                     },
                     if action == "disabled" {
                         "Disabled"
@@ -348,13 +465,17 @@ fn binding_rows(cfg: &Config, id: &str) -> Result<Vec<BindingRow>> {
             } else {
                 ("Unbound".into(), "None", "Unbound".into())
             };
-            let repeat_policy = saved
-                .repeat
-                .get(&control)
+            let repeat_policy = profile_override
+                .and_then(|override_| override_.repeat.get(&control))
+                .or_else(|| saved.repeat.get(&control))
                 .copied()
                 .or_else(|| group.repeat.get(&control).copied());
-            let repeat_source = if saved.repeat.contains_key(&control) {
-                "Device override"
+            let repeat_source = if profile_override
+                .is_some_and(|override_| override_.repeat.contains_key(&control))
+            {
+                "Device / Profile"
+            } else if saved.repeat.contains_key(&control) {
+                "Device / All profiles"
             } else if group.repeat.contains_key(&control) {
                 "Profile"
             } else {
@@ -373,14 +494,18 @@ fn binding_rows(cfg: &Config, id: &str) -> Result<Vec<BindingRow>> {
                     }
                 },
             );
-            let cycle_repeat = saved
-                .cycle_repeat
-                .get(&control)
+            let cycle_repeat = profile_override
+                .and_then(|override_| override_.cycle_repeat.get(&control))
+                .or_else(|| saved.cycle_repeat.get(&control))
                 .copied()
                 .or_else(|| group.cycle_repeat.get(&control).copied())
                 .unwrap_or_default();
-            let cycle_repeat_source = if saved.cycle_repeat.contains_key(&control) {
-                "Device override"
+            let cycle_repeat_source = if profile_override
+                .is_some_and(|override_| override_.cycle_repeat.contains_key(&control))
+            {
+                "Device / Profile"
+            } else if saved.cycle_repeat.contains_key(&control) {
+                "Device / All profiles"
             } else if group.cycle_repeat.contains_key(&control) {
                 "Profile"
             } else {
@@ -464,10 +589,12 @@ fn device_overview_data(
             row.name, row.kind, row.transport, row.state
         ));
     };
+    let active_profile =
+        runtime.map_or(saved.profile.as_str(), |settings| settings.profile.as_str());
     let profile = cfg
         .profiles
         .iter()
-        .find(|profile| profile.name == saved.profile)
+        .find(|profile| profile.name == active_profile)
         .ok_or("device profile is unavailable")?;
     let effective = saved.configuration(cfg);
     let effective_profile = effective
@@ -475,14 +602,22 @@ fn device_overview_data(
         .iter()
         .find(|profile| profile.name == effective.active_profile)
         .ok_or("effective profile is unavailable")?;
-    let group = saved.group.as_deref().unwrap_or(&profile.group);
-    let dial = saved.dial.as_deref().unwrap_or(&profile.mode);
+    let profile_override = saved.profile_overrides.get(active_profile);
+    let group = runtime
+        .map(|settings| settings.group.as_str())
+        .unwrap_or(&effective_profile.group);
+    let dial = runtime
+        .map(|settings| settings.dial.as_str())
+        .unwrap_or(&effective_profile.mode);
     let reversal = if saved.driver == afsun::hardware::mouse::Mouse::ID {
         saved.reversal_ms.map_or_else(
             || {
                 format!(
                     "{} ms · {}",
-                    cfg.wheel_reversal_ms,
+                    runtime
+                        .and_then(|settings| settings.reversal_ms)
+                        .or_else(|| profile_override.and_then(|override_| override_.reversal_ms))
+                        .unwrap_or(cfg.wheel_reversal_ms),
                     if cfg.wheel_reversal_is_default {
                         "application default"
                     } else {
@@ -499,8 +634,16 @@ fn device_overview_data(
             || {
                 format!(
                     "{} ms · {}",
-                    profile.dial_reversal_ms,
-                    if profile.dial_reversal_is_default {
+                    runtime
+                        .and_then(|settings| settings.reversal_ms)
+                        .or(saved.reversal_ms)
+                        .or_else(|| profile_override.and_then(|override_| override_.reversal_ms))
+                        .unwrap_or(profile.dial_reversal_ms),
+                    if profile_override.is_some_and(|override_| override_.reversal_ms.is_some()) {
+                        "device-profile override"
+                    } else if saved.reversal_ms.is_some() {
+                        "device override"
+                    } else if profile.dial_reversal_is_default {
                         "application default"
                     } else {
                         "inherited profile"
@@ -523,24 +666,45 @@ fn device_overview_data(
     .flatten()
     .collect::<std::collections::BTreeSet<_>>()
     .len();
+    let profile_custom = profile_override.map_or(0, |override_| {
+        override_.bindings.len()
+            + override_.cycles.len()
+            + override_.repeat.len()
+            + override_.cycle_repeat.len()
+            + override_.disabled_cycles.len()
+    });
     let mut lines = vec![
         format!("{} · {}", row.name, row.kind),
         format!("{} · {}", row.transport, row.state),
         format!(
-            "Saved profile: {} · device selection",
+            "Active profile: {} · device selection",
             effective_profile.name
         ),
         format!(
             "Group: {} · {}",
             group,
-            if saved.group.is_some() {
+            if profile_override.is_some_and(|override_| override_.group.is_some()) {
+                "device-profile override"
+            } else if saved.group.is_some() {
                 "device override"
             } else {
                 "inherited"
             }
         ),
-        format!("Custom binding overrides: {custom}"),
+        format!(
+            "Custom binding overrides: {} device-wide · {profile_custom} in this profile",
+            custom
+        ),
     ];
+    let profiles = if saved.profile_order.is_empty() {
+        cfg.profiles
+            .iter()
+            .map(|profile| profile.name.clone())
+            .collect::<Vec<_>>()
+    } else {
+        saved.profile_order.clone()
+    };
+    lines.push(format!("Available profiles: {}", profiles.join(", ")));
     if saved.driver == afsun::hardware::RemoteDriver::ID
         || saved.driver == afsun::hardware::RemoteDriver::BLUETOOTH_ID
     {
@@ -611,6 +775,7 @@ fn device_actions(row: &DeviceRow) -> Vec<String> {
     let has_filter = remote || row.driver.as_deref() == Some(afsun::hardware::mouse::Mouse::ID);
     let mut choices = Vec::new();
     if row.saved {
+        choices.push("Manage profiles".into());
         choices.push("Manage bindings".into());
         if row.state == "active" {
             choices.push("Detect and remap a control".into());
@@ -1163,6 +1328,10 @@ fn device_detail(row: &DeviceRow) -> Result<()> {
             return Ok(());
         }
         let result = match choices[choice].as_str() {
+            "Manage profiles" => {
+                device_profiles_screen(&current)?;
+                continue;
+            }
             "Manage bindings" => {
                 binding_browser(&current)?;
                 continue;
@@ -1263,6 +1432,262 @@ fn device_detail(row: &DeviceRow) -> Result<()> {
     }
 }
 
+fn device_profiles_screen(row: &DeviceRow) -> Result<()> {
+    loop {
+        let path = cli::path()?;
+        let cfg = Config::load(&path)?;
+        let device = cfg
+            .devices
+            .iter()
+            .flatten()
+            .find(|device| device.id == row.id)
+            .ok_or("device is not saved")?;
+        let assigned = if device.profile_order.is_empty() {
+            cfg.profiles
+                .iter()
+                .map(|profile| profile.name.clone())
+                .collect::<Vec<_>>()
+        } else {
+            device.profile_order.clone()
+        };
+        let active = daemon::active_device_settings(
+            &row.id,
+            row.driver.as_deref().is_some_and(|driver| {
+                driver == afsun::hardware::RemoteDriver::ID
+                    || driver == afsun::hardware::RemoteDriver::BLUETOOTH_ID
+            }),
+        )?
+        .map(|settings| settings.profile)
+        .unwrap_or_else(|| device.profile.clone());
+        let mut options = assigned
+            .iter()
+            .map(|name| format!("{}{}", if name == &active { "● " } else { "  " }, name))
+            .collect::<Vec<_>>();
+        options.extend([
+            "Create profile".into(),
+            "Duplicate profile".into(),
+            "Add existing profile".into(),
+            "Rename shared profile".into(),
+            "Reorder profiles".into(),
+            "Remove profile from device".into(),
+            "Delete unused shared profile".into(),
+            "Back".into(),
+        ]);
+        let Some(choice) = menu(
+            &format!("Devices / {} / Profiles", row.name),
+            format!(
+                "Active profile: {active} · selected profile is device-local; shared definitions remain reusable"
+            ),
+            &options,
+        )?
+        else {
+            return Ok(());
+        };
+        if choice < assigned.len() {
+            if assigned[choice] != active
+                && confirm(&format!("Activate {} for {}?", assigned[choice], row.name))?
+            {
+                match daemon::device_command(&path, &["profile", &row.id, &assigned[choice]]) {
+                    Ok(_) => show(
+                        "Profile selected",
+                        format!("{} is now active on this device.", assigned[choice]),
+                    ),
+                    Err(error) => show("Profile selection failed", error.to_string()),
+                }
+            }
+            continue;
+        }
+        match choice - assigned.len() {
+            0 => {
+                let Some(name) = line("New profile name: ")? else {
+                    continue;
+                };
+                if confirm(&format!(
+                    "Create shared profile {name} and add it only to {}?",
+                    row.name
+                ))? {
+                    if let Err(error) = daemon::client(&format!("profile create {}", name.trim())) {
+                        show("Profile creation failed", error.to_string());
+                        continue;
+                    }
+                    if let Err(error) =
+                        daemon::device_command(&path, &["profiles", &row.id, "add", name.trim()])
+                    {
+                        show("Profile assignment failed", error.to_string());
+                    }
+                }
+            }
+            1 => {
+                let names = cfg
+                    .profiles
+                    .iter()
+                    .map(|profile| profile.name.clone())
+                    .collect::<Vec<_>>();
+                let Some(source) = menu(
+                    "Duplicate profile",
+                    "The duplicate is not assigned to any device until explicitly added",
+                    &names,
+                )?
+                else {
+                    continue;
+                };
+                let Some(name) = line("New profile name: ")? else {
+                    continue;
+                };
+                if confirm(&format!(
+                    "Duplicate {} as {} and assign it to {}?",
+                    names[source],
+                    name.trim(),
+                    row.name
+                ))? {
+                    if let Err(error) = daemon::client(&format!(
+                        "profile duplicate {} {}",
+                        names[source],
+                        name.trim()
+                    )) {
+                        show("Profile duplication failed", error.to_string());
+                        continue;
+                    }
+                    if let Err(error) =
+                        daemon::device_command(&path, &["profiles", &row.id, "add", name.trim()])
+                    {
+                        show("Profile assignment failed", error.to_string());
+                    }
+                }
+            }
+            2 => {
+                let names = cfg
+                    .profiles
+                    .iter()
+                    .filter(|profile| !assigned.contains(&profile.name))
+                    .map(|profile| profile.name.clone())
+                    .collect::<Vec<_>>();
+                if names.is_empty() {
+                    show(
+                        "Add existing profile",
+                        "No unassigned shared profiles are available.",
+                    );
+                    continue;
+                }
+                if let Some(index) = menu(
+                    "Add existing profile",
+                    "Only this device's selectable profile list changes",
+                    &names,
+                )? {
+                    let _ = daemon::device_command(
+                        &path,
+                        &["profiles", &row.id, "add", &names[index]],
+                    )?;
+                }
+            }
+            3 => {
+                let Some(old) = menu(
+                    "Rename shared profile",
+                    "This updates references on devices that use the shared profile",
+                    &cfg.profiles
+                        .iter()
+                        .map(|profile| profile.name.clone())
+                        .collect::<Vec<_>>(),
+                )?
+                else {
+                    continue;
+                };
+                let old_name = &cfg.profiles[old].name;
+                let Some(name) = line("New shared profile name: ")? else {
+                    continue;
+                };
+                if confirm(&format!(
+                    "Rename shared profile {old_name} to {}?",
+                    name.trim()
+                ))? {
+                    match daemon::client(&format!("profile rename {old_name} {}", name.trim())) {
+                        Ok(text) => show("Profile renamed", text),
+                        Err(error) => show("Rename failed", error.to_string()),
+                    }
+                }
+            }
+            4 => {
+                let Some(from) = line("Move profile from position: ")? else {
+                    continue;
+                };
+                let Some(to) = line("Move profile to position: ")? else {
+                    continue;
+                };
+                if confirm(&format!("Reorder profile sequence for {}?", row.name))? {
+                    match daemon::device_command(
+                        &path,
+                        &["profiles", &row.id, "move", from.trim(), to.trim()],
+                    ) {
+                        Ok(text) => show("Profiles reordered", text),
+                        Err(error) => show("Reorder failed", error.to_string()),
+                    }
+                }
+            }
+            5 => {
+                let candidates = assigned
+                    .iter()
+                    .filter(|name| **name != active)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if let Some(index) = menu(
+                    "Remove profile from device",
+                    "This does not delete the shared profile; the active profile cannot be removed",
+                    &candidates,
+                )? && confirm(&format!(
+                    "Remove {} from {}'s selectable profiles?",
+                    candidates[index], row.name
+                ))? {
+                    match daemon::device_command(
+                        &path,
+                        &["profiles", &row.id, "remove", &candidates[index]],
+                    ) {
+                        Ok(text) => show("Profile removed from device", text),
+                        Err(error) => show("Profile removal failed", error.to_string()),
+                    }
+                }
+            }
+            6 => {
+                let names = cfg
+                    .profiles
+                    .iter()
+                    .filter(|profile| {
+                        !cfg.devices.iter().flatten().any(|device| {
+                            device.profile == profile.name
+                                || device
+                                    .profile_order
+                                    .iter()
+                                    .any(|name| name == &profile.name)
+                                || device.profile_overrides.contains_key(&profile.name)
+                        })
+                    })
+                    .map(|profile| profile.name.clone())
+                    .collect::<Vec<_>>();
+                if names.is_empty() {
+                    show(
+                        "Delete shared profile",
+                        "Every shared profile is currently referenced by a saved device.",
+                    );
+                    continue;
+                }
+                if let Some(index) = menu(
+                    "Delete unused shared profile",
+                    "Only unreferenced profile definitions can be deleted",
+                    &names,
+                )? && confirm(&format!(
+                    "Permanently delete shared profile {}?",
+                    names[index]
+                ))? {
+                    match daemon::client(&format!("profile delete {}", names[index])) {
+                        Ok(text) => show("Profile deleted", text),
+                        Err(error) => show("Profile deletion failed", error.to_string()),
+                    }
+                }
+            }
+            _ => return Ok(()),
+        }
+    }
+}
+
 fn device_settings_screen(row: &DeviceRow) -> Result<()> {
     let remote = row.driver.as_deref().is_some_and(|driver| {
         driver == afsun::hardware::RemoteDriver::ID
@@ -1275,6 +1700,7 @@ fn device_settings_screen(row: &DeviceRow) -> Result<()> {
     if remote || row.driver.as_deref() == Some(afsun::hardware::mouse::Mouse::ID) {
         options.push("Configure reversal filter".into());
     }
+    options.push("Configure a profile-specific setting".into());
     options.push("Back".into());
     loop {
         let Some(choice) = menu(
@@ -1310,6 +1736,99 @@ fn device_settings_screen(row: &DeviceRow) -> Result<()> {
                             "The setting was validated, persisted, and applied where active.",
                         ),
                         Err(error) => show("Device setting failed", error.to_string()),
+                    }
+                }
+            }
+            "Configure a profile-specific setting" => {
+                let path = cli::path()?;
+                let cfg = Config::load(&path)?;
+                let saved = cfg
+                    .devices
+                    .as_ref()
+                    .and_then(|devices| devices.iter().find(|device| device.id == row.id))
+                    .ok_or("device is not saved")?;
+                let profiles = if saved.profile_order.is_empty() {
+                    cfg.profiles
+                        .iter()
+                        .map(|profile| profile.name.clone())
+                        .collect::<Vec<_>>()
+                } else {
+                    saved.profile_order.clone()
+                };
+                let Some(profile_index) = menu(
+                    "Choose device profile",
+                    "This edits saved settings without activating the profile",
+                    &profiles,
+                )?
+                else {
+                    continue;
+                };
+                let profile = &profiles[profile_index];
+                let mut settings = vec!["Group".to_owned()];
+                if remote {
+                    settings.push("Dial mode".into());
+                }
+                if remote || row.driver.as_deref() == Some(afsun::hardware::mouse::Mouse::ID) {
+                    settings.push("Reversal filter".into());
+                }
+                let Some(setting_index) = menu(
+                    "Profile-specific setting",
+                    format!("Device: {} · Profile: {profile}", row.name),
+                    &settings,
+                )?
+                else {
+                    continue;
+                };
+                let setting = match settings[setting_index].as_str() {
+                    "Group" => "group",
+                    "Dial mode" => "dial",
+                    _ => "reversal-ms",
+                };
+                let value = if setting == "reversal-ms" {
+                    line("Reversal window in ms, or 'inherit': ")?
+                } else {
+                    let definition = cfg
+                        .profiles
+                        .iter()
+                        .find(|candidate| candidate.name == *profile)
+                        .ok_or("profile is unavailable")?;
+                    let values = if setting == "group" {
+                        definition
+                            .groups
+                            .iter()
+                            .map(|item| item.name.clone())
+                            .collect::<Vec<_>>()
+                    } else {
+                        definition
+                            .modes
+                            .iter()
+                            .map(|item| item.name.clone())
+                            .collect::<Vec<_>>()
+                    };
+                    let mut values = values;
+                    values.push("inherit".into());
+                    menu(
+                        "Choose setting",
+                        format!("Device: {} · Profile: {profile}", row.name),
+                        &values,
+                    )?
+                    .map(|index| values[index].clone())
+                };
+                if let Some(value) = value
+                    && confirm(&format!(
+                        "Set {setting} to {value} for {} in profile {profile}?",
+                        row.name
+                    ))?
+                {
+                    match daemon::device_command(
+                        &path,
+                        &["profile-setting", &row.id, profile, setting, value.trim()],
+                    ) {
+                        Ok(_) => show(
+                            "Profile setting saved",
+                            "The setting applies only when this device uses the selected profile.",
+                        ),
+                        Err(error) => show("Profile setting failed", error.to_string()),
                     }
                 }
             }
@@ -1574,6 +2093,7 @@ fn supported_unconfigured_controls(
 fn binding_browser(row: &DeviceRow) -> Result<()> {
     let mut selected = 0;
     let mut filter = String::new();
+    let mut viewed_profile = None::<String>;
     loop {
         let path = cli::path()?;
         let cfg = if path.exists() {
@@ -1581,7 +2101,16 @@ fn binding_browser(row: &DeviceRow) -> Result<()> {
         } else {
             Config::initial()?
         };
-        let all = binding_rows(&cfg, &row.id)?;
+        if viewed_profile.is_none() {
+            viewed_profile = cfg
+                .devices
+                .iter()
+                .flatten()
+                .find(|device| device.id == row.id)
+                .map(|device| device.profile.clone());
+        }
+        let profile_name = viewed_profile.as_deref().ok_or("device is not saved")?;
+        let all = binding_rows_for_profile(&cfg, &row.id, Some(profile_name))?;
         let visible = all
             .iter()
             .filter(|binding| {
@@ -1606,12 +2135,13 @@ fn binding_browser(row: &DeviceRow) -> Result<()> {
             items.push("Clear search".into());
         }
         items.extend([
+            "Change viewed profile".into(),
             "Show supported unconfigured controls".into(),
             "Detect and add a binding".into(),
             "Back".into(),
         ]);
         let Some(index) = menu_with_selection(
-            &format!("Devices / {} / Bindings", row.name),
+            &format!("Devices / {} / {} / Bindings", row.name, profile_name),
             "CONTROL       ACTION                    TYPE            SOURCE · Enter edits, Esc returns",
             &items,
             &mut selected,
@@ -1620,7 +2150,7 @@ fn binding_browser(row: &DeviceRow) -> Result<()> {
             return Ok(());
         };
         if index < action_count {
-            binding_editor(row, &visible[index])?;
+            binding_editor(row, &visible[index], profile_name)?;
             continue;
         }
         let mut next = action_count;
@@ -1640,6 +2170,32 @@ fn binding_browser(row: &DeviceRow) -> Result<()> {
             }
             next += 1;
         }
+        if index == next {
+            let saved = cfg
+                .devices
+                .iter()
+                .flatten()
+                .find(|device| device.id == row.id)
+                .ok_or("device is not saved")?;
+            let names = if saved.profile_order.is_empty() {
+                cfg.profiles
+                    .iter()
+                    .map(|profile| profile.name.clone())
+                    .collect::<Vec<_>>()
+            } else {
+                saved.profile_order.clone()
+            };
+            if let Some(profile) = menu(
+                &format!("Devices / {} / View profile", row.name),
+                "Viewing another profile does not activate it",
+                &names,
+            )? {
+                viewed_profile = Some(names[profile].clone());
+                selected = 0;
+            }
+            continue;
+        }
+        next += 1;
         if index == next {
             let unconfigured = supported_unconfigured_controls(row, &all)?;
             if unconfigured.is_empty() {
@@ -1666,7 +2222,7 @@ fn binding_browser(row: &DeviceRow) -> Result<()> {
                     cycle_repeat: Default::default(),
                     cycle_repeat_source: "Application default".into(),
                 };
-                binding_editor(row, &blank)?;
+                binding_editor(row, &blank, profile_name)?;
             }
             continue;
         }
@@ -1689,7 +2245,7 @@ fn binding_browser(row: &DeviceRow) -> Result<()> {
     }
 }
 
-fn binding_editor(device: &DeviceRow, binding: &BindingRow) -> Result<()> {
+fn binding_editor(device: &DeviceRow, binding: &BindingRow, profile: &str) -> Result<()> {
     let cycleable = afsun::config::cycleable_control(&binding.control);
     loop {
         let mut choices = vec!["Edit action".into()];
@@ -1749,11 +2305,11 @@ fn binding_editor(device: &DeviceRow, binding: &BindingRow) -> Result<()> {
             continue;
         }
         if choice == "Configure Hold-to-Repeat" {
-            repeat_editor(device, binding)?;
+            repeat_editor(device, binding, profile)?;
             return Ok(());
         }
         if choice == "Create cycle" || choice == "Edit cycle and repeat mode" {
-            cycle_editor(device, binding)?;
+            cycle_editor(device, binding, profile)?;
             return Ok(());
         }
         if choice == "Edit action" {
@@ -1773,18 +2329,90 @@ fn binding_editor(device: &DeviceRow, binding: &BindingRow) -> Result<()> {
             if action.is_empty() {
                 continue;
             }
+            let scope = binding_scope(&binding.source);
             let (args, prompt) = if action == "inherit" {
                 let args = if binding.kind.starts_with("Cycle")
                     || binding.source == "Device cycle disabled"
                 {
+                    match scope {
+                        "profile" => vec![
+                            "profile-cycle".to_owned(),
+                            device.id.clone(),
+                            profile.into(),
+                            binding.control.clone(),
+                            "inherit".into(),
+                        ],
+                        "shared" => {
+                            let cfg = Config::load(&cli::path()?)?;
+                            let definition = cfg
+                                .profiles
+                                .iter()
+                                .find(|candidate| candidate.name == profile)
+                                .ok_or("profile is unavailable")?;
+                            let group = cfg
+                                .devices
+                                .as_ref()
+                                .and_then(|devices| {
+                                    devices.iter().find(|saved| saved.id == device.id)
+                                })
+                                .and_then(|saved| {
+                                    saved
+                                        .profile_overrides
+                                        .get(profile)
+                                        .and_then(|override_| override_.group.as_ref())
+                                        .or(saved.group.as_ref())
+                                })
+                                .cloned()
+                                .unwrap_or_else(|| definition.group.clone());
+                            vec![
+                                "cycle".into(),
+                                profile.into(),
+                                group,
+                                binding.control.clone(),
+                                "clear".into(),
+                            ]
+                        }
+                        _ => vec![
+                            "cycle".to_owned(),
+                            device.id.clone(),
+                            binding.control.clone(),
+                            "inherit".into(),
+                        ],
+                    }
+                } else if scope == "profile" {
                     vec![
-                        "cycle",
-                        device.id.as_str(),
-                        binding.control.as_str(),
-                        "inherit",
+                        "profile-unbind".into(),
+                        device.id.clone(),
+                        profile.into(),
+                        binding.control.clone(),
+                    ]
+                } else if scope == "shared" {
+                    let cfg = Config::load(&cli::path()?)?;
+                    let saved = cfg
+                        .devices
+                        .as_ref()
+                        .and_then(|devices| devices.iter().find(|saved| saved.id == device.id))
+                        .ok_or("device is not saved")?;
+                    let definition = cfg
+                        .profiles
+                        .iter()
+                        .find(|candidate| candidate.name == profile)
+                        .ok_or("profile is unavailable")?;
+                    let group = saved
+                        .profile_overrides
+                        .get(profile)
+                        .and_then(|override_| override_.group.as_deref())
+                        .or(saved.group.as_deref())
+                        .unwrap_or(&definition.group)
+                        .to_owned();
+                    vec![
+                        "shared-unbind".into(),
+                        profile.into(),
+                        group,
+                        binding.control.clone(),
                     ]
                 } else {
-                    vec!["unbind", device.id.as_str(), binding.control.as_str()]
+                    vec!["unbind".into(), device.id.clone(), binding.control.clone()]
                 };
                 (
                     args,
@@ -1794,31 +2422,172 @@ fn binding_editor(device: &DeviceRow, binding: &BindingRow) -> Result<()> {
                     ),
                 )
             } else if action == "disabled" {
-                (
+                if scope == "profile" {
+                    let args = [
+                        "profile-disable-binding".to_owned(),
+                        device.id.clone(),
+                        profile.into(),
+                        binding.control.clone(),
+                    ];
+                    if confirm(&format!(
+                        "Explicitly disable {} for {} in profile {profile}?",
+                        binding.control, device.name
+                    ))? {
+                        let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+                        match daemon::device_command(&cli::path()?, &args) {
+                            Ok(_) => {
+                                show("Binding saved", "The profile-specific control is disabled.")
+                            }
+                            Err(error) => show("Binding update failed", error.to_string()),
+                        }
+                    }
+                    continue;
+                }
+                let args = if scope == "shared" {
+                    let cfg = Config::load(&cli::path()?)?;
+                    let saved = cfg
+                        .devices
+                        .as_ref()
+                        .and_then(|devices| devices.iter().find(|saved| saved.id == device.id))
+                        .ok_or("device is not saved")?;
+                    let definition = cfg
+                        .profiles
+                        .iter()
+                        .find(|candidate| candidate.name == profile)
+                        .ok_or("profile is unavailable")?;
+                    let group = saved
+                        .profile_overrides
+                        .get(profile)
+                        .and_then(|override_| override_.group.as_deref())
+                        .or(saved.group.as_deref())
+                        .unwrap_or(&definition.group)
+                        .to_owned();
                     vec![
-                        "disable-binding",
-                        device.id.as_str(),
-                        binding.control.as_str(),
-                    ],
+                        "shared-disable-binding".to_owned(),
+                        profile.into(),
+                        group,
+                        binding.control.clone(),
+                    ]
+                } else {
+                    vec![
+                        "disable-binding".into(),
+                        device.id.clone(),
+                        binding.control.clone(),
+                    ]
+                };
+                (
+                    args,
                     format!("Explicitly disable {} on {}?", binding.control, device.name),
                 )
             } else {
-                (
-                    vec![
-                        "bind",
-                        device.id.as_str(),
-                        binding.control.as_str(),
-                        action,
-                        "repeat",
-                        "keep",
+                let args = match scope {
+                    "profile" => vec![
+                        "profile-bind".to_owned(),
+                        device.id.clone(),
+                        profile.into(),
+                        binding.control.clone(),
+                        action.into(),
+                        "repeat".into(),
+                        "keep".into(),
                     ],
+                    "shared" => {
+                        let cfg = Config::load(&cli::path()?)?;
+                        let saved = cfg
+                            .devices
+                            .as_ref()
+                            .and_then(|devices| devices.iter().find(|saved| saved.id == device.id))
+                            .ok_or("device is not saved")?;
+                        let definition = cfg
+                            .profiles
+                            .iter()
+                            .find(|candidate| candidate.name == profile)
+                            .ok_or("profile is unavailable")?;
+                        let group = saved
+                            .profile_overrides
+                            .get(profile)
+                            .and_then(|override_| override_.group.as_deref())
+                            .or(saved.group.as_deref())
+                            .unwrap_or(&definition.group)
+                            .to_owned();
+                        vec![
+                            "shared-bind".to_owned(),
+                            profile.into(),
+                            group,
+                            binding.control.clone(),
+                            action.into(),
+                            "repeat".into(),
+                            "keep".into(),
+                        ]
+                    }
+                    _ => vec![
+                        "bind".to_owned(),
+                        device.id.clone(),
+                        binding.control.clone(),
+                        action.into(),
+                        "repeat".into(),
+                        "keep".into(),
+                    ],
+                };
+                (
+                    args,
                     format!(
                         "Set {} to {action} on {} only?",
                         binding.control, device.name
                     ),
                 )
             };
+            let mut prompt = prompt;
+            if scope == "shared" {
+                let config = Config::load(&cli::path()?)?;
+                let group = args.get(2).map(String::as_str).unwrap_or("");
+                let affected = config
+                    .devices
+                    .iter()
+                    .flatten()
+                    .filter(|saved| {
+                        let assigned = saved.profile_order.is_empty()
+                            || saved.profile_order.iter().any(|name| name == profile);
+                        let definition = config
+                            .profiles
+                            .iter()
+                            .find(|candidate| candidate.name == profile);
+                        let effective_group = saved
+                            .profile_overrides
+                            .get(profile)
+                            .and_then(|override_| override_.group.as_deref())
+                            .or(saved.group.as_deref())
+                            .or_else(|| definition.map(|definition| definition.group.as_str()));
+                        assigned && effective_group == Some(group)
+                    })
+                    .map(|saved| saved.name.clone())
+                    .collect::<Vec<_>>();
+                prompt = format!(
+                    "{prompt}\nShared change may affect: {}",
+                    if affected.is_empty() {
+                        "no enrolled devices".into()
+                    } else {
+                        affected.join(", ")
+                    }
+                );
+            }
+            if scope == "profile" {
+                let config = Config::load(&cli::path()?)?;
+                if let Some(global) = config
+                    .devices
+                    .iter()
+                    .flatten()
+                    .find(|saved| saved.id == device.id)
+                    .and_then(|saved| saved.bindings.get(&binding.control))
+                    && matches!(global.as_str(), "profile.next" | "profile.previous")
+                {
+                    prompt = format!(
+                        "Warning: this profile binding shadows global {} on this control.\n{prompt}",
+                        global
+                    );
+                }
+            }
             if confirm(&prompt)? {
+                let args = args.iter().map(String::as_str).collect::<Vec<_>>();
                 match daemon::device_command(&cli::path()?, &args) {
                     Ok(_) => show(
                         "Binding saved",
@@ -1832,32 +2601,55 @@ fn binding_editor(device: &DeviceRow, binding: &BindingRow) -> Result<()> {
         if choice == "Restore inherited behavior / native passthrough"
             || choice == "Explicitly disable control"
         {
-            let (op, prompt) = if choice == "Explicitly disable control" {
-                (
-                    "disable-binding",
-                    format!("Disable {} on {}?", binding.control, device.name),
+            let scope = binding_scope(&binding.source);
+            let cfg = Config::load(&cli::path()?)?;
+            let saved = cfg
+                .devices
+                .iter()
+                .flatten()
+                .find(|saved| saved.id == device.id)
+                .ok_or("device is not saved")?;
+            let definition = cfg
+                .profiles
+                .iter()
+                .find(|candidate| candidate.name == profile)
+                .ok_or("profile is unavailable")?;
+            let group = saved
+                .profile_overrides
+                .get(profile)
+                .and_then(|override_| override_.group.as_deref())
+                .or(saved.group.as_deref())
+                .unwrap_or(&definition.group);
+            let is_cycle =
+                binding.kind.starts_with("Cycle") || binding.source.contains("disabled cycle");
+            let disabling = choice == "Explicitly disable control";
+            let args = binding_scope_command(
+                scope,
+                &device.id,
+                profile,
+                group,
+                &binding.control,
+                is_cycle,
+                disabling,
+            );
+            let scope_label = match scope {
+                "profile" => format!("device profile {profile}"),
+                "shared" => format!("shared profile {profile}/{group}"),
+                _ => "all profiles on this device".into(),
+            };
+            let prompt = if disabling {
+                format!(
+                    "Explicitly disable {} for {} at the {scope_label} scope?",
+                    binding.control, device.name
                 )
             } else {
-                (
-                    if binding.kind.starts_with("Cycle")
-                        || binding.source == "Device cycle disabled"
-                    {
-                        "cycle-inherit"
-                    } else {
-                        "unbind"
-                    },
-                    format!(
-                        "Remove device overrides for {} on {}? Profile actions remain inherited; when none exists, native passthrough is restored.",
-                        binding.control, device.name,
-                    ),
+                format!(
+                    "Remove the override for {} on {} at the {scope_label} scope? The next lower-priority binding will become effective; native passthrough applies if no binding remains.",
+                    binding.control, device.name,
                 )
             };
             if confirm(&prompt)? {
-                let args = if op == "cycle-inherit" {
-                    vec!["cycle", &device.id, &binding.control, "inherit"]
-                } else {
-                    vec![op, &device.id, &binding.control]
-                };
+                let args = args.iter().map(String::as_str).collect::<Vec<_>>();
                 match daemon::device_command(&cli::path()?, &args) {
                     Ok(_) => show(
                         "Binding saved",
@@ -1879,7 +2671,7 @@ fn repeat_eligible(control: &str) -> bool {
         )
 }
 
-fn repeat_editor(device: &DeviceRow, binding: &BindingRow) -> Result<()> {
+fn repeat_editor(device: &DeviceRow, binding: &BindingRow, profile: &str) -> Result<()> {
     if !repeat_eligible(&binding.control) {
         show(
             "Repeat unavailable",
@@ -1905,6 +2697,32 @@ fn repeat_editor(device: &DeviceRow, binding: &BindingRow) -> Result<()> {
         return Ok(());
     }
     let path = cli::path()?;
+    let profile_scoped = binding.repeat_source == "Device / Profile";
+    let shared_prefix = if binding.repeat_source == "Shared profile" {
+        let cfg = Config::load(&path)?;
+        let definition = cfg
+            .profiles
+            .iter()
+            .find(|candidate| candidate.name == profile)
+            .ok_or("profile is unavailable")?;
+        let group = cfg
+            .devices
+            .iter()
+            .flatten()
+            .find(|saved| saved.id == device.id)
+            .and_then(|saved| {
+                saved
+                    .profile_overrides
+                    .get(profile)
+                    .and_then(|override_| override_.group.as_ref())
+                    .or(saved.group.as_ref())
+            })
+            .cloned()
+            .unwrap_or_else(|| definition.group.clone());
+        Some((group, binding.action.clone()))
+    } else {
+        None
+    };
     let (args, prompt) = match choice {
         0 => {
             let Some(values) = line("Initial delay and interval in ms (example: 300 100): ")?
@@ -1920,13 +2738,37 @@ fn repeat_editor(device: &DeviceRow, binding: &BindingRow) -> Result<()> {
                 return Ok(());
             }
             (
-                vec![
-                    "repeat".to_owned(),
-                    device.id.clone(),
-                    binding.control.clone(),
-                    fields[0].to_owned(),
-                    fields[1].to_owned(),
-                ],
+                if profile_scoped {
+                    vec![
+                        "profile-repeat".into(),
+                        device.id.clone(),
+                        profile.into(),
+                        binding.control.clone(),
+                        "enable".into(),
+                        fields[0].into(),
+                        fields[1].into(),
+                    ]
+                } else if let Some((group, action)) = &shared_prefix {
+                    vec![
+                        "shared-bind".into(),
+                        profile.into(),
+                        group.clone(),
+                        binding.control.clone(),
+                        action.clone(),
+                        "repeat".into(),
+                        "enable".into(),
+                        fields[0].into(),
+                        fields[1].into(),
+                    ]
+                } else {
+                    vec![
+                        "repeat".to_owned(),
+                        device.id.clone(),
+                        binding.control.clone(),
+                        fields[0].to_owned(),
+                        fields[1].to_owned(),
+                    ]
+                },
                 format!(
                     "Set Hold-to-Repeat timing to {} ms / {} ms for {}?",
                     fields[0], fields[1], binding.control
@@ -1934,21 +2776,61 @@ fn repeat_editor(device: &DeviceRow, binding: &BindingRow) -> Result<()> {
             )
         }
         1 => (
-            vec![
-                "repeat".to_owned(),
-                device.id.clone(),
-                binding.control.clone(),
-                "disable".into(),
-            ],
+            if profile_scoped {
+                vec![
+                    "profile-repeat".into(),
+                    device.id.clone(),
+                    profile.into(),
+                    binding.control.clone(),
+                    "disable".into(),
+                ]
+            } else if let Some((group, action)) = &shared_prefix {
+                vec![
+                    "shared-bind".into(),
+                    profile.into(),
+                    group.clone(),
+                    binding.control.clone(),
+                    action.clone(),
+                    "repeat".into(),
+                    "disable".into(),
+                ]
+            } else {
+                vec![
+                    "repeat".to_owned(),
+                    device.id.clone(),
+                    binding.control.clone(),
+                    "disable".into(),
+                ]
+            },
             format!("Disable custom repeat for {}?", binding.control),
         ),
         _ => (
-            vec![
-                "repeat".to_owned(),
-                device.id.clone(),
-                binding.control.clone(),
-                "inherit".into(),
-            ],
+            if profile_scoped {
+                vec![
+                    "profile-repeat".into(),
+                    device.id.clone(),
+                    profile.into(),
+                    binding.control.clone(),
+                    "inherit".into(),
+                ]
+            } else if let Some((group, action)) = &shared_prefix {
+                vec![
+                    "shared-bind".into(),
+                    profile.into(),
+                    group.clone(),
+                    binding.control.clone(),
+                    action.clone(),
+                    "repeat".into(),
+                    "inherit".into(),
+                ]
+            } else {
+                vec![
+                    "repeat".to_owned(),
+                    device.id.clone(),
+                    binding.control.clone(),
+                    "inherit".into(),
+                ]
+            },
             format!("Restore inherited repeat behavior for {}?", binding.control),
         ),
     };
@@ -1965,7 +2847,16 @@ fn repeat_editor(device: &DeviceRow, binding: &BindingRow) -> Result<()> {
     Ok(())
 }
 
-fn cycle_editor(device: &DeviceRow, binding: &BindingRow) -> Result<()> {
+fn cycle_editor(device: &DeviceRow, binding: &BindingRow, profile: &str) -> Result<()> {
+    let scope = if binding.source.contains("Device / Profile") {
+        "profile"
+    } else if binding.source.contains("Device / All profiles")
+        || binding.source == "Device cycle disabled"
+    {
+        "device"
+    } else {
+        "shared"
+    };
     let mut actions = binding.cycle_actions.clone();
     if actions.is_empty() && binding.action != "Native passthrough" && binding.action != "Unbound" {
         actions.push(binding.action.clone());
@@ -2098,10 +2989,53 @@ fn cycle_editor(device: &DeviceRow, binding: &BindingRow) -> Result<()> {
                             "Apply cycle operation '{operation}' to {}?",
                             binding.control
                         ))? {
-                            let _ = daemon::device_command(
-                                &cli::path()?,
-                                &["cycle", &device.id, &binding.control, operation],
-                            )?;
+                            let args = match scope {
+                                "profile" => vec![
+                                    "profile-cycle".to_owned(),
+                                    device.id.clone(),
+                                    profile.into(),
+                                    binding.control.clone(),
+                                    operation.into(),
+                                ],
+                                "shared" => {
+                                    let cfg = Config::load(&cli::path()?)?;
+                                    let definition = cfg
+                                        .profiles
+                                        .iter()
+                                        .find(|candidate| candidate.name == profile)
+                                        .ok_or("profile is unavailable")?;
+                                    let group = cfg
+                                        .devices
+                                        .as_ref()
+                                        .and_then(|devices| {
+                                            devices.iter().find(|saved| saved.id == device.id)
+                                        })
+                                        .and_then(|saved| {
+                                            saved
+                                                .profile_overrides
+                                                .get(profile)
+                                                .and_then(|override_| override_.group.as_ref())
+                                                .or(saved.group.as_ref())
+                                        })
+                                        .cloned()
+                                        .unwrap_or_else(|| definition.group.clone());
+                                    vec![
+                                        "cycle".into(),
+                                        profile.into(),
+                                        group,
+                                        binding.control.clone(),
+                                        "clear".into(),
+                                    ]
+                                }
+                                _ => vec![
+                                    "cycle".into(),
+                                    device.id.clone(),
+                                    binding.control.clone(),
+                                    operation.into(),
+                                ],
+                            };
+                            let refs = args.iter().map(String::as_str).collect::<Vec<_>>();
+                            let _ = daemon::device_command(&cli::path()?, &refs)?;
                         }
                         return Ok(());
                     }
@@ -2163,16 +3097,58 @@ fn cycle_editor(device: &DeviceRow, binding: &BindingRow) -> Result<()> {
                     show("Cycle not saved", error.to_string());
                     continue;
                 }
-                let mut args = vec![
-                    "cycle-config".to_owned(),
-                    device.id.clone(),
-                    binding.control.clone(),
-                ];
+                let mut args = match scope {
+                    "profile" => vec![
+                        "profile-cycle-config".to_owned(),
+                        device.id.clone(),
+                        profile.into(),
+                        binding.control.clone(),
+                    ],
+                    "shared" => {
+                        let cfg = Config::load(&cli::path()?)?;
+                        let definition = cfg
+                            .profiles
+                            .iter()
+                            .find(|candidate| candidate.name == profile)
+                            .ok_or("profile is unavailable")?;
+                        let group = cfg
+                            .devices
+                            .as_ref()
+                            .and_then(|devices| devices.iter().find(|saved| saved.id == device.id))
+                            .and_then(|saved| {
+                                saved
+                                    .profile_overrides
+                                    .get(profile)
+                                    .and_then(|override_| override_.group.as_ref())
+                                    .or(saved.group.as_ref())
+                            })
+                            .cloned()
+                            .unwrap_or_else(|| definition.group.clone());
+                        vec![
+                            "shared-cycle-config".into(),
+                            profile.into(),
+                            group,
+                            binding.control.clone(),
+                        ]
+                    }
+                    _ => vec![
+                        "cycle-config".to_owned(),
+                        device.id.clone(),
+                        binding.control.clone(),
+                    ],
+                };
                 args.extend(repeat_mode.clone());
                 args.push("replace".into());
                 args.extend(actions.iter().cloned());
+                let scope_text = match scope {
+                    "profile" => format!("This device / {profile}"),
+                    "shared" => {
+                        format!("Shared profile {profile} (devices inheriting this profile/group)")
+                    }
+                    _ => "This device / all profiles".into(),
+                };
                 let preview = format!(
-                    "Device: {}\nControl: {}\nActions:\n{}\nCycle repeat: {}\nScope: this device only",
+                    "Device: {}\nControl: {}\nActions:\n{}\nCycle repeat: {}\nScope: {scope_text}",
                     device.name,
                     binding.control,
                     actions
@@ -2204,10 +3180,53 @@ fn cycle_editor(device: &DeviceRow, binding: &BindingRow) -> Result<()> {
                     "{operation} cycle for {} on {}?",
                     binding.control, device.name
                 ))? {
-                    match daemon::device_command(
-                        &cli::path()?,
-                        &["cycle", &device.id, &binding.control, operation],
-                    ) {
+                    let args = match scope {
+                        "profile" => vec![
+                            "profile-cycle".to_owned(),
+                            device.id.clone(),
+                            profile.into(),
+                            binding.control.clone(),
+                            operation.into(),
+                        ],
+                        "shared" => {
+                            let cfg = Config::load(&cli::path()?)?;
+                            let definition = cfg
+                                .profiles
+                                .iter()
+                                .find(|candidate| candidate.name == profile)
+                                .ok_or("profile is unavailable")?;
+                            let group = cfg
+                                .devices
+                                .as_ref()
+                                .and_then(|devices| {
+                                    devices.iter().find(|saved| saved.id == device.id)
+                                })
+                                .and_then(|saved| {
+                                    saved
+                                        .profile_overrides
+                                        .get(profile)
+                                        .and_then(|override_| override_.group.as_ref())
+                                        .or(saved.group.as_ref())
+                                })
+                                .cloned()
+                                .unwrap_or_else(|| definition.group.clone());
+                            vec![
+                                "cycle".into(),
+                                profile.into(),
+                                group,
+                                binding.control.clone(),
+                                "clear".into(),
+                            ]
+                        }
+                        _ => vec![
+                            "cycle".into(),
+                            device.id.clone(),
+                            binding.control.clone(),
+                            operation.into(),
+                        ],
+                    };
+                    let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+                    match daemon::device_command(&cli::path()?, &args) {
                         Ok(_) => show("Cycle updated", "The selected device cycle was updated."),
                         Err(error) => show("Cycle update failed", error.to_string()),
                     }
@@ -2777,6 +3796,48 @@ pub fn run() -> Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn binding_browser_removal_and_disable_keep_original_scope() {
+        let cases = [
+            (
+                "Device / Profile",
+                "profile",
+                vec!["profile-unbind", "device", "Terminal", "K1"],
+                vec!["profile-disable-binding", "device", "Terminal", "K1"],
+                vec!["profile-cycle", "device", "Terminal", "K1", "inherit"],
+            ),
+            (
+                "Device / All profiles",
+                "device",
+                vec!["unbind", "device", "K1"],
+                vec!["disable-binding", "device", "K1"],
+                vec!["cycle", "device", "K1", "inherit"],
+            ),
+            (
+                "Shared profile",
+                "shared",
+                vec!["shared-unbind", "Terminal", "drawing", "K1"],
+                vec!["shared-disable-binding", "Terminal", "drawing", "K1"],
+                vec!["cycle", "Terminal", "drawing", "K1", "clear"],
+            ),
+        ];
+        for (source, scope, unbind, disable, clear_cycle) in cases {
+            assert_eq!(binding_scope(source), scope);
+            assert_eq!(
+                binding_scope_command(scope, "device", "Terminal", "drawing", "K1", false, false),
+                unbind
+            );
+            assert_eq!(
+                binding_scope_command(scope, "device", "Terminal", "drawing", "K1", false, true),
+                disable
+            );
+            assert_eq!(
+                binding_scope_command(scope, "device", "Terminal", "drawing", "K1", true, false),
+                clear_cycle
+            );
+        }
+    }
+
     fn saved(id: &str, name: &str, driver: &str, enabled: bool) -> afsun::devices::SavedDevice {
         afsun::devices::SavedDevice {
             id: id.into(),
@@ -2786,6 +3847,8 @@ mod tests {
             name: name.into(),
             enabled,
             profile: "personal".into(),
+            profile_order: Vec::new(),
+            profile_overrides: Default::default(),
             group: None,
             dial: None,
             bindings: Default::default(),
@@ -3144,7 +4207,7 @@ mod tests {
         assert!(body.contains("HP Keyboard · Keyboard"));
         assert!(body.contains("USB · active"));
         assert!(body.contains(&format!("Active runtime: profile {profile_name} · group")));
-        assert!(body.contains("Custom binding overrides: 0"));
+        assert!(body.contains("Custom binding overrides: 0 device-wide · 0 in this profile"));
         assert!(!body.contains("Dial reversal"));
         let disconnected = DeviceRow {
             state: "disconnected".into(),
@@ -3152,7 +4215,7 @@ mod tests {
         };
         let body = device_overview_data(&disconnected, &cfg, None).unwrap();
         assert!(body.contains("Active runtime: unavailable"));
-        assert!(body.contains("Saved profile:"));
+        assert!(body.contains("Active profile:"));
         assert!(!body.contains("Active runtime: profile"));
     }
 
@@ -3182,19 +4245,54 @@ mod tests {
             afsun::config::RepeatPolicy::enabled(300, 100),
         );
         cfg.devices = Some(vec![device]);
-        let rows = binding_rows(&cfg, "keyboard-id").unwrap();
+        let rows = binding_rows_for_profile(&cfg, "keyboard-id", None).unwrap();
         let profile_binding = rows.iter().find(|row| row.control == "KEY_A").unwrap();
         assert_eq!(profile_binding.action, "KEY_B");
-        assert_eq!(profile_binding.source, "Profile");
+        assert_eq!(profile_binding.source, "Shared profile");
         let device_binding = rows.iter().find(|row| row.control == "KEY_F").unwrap();
         assert_eq!(device_binding.action, "Ctrl+KEY_G");
-        assert_eq!(device_binding.source, "Device override");
+        assert_eq!(device_binding.source, "Device / All profiles");
         assert!(device_binding.kind.contains("Hold Repeat"));
-        assert_eq!(device_binding.repeat_source, "Device override");
+        assert_eq!(device_binding.repeat_source, "Device / All profiles");
         let cycle = rows.iter().find(|row| row.control == "KEY_C").unwrap();
         assert_eq!(cycle.action, "KEY_D → KEY_E");
         assert!(cycle.kind.starts_with("Cycle"));
-        assert_eq!(cycle.source, "Profile");
+        assert_eq!(cycle.source, "Shared profile");
+    }
+
+    #[test]
+    fn binding_browser_reports_three_scope_precedence_and_selected_profile() {
+        let mut cfg = Config::initial().unwrap();
+        let mut device = saved(
+            "keyboard-scopes",
+            "Keyboard",
+            afsun::hardware::keyboard::Keyboard::ID,
+            true,
+        );
+        device.profile_order = vec![cfg.profiles[0].name.clone()];
+        device.bindings.insert("KEY_A".into(), "KEY_Z".into());
+        cfg.profiles[0].groups[0]
+            .buttons
+            .insert("KEY_A".into(), "KEY_B".into());
+        cfg.profiles[0].groups[0]
+            .buttons
+            .insert("KEY_C".into(), "KEY_D".into());
+        let profile_name = cfg.profiles[0].name.clone();
+        device
+            .profile_overrides
+            .entry(profile_name.clone())
+            .or_default()
+            .bindings
+            .insert("KEY_A".into(), "KEY_C".into());
+        cfg.devices = Some(vec![device]);
+
+        let rows = binding_rows_for_profile(&cfg, "keyboard-scopes", Some(&profile_name)).unwrap();
+        let top = rows.iter().find(|row| row.control == "KEY_A").unwrap();
+        assert_eq!(top.action, "KEY_C");
+        assert_eq!(top.source, "Device / Profile");
+        let global = rows.iter().find(|row| row.control == "KEY_C").unwrap();
+        assert_eq!(global.action, "KEY_D");
+        assert_eq!(global.source, "Shared profile");
     }
 
     #[test]
@@ -3211,11 +4309,11 @@ mod tests {
             .insert("DIAL_PRESS".into(), "dial.next_mode".into());
         cfg.devices = Some(vec![device]);
 
-        let standard = binding_rows(&cfg, "remote-id").unwrap();
+        let standard = binding_rows_for_profile(&cfg, "remote-id", None).unwrap();
         assert!(!standard.iter().any(|row| row.control == "DIAL_PRESS"));
 
         cfg.devices.as_mut().unwrap()[0].remote_mode = afsun::devices::RemoteMode::Vendor;
-        let vendor = binding_rows(&cfg, "remote-id").unwrap();
+        let vendor = binding_rows_for_profile(&cfg, "remote-id", None).unwrap();
         assert!(vendor.iter().any(|row| row.control == "DIAL_PRESS"));
     }
 

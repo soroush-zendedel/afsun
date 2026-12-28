@@ -191,6 +191,131 @@ fn check_replays_saved_window_and_resets_each_phase_without_logging() {
 }
 
 #[test]
+fn device_profile_cli_persists_associations_and_scoped_bindings() {
+    use afsun::{config::Config, devices::SavedDevice};
+    let dir = std::env::temp_dir().join(format!("afsun-profile-cli-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let mut service = TestService { dir, child: None };
+    service.ok("init");
+    let file = service.dir.join("config.toml");
+    let mut cfg = Config::load(&file).unwrap();
+    let mut profile = cfg.profiles[0].clone();
+    profile.name = "Firefox".into();
+    cfg.profiles.push(profile);
+    let id = "0005-28bd-0202-b66393a63323a66333a66353a64333a6332";
+    cfg.devices = Some(vec![SavedDevice {
+        id: id.into(),
+        identity_policy: afsun::devices::IdentityPolicy::Bluetooth,
+        driver: "bluetooth-28bd-0202".into(),
+        remote_mode: Default::default(),
+        name: "Fixture remote".into(),
+        enabled: false,
+        profile: "personal".into(),
+        profile_order: vec!["personal".into()],
+        profile_overrides: Default::default(),
+        group: None,
+        dial: None,
+        bindings: Default::default(),
+        repeat: Default::default(),
+        cycles: Default::default(),
+        disabled_cycles: Default::default(),
+        cycle_repeat: Default::default(),
+        reversal_ms: None,
+    }]);
+    cfg.save(&file).unwrap();
+    service.ok(&format!("devices profiles {id} add Firefox"));
+    service.ok(&format!("devices profile-bind {id} Firefox K1 Ctrl+L"));
+    service.ok(&format!("devices profile-disable-binding {id} Firefox K2"));
+    service.ok(&format!("devices profile-unbind {id} Firefox K1"));
+    service.ok(&format!("devices profile-setting {id} Firefox dial scroll"));
+    service.ok(&format!(
+        "devices profile-setting {id} Firefox reversal-ms 200"
+    ));
+    service.ok(&format!(
+        "devices profile-cycle {id} Firefox K3 replace KEY_A KEY_B"
+    ));
+    service.ok(&format!(
+        "devices profile-cycle-repeat {id} Firefox K3 cycle 400 150"
+    ));
+    assert!(
+        service
+            .ok(&format!("devices profile-cycle {id} Firefox K3 list"))
+            .contains("KEY_A")
+    );
+    let loaded = Config::load(&file).unwrap();
+    let saved = loaded
+        .devices
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|device| device.id == id)
+        .unwrap();
+    assert_eq!(saved.profile_order, ["personal", "Firefox"]);
+    assert!(
+        !saved.profile_overrides["Firefox"]
+            .bindings
+            .contains_key("K1")
+    );
+    assert_eq!(
+        saved.profile_overrides["Firefox"].bindings["K2"],
+        "disabled"
+    );
+    assert_eq!(
+        saved.profile_overrides["Firefox"].dial.as_deref(),
+        Some("scroll")
+    );
+    assert_eq!(saved.profile_overrides["Firefox"].reversal_ms, Some(200));
+    assert_eq!(
+        saved.profile_overrides["Firefox"].cycles["K3"],
+        ["KEY_A", "KEY_B"]
+    );
+    assert_eq!(
+        saved.profile_overrides["Firefox"].cycle_repeat["K3"].repeat_interval_ms,
+        150
+    );
+    service.ok(&format!("devices profile-cycle {id} Firefox K3 inherit"));
+    service.ok(&format!(
+        "devices profile-cycle-repeat {id} Firefox K3 inherit"
+    ));
+    service.ok(&format!(
+        "devices profile-setting {id} Firefox dial inherit"
+    ));
+    service.ok(&format!(
+        "devices profile-setting {id} Firefox reversal-ms inherit"
+    ));
+    let restored = Config::load(&file).unwrap();
+    let scoped = &restored.devices.as_ref().unwrap()[0].profile_overrides["Firefox"];
+    assert!(!scoped.cycles.contains_key("K3"));
+    assert!(!scoped.cycle_repeat.contains_key("K3"));
+    assert_eq!(scoped.dial, None);
+    assert_eq!(scoped.reversal_ms, None);
+    service.child = Some(service.command("daemon --simulate").spawn().unwrap());
+    for _ in 0..100 {
+        if service.dir.join("afsun/control.sock").exists() {
+            break;
+        }
+        sleep(Duration::from_millis(10));
+    }
+    service.ok("profile duplicate Firefox WorkCopy");
+    let duplicated = Config::load(&file).unwrap();
+    assert!(
+        duplicated
+            .profiles
+            .iter()
+            .any(|profile| profile.name == "WorkCopy")
+    );
+    assert!(
+        !duplicated.devices.as_ref().unwrap()[0]
+            .profile_order
+            .contains(&"WorkCopy".into())
+    );
+    assert!(
+        !service.call("profile delete Firefox").status.success(),
+        "a profile referenced by a saved device cannot be deleted"
+    );
+}
+
+#[test]
 fn managed_ipc_retains_disconnected_entries_and_rejects_bad_reload_across_restarts() {
     use afsun::{config::Config, devices::SavedDevice};
     let dir = std::env::temp_dir().join(format!("afsun-managed-test-{}", std::process::id()));
@@ -209,6 +334,8 @@ fn managed_ipc_retains_disconnected_entries_and_rejects_bad_reload_across_restar
         name: "Fixture".into(),
         enabled: true,
         profile: "personal".into(),
+        profile_order: Vec::new(),
+        profile_overrides: Default::default(),
         group: None,
         dial: None,
         bindings: Default::default(),
@@ -256,6 +383,12 @@ fn managed_ipc_retains_disconnected_entries_and_rejects_bad_reload_across_restar
         if round == 0 {
             service.ok(&format!("devices disable {id}"));
             service.ok("profile create work");
+            let frozen = Config::load(&file).unwrap();
+            assert_eq!(
+                frozen.devices.as_ref().unwrap()[0].profile_order,
+                ["personal"]
+            );
+            service.ok(&format!("devices profiles {id} add work"));
             service.ok(&format!("devices profile {id} work"));
             service.ok(&format!("devices group {id} navigation"));
             service.ok(&format!("devices dial {id} scroll"));

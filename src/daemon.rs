@@ -339,7 +339,10 @@ pub fn device_command(path: &Path, args: &[&str]) -> Result<String> {
     {
         return Err("invalid device argument".into());
     }
-    let read_only = matches!(args, [] | ["inspect" | "preview", _]);
+    let read_only = matches!(
+        args,
+        [] | ["inspect" | "preview", _] | ["profiles", _, "list"]
+    );
     let socket = socket_path(!read_only)?;
     match UnixStream::connect(&socket) {
         Ok(stream) => return exchange(stream, &format!("devices {}", args.join(" "))),
@@ -391,6 +394,32 @@ impl WizardCapture {
     }
 }
 impl Session {
+    fn persist_active_profile(&mut self, id: &str, profile: &str, path: &Path) -> Result<()> {
+        if Config::load(path)? != self.persisted {
+            return Err(
+                "configuration changed on disk; active profile could not be persisted".into(),
+            );
+        }
+        let mut next = self.persisted.clone();
+        let entry = next
+            .devices
+            .as_mut()
+            .and_then(|devices| devices.iter_mut().find(|device| device.id == id))
+            .ok_or("active device is no longer saved")?;
+        if !entry.profile_order.is_empty()
+            && !entry.profile_order.iter().any(|name| name == profile)
+        {
+            return Err("active profile is not in this device's selectable profile list".into());
+        }
+        entry.profile = profile.to_owned();
+        next.validate()?;
+        next.save(path)?;
+        self.persisted = next.clone();
+        self.engine.cfg.devices = next.devices;
+        self.fleet.note_profile_persisted(id, profile);
+        Ok(())
+    }
+
     fn press(
         engine: &mut Engine,
         commands: &mut crate::activity::Commands,
@@ -534,27 +563,36 @@ impl Session {
             .flatten()
             .find(|device| device.id == id)
             .ok_or("device is not saved")?;
+        let profile_override = saved.profile_overrides.get(&profile.name);
         let action = match control {
             "+" => Some(profile.modes[mi].clockwise.as_str()),
             "-" => Some(profile.modes[mi].counterclockwise.as_str()),
             "DIAL_PRESS" => Some(profile.center.as_str()),
             _ => profile.groups[gi].buttons.get(control).map(String::as_str),
         };
-        let (action, source) = if saved.bindings.contains_key(control) {
-            (action.unwrap_or("disabled"), "device override")
-        } else if let Some(action) = action {
-            (action, "inherited from profile")
-        } else if matches!(
-            saved.driver.as_str(),
-            afsun::hardware::keyboard::Keyboard::ID | afsun::hardware::mouse::Mouse::ID
-        ) {
-            ("Native passthrough", "unmapped control")
-        } else {
-            ("Unbound", "no profile binding")
-        };
+        let (action, source) =
+            if profile_override.is_some_and(|override_| override_.bindings.contains_key(control)) {
+                (action.unwrap_or("disabled"), "device profile override")
+            } else if saved.bindings.contains_key(control) {
+                (action.unwrap_or("disabled"), "device all-profile override")
+            } else if let Some(action) = action {
+                (action, "inherited from profile")
+            } else if matches!(
+                saved.driver.as_str(),
+                afsun::hardware::keyboard::Keyboard::ID | afsun::hardware::mouse::Mouse::ID
+            ) {
+                ("Native passthrough", "unmapped control")
+            } else {
+                ("Unbound", "no profile binding")
+            };
         let profile_repeat = profile.groups[gi].repeat.get(control).copied();
-        let (repeat, repeat_source) = if let Some(policy) = saved.repeat.get(control).copied() {
-            (Some(policy), "device override")
+        let (repeat, repeat_source) = if let Some(policy) = profile_override
+            .and_then(|override_| override_.repeat.get(control))
+            .copied()
+        {
+            (Some(policy), "device profile override")
+        } else if let Some(policy) = saved.repeat.get(control).copied() {
+            (Some(policy), "device all-profile override")
         } else if let Some(policy) = profile_repeat {
             (Some(policy), "inherited from profile")
         } else {
@@ -573,8 +611,12 @@ impl Session {
             .get(control)
             .copied()
             .unwrap_or_default();
-        let cycle_repeat_source = if saved.cycle_repeat.contains_key(control) {
-            "device override"
+        let cycle_repeat_source = if profile_override
+            .is_some_and(|override_| override_.cycle_repeat.contains_key(control))
+        {
+            "device profile override"
+        } else if saved.cycle_repeat.contains_key(control) {
+            "device all-profile override"
         } else if profile.groups[gi].cycle_repeat.contains_key(control) {
             "inherited from profile"
         } else {
@@ -630,10 +672,16 @@ impl Session {
         } else {
             action
         };
-        let cycle_source = if saved.disabled_cycles.contains(control) {
-            "disabled by device override"
+        let cycle_source = if profile_override
+            .is_some_and(|override_| override_.disabled_cycles.contains(control))
+        {
+            "disabled by device-profile override"
+        } else if profile_override.is_some_and(|override_| override_.cycles.contains_key(control)) {
+            "device profile override"
+        } else if saved.disabled_cycles.contains(control) {
+            "disabled by global device override"
         } else if saved.cycles.contains_key(control) {
-            "device override"
+            "global device override"
         } else if cycle.is_some() {
             "inherited from profile"
         } else {
@@ -648,13 +696,14 @@ impl Session {
             source
         };
         Ok(format!(
-            "{action}\t{source}\t{}\t{}\t{delay}\t{interval}\t{repeat_source}\t{}\t{cycle_source}\t{fallback}\t{:?}\t{}\t{}\t{cycle_repeat_source}",
+            "{action}\t{source}\t{}\t{}\t{delay}\t{interval}\t{repeat_source}\t{}\t{cycle_source}\t{fallback}\t{:?}\t{}\t{}\t{cycle_repeat_source}\t{}",
             profile.name,
             if enabled { "enabled" } else { "disabled" },
             cycle.map_or_else(String::new, |actions| actions.join("\u{1f}")),
             cycle_repeat_name,
             cycle_repeat.repeat_delay_ms,
             cycle_repeat.repeat_interval_ms,
+            profile.groups[gi].name,
         ))
     }
 
@@ -748,6 +797,11 @@ impl Session {
         let words: Vec<_> = request.split_whitespace().collect();
         let (i, g, m) = self.engine.indices();
         let mut cfg = self.engine.cfg.clone();
+        let prior_profile_names = cfg
+            .profiles
+            .iter()
+            .map(|profile| profile.name.clone())
+            .collect::<Vec<_>>();
         let p = &mut cfg.profiles[i];
         let mut save = false;
         match words.as_slice() {
@@ -788,7 +842,20 @@ impl Session {
                             | "repeat"
                             | "cycle"
                             | "cycle-config"
-                            | "cycle-repeat",
+                            | "cycle-repeat"
+                            | "profiles"
+                            | "profile-bind"
+                            | "profile-unbind"
+                            | "profile-disable-binding"
+                            | "profile-repeat"
+                            | "profile-setting"
+                            | "profile-cycle"
+                            | "profile-cycle-repeat"
+                            | "profile-cycle-config"
+                            | "shared-cycle-config"
+                            | "shared-bind"
+                            | "shared-unbind"
+                            | "shared-disable-binding",
                         ..
                     ]
                 ) && Config::load(path)? != self.persisted
@@ -1088,13 +1155,18 @@ impl Session {
                 }
                 *name = to.to_string();
                 if *kind == "profile" {
-                    for d in cfg
-                        .devices
-                        .iter_mut()
-                        .flatten()
-                        .filter(|d| d.profile == *from)
-                    {
-                        d.profile = to.to_string();
+                    for d in cfg.devices.iter_mut().flatten() {
+                        if d.profile == *from {
+                            d.profile = to.to_string();
+                        }
+                        for item in &mut d.profile_order {
+                            if item == from {
+                                *item = to.to_string();
+                            }
+                        }
+                        if let Some(overrides) = d.profile_overrides.remove(*from) {
+                            d.profile_overrides.insert(to.to_string(), overrides);
+                        }
                     }
                 } else if *kind == "group" {
                     for d in
@@ -1124,6 +1196,13 @@ impl Session {
                     .ok_or("unknown name")?;
                 match *kind {
                     "profile" if index != i => {
+                        if cfg.devices.iter().flatten().any(|device| {
+                            device.profile == *name
+                                || device.profile_order.iter().any(|item| item == name)
+                                || device.profile_overrides.contains_key(*name)
+                        }) {
+                            return Err("profile is referenced by a saved device; remove its device association and overrides first".into());
+                        }
                         cfg.profiles.remove(index);
                     }
                     "group" if index != g => {
@@ -1139,6 +1218,11 @@ impl Session {
             [kind, "create", name] => {
                 match *kind {
                     "profile" => {
+                        for device in cfg.devices.iter_mut().flatten() {
+                            if device.profile_order.is_empty() {
+                                device.profile_order = prior_profile_names.clone();
+                            }
+                        }
                         let mut item = p.clone();
                         item.name = name.to_string();
                         cfg.profiles.push(item)
@@ -1155,6 +1239,25 @@ impl Session {
                     }
                     _ => return Err("expected profile, group or dial".into()),
                 }
+                save = true;
+            }
+            ["profile", "duplicate", source, name] => {
+                if cfg.profiles.iter().any(|profile| profile.name == *name) {
+                    return Err("profile name already exists".into());
+                }
+                let mut profile = cfg
+                    .profiles
+                    .iter()
+                    .find(|profile| profile.name == *source)
+                    .cloned()
+                    .ok_or("unknown source profile")?;
+                for device in cfg.devices.iter_mut().flatten() {
+                    if device.profile_order.is_empty() {
+                        device.profile_order = prior_profile_names.clone();
+                    }
+                }
+                profile.name = (*name).into();
+                cfg.profiles.push(profile);
                 save = true;
             }
             [kind, "activate", target] | [kind, target @ ("next" | "previous")] => {
@@ -1397,6 +1500,7 @@ impl Session {
                     Ok(batch) => {
                         let routed = self.capture_managed_inputs(id, batch);
                         let slot = self.fleet.active.get_mut(id).unwrap();
+                        let previous_profile = slot.engine.cfg.active_profile.clone();
                         let events = Self::map_inputs(
                             &mut slot.engine,
                             &mut self.commands,
@@ -1404,6 +1508,24 @@ impl Session {
                             false,
                             routed,
                         )?;
+                        let active_profile = self
+                            .fleet
+                            .active
+                            .get(id)
+                            .unwrap()
+                            .engine
+                            .cfg
+                            .active_profile
+                            .clone();
+                        if active_profile != previous_profile
+                            && let Err(error) =
+                                self.persist_active_profile(id, &active_profile, path)
+                        {
+                            self.detail = format!(
+                                "profile changed to {active_profile}, but selection was not persisted: {error}"
+                            );
+                            eprintln!("afsun: {}", self.detail);
+                        }
                         self.fleet.owners.merge(id, events)
                     }
                     Err(e)
@@ -1518,6 +1640,8 @@ mod runtime_inspection_tests {
             name: "remote".into(),
             enabled: true,
             profile: "personal".into(),
+            profile_order: Vec::new(),
+            profile_overrides: Default::default(),
             group: None,
             dial: None,
             bindings: Default::default(),
@@ -1547,6 +1671,8 @@ mod runtime_inspection_tests {
             name: "remote".into(),
             enabled: true,
             profile: "personal".into(),
+            profile_order: Vec::new(),
+            profile_overrides: Default::default(),
             group: None,
             dial: None,
             bindings: Default::default(),
@@ -1888,6 +2014,52 @@ mod tests {
         }
     }
 
+    #[test]
+    fn managed_profile_persistence_is_device_local_and_survives_reload() {
+        let mut state = simulated();
+        let id = "0005-28bd-0202-b66393a63323a66333a66353a64333a6332";
+        let mut cfg = state.persisted.clone();
+        let mut firefox = cfg.profiles[0].clone();
+        firefox.name = "Firefox".into();
+        cfg.profiles.push(firefox);
+        let mut device = afsun::devices::SavedDevice {
+            id: id.into(),
+            identity_policy: afsun::devices::IdentityPolicy::Bluetooth,
+            driver: afsun::hardware::RemoteDriver::BLUETOOTH_ID.into(),
+            remote_mode: afsun::devices::RemoteMode::StandardHid,
+            name: "Fixture remote".into(),
+            enabled: false,
+            profile: "personal".into(),
+            profile_order: vec!["personal".into(), "Firefox".into()],
+            profile_overrides: Default::default(),
+            group: None,
+            dial: None,
+            bindings: Default::default(),
+            repeat: Default::default(),
+            cycles: Default::default(),
+            disabled_cycles: Default::default(),
+            cycle_repeat: Default::default(),
+            reversal_ms: None,
+        };
+        device.bindings.insert("K9".into(), "profile.next".into());
+        let mut other = device.clone();
+        other.id = "0005-28bd-0202-b66393a63323a66333a66353a64333a6333".into();
+        other.name = "Other remote".into();
+        other.profile_order = vec!["personal".into()];
+        cfg.devices = Some(vec![device, other]);
+        cfg.validate().unwrap();
+        let path =
+            std::env::temp_dir().join(format!("afsun-profile-persist-{}.toml", std::process::id()));
+        cfg.save(&path).unwrap();
+        state.persisted = cfg.clone();
+        state.engine.cfg = cfg;
+        state.persist_active_profile(id, "Firefox", &path).unwrap();
+        let saved = Config::load(&path).unwrap();
+        assert_eq!(saved.devices.as_ref().unwrap()[0].profile, "Firefox");
+        assert_eq!(saved.devices.as_ref().unwrap()[1].profile, "personal");
+        let _ = std::fs::remove_file(path);
+    }
+
     fn hold(state: &mut Session) {
         let inputs = state.decoder.inputs(&[6, 1, 0x2c, 0, 0, 0, 0, 0]);
         let emitted = state.process_read(inputs, libc::POLLIN).unwrap();
@@ -1944,6 +2116,8 @@ mod tests {
             name: "HP Keyboard".into(),
             enabled: true,
             profile: cfg.active_profile.clone(),
+            profile_order: Vec::new(),
+            profile_overrides: Default::default(),
             group: None,
             dial: None,
             bindings: Default::default(),
@@ -1984,6 +2158,8 @@ mod tests {
             name: "Fixture Bluetooth Remote".into(),
             enabled: true,
             profile: cfg.active_profile.clone(),
+            profile_order: Vec::new(),
+            profile_overrides: Default::default(),
             group: None,
             dial: None,
             bindings: Default::default(),

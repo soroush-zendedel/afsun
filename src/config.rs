@@ -15,6 +15,13 @@ pub struct Config {
     pub devices: Option<Vec<crate::devices::SavedDevice>>,
     pub active_profile: String,
     pub profiles: Vec<Profile>,
+    /// Runtime-only sequence set by a managed device. It is intentionally not
+    /// serialized into the shared configuration root.
+    #[serde(skip)]
+    pub device_profile_order: Option<Vec<String>>,
+    /// Runtime-only per-profile reversal values from one saved device.
+    #[serde(skip)]
+    pub device_profile_reversal_ms: std::collections::BTreeMap<String, u32>,
     pub wheel_reversal_ms: u32,
     #[serde(default = "default_log_limit")]
     pub log_limit: usize,
@@ -192,6 +199,8 @@ impl<'de> Deserialize<'de> for Config {
             devices: input.devices,
             active_profile: input.active_profile,
             profiles: input.profiles,
+            device_profile_order: None,
+            device_profile_reversal_ms: Default::default(),
             wheel_reversal_ms: input.wheel_reversal_ms.unwrap_or_else(window),
             log_limit: input.log_limit,
             wheel_reversal_is_default: input.wheel_reversal_ms.is_none(),

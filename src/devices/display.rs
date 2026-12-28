@@ -403,8 +403,60 @@ fn preferences(out: &mut String, cfg: &Config, saved: Option<&SavedDevice>) {
             )
             .unwrap();
         }
+        let selectable = if s.profile_order.is_empty() {
+            cfg.profiles
+                .iter()
+                .map(|profile| profile.name.clone())
+                .collect::<Vec<_>>()
+        } else {
+            s.profile_order.clone()
+        };
+        writeln!(
+            out,
+            "  available_profiles={} (active saved={})",
+            selectable.join(", "),
+            s.profile
+        )
+        .unwrap();
         for (control, action) in &s.bindings {
             writeln!(out, "    device binding override {control} -> {action}").unwrap();
+        }
+        for (profile_name, override_) in &s.profile_overrides {
+            let mut details = Vec::new();
+            if !override_.bindings.is_empty() {
+                details.push(format!("{} bindings", override_.bindings.len()));
+            }
+            if !override_.repeat.is_empty() {
+                details.push(format!("{} repeat policies", override_.repeat.len()));
+            }
+            if !override_.cycles.is_empty() || !override_.disabled_cycles.is_empty() {
+                details.push(format!(
+                    "{} cycle settings",
+                    override_.cycles.len() + override_.disabled_cycles.len()
+                ));
+            }
+            if let Some(group) = &override_.group {
+                details.push(format!("group={group}"));
+            }
+            if let Some(dial) = &override_.dial {
+                details.push(format!("dial={dial}"));
+            }
+            if let Some(ms) = override_.reversal_ms {
+                details.push(format!("reversal_ms={ms}"));
+            }
+            writeln!(
+                out,
+                "    device-profile override {profile_name}: {}",
+                if details.is_empty() {
+                    "empty".into()
+                } else {
+                    details.join(", ")
+                }
+            )
+            .unwrap();
+            for (control, action) in &override_.bindings {
+                writeln!(out, "      {control} -> {action}").unwrap();
+            }
         }
         for (control, repeat) in &s.repeat {
             writeln!(
@@ -449,6 +501,11 @@ pub fn listing(
             },
         );
         preferences(&mut out, cfg, saved);
+        if filter.is_some()
+            && let Some(saved) = saved
+        {
+            effective_binding_details(&mut out, cfg, saved);
+        }
         seen.insert(key);
     }
     for s in cfg.devices.iter().flatten() {
@@ -471,6 +528,9 @@ pub fn listing(
                 .unwrap();
             }
             preferences(&mut out, cfg, Some(s));
+            if filter.is_some() {
+                effective_binding_details(&mut out, cfg, s);
+            }
         }
     }
     if out.is_empty() && filter.is_some() {
@@ -488,6 +548,88 @@ pub fn listing(
         writeln!(out, "{} incomplete sysfs entries", snapshot.issues.len()).unwrap();
     }
     Ok(format!("mode={mode}\n{out}"))
+}
+
+fn effective_binding_details(out: &mut String, cfg: &Config, saved: &SavedDevice) {
+    let effective = saved.configuration(cfg);
+    let Some(profile) = effective
+        .profiles
+        .iter()
+        .find(|profile| profile.name == effective.active_profile)
+    else {
+        return;
+    };
+    let Some(group) = profile
+        .groups
+        .iter()
+        .find(|group| group.name == profile.group)
+    else {
+        return;
+    };
+    let override_ = saved.profile_overrides.get(&profile.name);
+    let mut controls = BTreeSet::new();
+    controls.extend(group.buttons.keys().cloned());
+    controls.extend(group.cycles.keys().cloned());
+    controls.extend(saved.bindings.keys().cloned());
+    controls.extend(saved.cycles.keys().cloned());
+    if let Some(override_) = override_ {
+        controls.extend(override_.bindings.keys().cloned());
+        controls.extend(override_.cycles.keys().cloned());
+    }
+    if controls.is_empty() {
+        return;
+    }
+    writeln!(
+        out,
+        "  Effective bindings · profile={} · group={}",
+        profile.name, group.name
+    )
+    .unwrap();
+    for control in controls {
+        let profile_cycle = override_.and_then(|item| item.cycles.get(&control));
+        let global_cycle = saved.cycles.get(&control);
+        let shared_cycle = group.cycles.get(&control);
+        let profile_disabled =
+            override_.is_some_and(|item| item.disabled_cycles.contains(&control));
+        let global_disabled = saved.disabled_cycles.contains(&control);
+        if let Some(actions) = profile_cycle {
+            writeln!(
+                out,
+                "    {control} = {}  [device/profile]",
+                actions.join(" → ")
+            )
+            .unwrap();
+        } else if let Some(actions) = global_cycle {
+            writeln!(
+                out,
+                "    {control} = {}  [device/all profiles]",
+                actions.join(" → ")
+            )
+            .unwrap();
+        } else if !profile_disabled
+            && !global_disabled
+            && let Some(actions) = shared_cycle
+        {
+            writeln!(
+                out,
+                "    {control} = {}  [shared profile]",
+                actions.join(" → ")
+            )
+            .unwrap();
+        } else {
+            let (action, source) =
+                if let Some(action) = override_.and_then(|item| item.bindings.get(&control)) {
+                    (action.as_str(), "device/profile")
+                } else if let Some(action) = saved.bindings.get(&control) {
+                    (action.as_str(), "device/all profiles")
+                } else if let Some(action) = group.buttons.get(&control) {
+                    (action.as_str(), "shared profile")
+                } else {
+                    continue;
+                };
+            writeln!(out, "    {control} = {action}  [{source}]").unwrap();
+        }
+    }
 }
 
 pub(super) fn mouse_preview(d: &Device, cfg: &Config) -> Result<String> {

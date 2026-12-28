@@ -705,6 +705,9 @@ fn separate_profiles_and_windows_survive_unrelated_profile_edits() {
     let mut work = cfg.profiles[0].clone();
     work.name = "work".into();
     cfg.profiles.push(work);
+    cfg.devices.as_mut().unwrap()[1]
+        .profile_order
+        .push("work".into());
     let prefs = cfg.devices.as_mut().unwrap();
     prefs[1].profile = "work".into();
     prefs[1].reversal_ms = Some(20);
@@ -1579,6 +1582,9 @@ fn device_profile_override_updates_only_its_active_session() {
     work.name = "work".into();
     work.mode = "scroll".into();
     cfg.profiles.push(work);
+    cfg.devices.as_mut().unwrap()[0]
+        .profile_order
+        .push("work".into());
     let mut fleet = Fleet::new();
     fleet.reconcile(&cfg, &snapshot, |_| Ok(1));
     let source_a = fleet.active[&a].source;
@@ -1615,6 +1621,9 @@ fn device_bindings_and_runtime_profile_changes_remain_consistent() {
     work.groups[0].buttons.insert("K7".into(), "KEY_B".into());
     work.groups[0].buttons.insert("K9".into(), "KEY_C".into());
     cfg.profiles.push(work);
+    cfg.devices.as_mut().unwrap()[0]
+        .profile_order
+        .push("work".into());
     for profile in &mut cfg.profiles {
         for group in &mut profile.groups {
             group
@@ -1929,6 +1938,354 @@ fn device_bindings_and_runtime_profile_changes_remain_consistent() {
 }
 
 #[test]
+fn device_profile_scopes_switch_independently_with_three_level_precedence() {
+    let tree = Tree::new();
+    managed_remote(&tree, "profile-a", "event1", "hidraw5", "profile-a");
+    managed_remote(&tree, "profile-b", "event2", "hidraw6", "profile-b");
+    let snapshot = tree.scan();
+    let first = devices::id(&snapshot.devices[0]).unwrap();
+    let second = devices::id(&snapshot.devices[1]).unwrap();
+    let mut cfg = devices::edit(&Config::initial().unwrap(), &snapshot, "enable", &first).unwrap();
+    cfg = devices::edit(&cfg, &snapshot, "enable", &second).unwrap();
+    let mut firefox = cfg.profiles[0].clone();
+    firefox.name = "Firefox".into();
+    firefox.groups[0]
+        .buttons
+        .insert("K1".into(), "KEY_A".into());
+    cfg.profiles.push(firefox);
+    let a = cfg
+        .devices
+        .as_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|device| device.id == first)
+        .unwrap();
+    a.profile_order = vec!["personal".into(), "Firefox".into()];
+    a.bindings.insert("K1".into(), "KEY_Z".into());
+    a.bindings.insert("K9".into(), "profile.next".into());
+    a.bindings.insert("K10".into(), "profile.previous".into());
+    let scoped = a.profile_overrides.entry("Firefox".into()).or_default();
+    scoped.bindings.insert("K1".into(), "Ctrl+L".into());
+    scoped.bindings.insert("K2".into(), "disabled".into());
+    scoped
+        .repeat
+        .insert("K3".into(), afsun::config::RepeatPolicy::enabled(300, 100));
+    scoped
+        .cycles
+        .insert("K4".into(), vec!["KEY_A".into(), "KEY_B".into()]);
+    scoped.cycle_repeat.insert(
+        "K4".into(),
+        afsun::config::CycleRepeatPolicy::cycle(450, 125),
+    );
+    scoped.dial = Some("scroll".into());
+    scoped.reversal_ms = Some(75);
+    cfg.devices
+        .as_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|device| device.id == second)
+        .unwrap()
+        .profile_order = vec!["personal".into()];
+    cfg.validate().unwrap();
+
+    let saved = cfg
+        .devices
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|device| device.id == first)
+        .unwrap();
+    let effective = saved.configuration(&cfg);
+    assert_eq!(
+        effective.device_profile_order.as_deref(),
+        Some(["personal".into(), "Firefox".into()].as_slice())
+    );
+    let firefox = effective
+        .profiles
+        .iter()
+        .find(|profile| profile.name == "Firefox")
+        .unwrap();
+    assert_eq!(firefox.groups[0].buttons["K1"], "Ctrl+L");
+    assert_eq!(firefox.groups[0].buttons["K2"], "disabled");
+    assert_eq!(firefox.groups[0].repeat["K3"].repeat_interval_ms, 100);
+    assert_eq!(firefox.groups[0].cycles["K4"], ["KEY_A", "KEY_B"]);
+    assert_eq!(
+        firefox.groups[0].cycle_repeat["K4"].mode,
+        afsun::config::CycleRepeatMode::Cycle
+    );
+    assert_eq!(firefox.mode, "scroll");
+    assert_eq!(firefox.dial_reversal_ms, 75);
+    let updated =
+        devices::target_profile_setting_edit(&cfg, &first, "Firefox", "dial", "zoom").unwrap();
+    assert_eq!(
+        updated
+            .devices
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|device| device.id == first)
+            .unwrap()
+            .configuration(&updated)
+            .profiles
+            .iter()
+            .find(|profile| profile.name == "Firefox")
+            .unwrap()
+            .mode,
+        "zoom"
+    );
+    let updated =
+        devices::target_profile_setting_edit(&updated, &first, "Firefox", "dial", "inherit")
+            .unwrap();
+    assert_eq!(
+        updated
+            .devices
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|device| device.id == first)
+            .unwrap()
+            .configuration(&updated)
+            .profiles
+            .iter()
+            .find(|profile| profile.name == "Firefox")
+            .unwrap()
+            .mode,
+        "zoom"
+    );
+
+    let mut fleet = Fleet::new();
+    fleet.reconcile(&cfg, &snapshot, |_| Ok("session"));
+    let source_a = fleet.active[&first].source;
+    let source_b = fleet.active[&second].source;
+    assert!(
+        fleet
+            .active
+            .get_mut(&first)
+            .unwrap()
+            .engine
+            .activate("K9", 1)
+            .unwrap()
+            .unwrap()
+            .1
+            .is_empty()
+    );
+    fleet.active.get_mut(&first).unwrap().engine.up("K9");
+    assert!(
+        fleet.active[&first]
+            .engine
+            .status()
+            .contains("profile=Firefox")
+    );
+    assert_eq!(
+        fleet.active[&second].engine.names("profile").unwrap(),
+        ["personal"]
+    );
+    assert!(
+        fleet.active[&second]
+            .engine
+            .status()
+            .contains("profile=personal")
+    );
+    let (_, binding) = fleet
+        .active
+        .get_mut(&first)
+        .unwrap()
+        .engine
+        .activate("K1", 2)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        binding,
+        [
+            Event::Key(KeyCode::KEY_LEFTCTRL, true),
+            Event::Key(KeyCode::KEY_L, true)
+        ]
+    );
+    fleet.active.get_mut(&first).unwrap().engine.up("K1");
+    assert!(
+        fleet
+            .active
+            .get_mut(&first)
+            .unwrap()
+            .engine
+            .activate("K2", 3)
+            .unwrap()
+            .unwrap()
+            .1
+            .is_empty()
+    );
+    fleet.active.get_mut(&first).unwrap().engine.up("K2");
+    let (_, first_cycle_action) = fleet
+        .active
+        .get_mut(&first)
+        .unwrap()
+        .engine
+        .activate("K4", 4)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        first_cycle_action,
+        [
+            Event::Key(KeyCode::KEY_A, true),
+            Event::Key(KeyCode::KEY_A, false)
+        ]
+    );
+    fleet.active.get_mut(&first).unwrap().engine.up("K4");
+    let (_, second_cycle_action) = fleet
+        .active
+        .get_mut(&first)
+        .unwrap()
+        .engine
+        .activate("K4", 5)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        second_cycle_action,
+        [
+            Event::Key(KeyCode::KEY_B, true),
+            Event::Key(KeyCode::KEY_B, false)
+        ]
+    );
+    fleet.active.get_mut(&first).unwrap().engine.up("K4");
+    let (_, held_action) = fleet
+        .active
+        .get_mut(&first)
+        .unwrap()
+        .engine
+        .activate("K1", 6)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        held_action,
+        [
+            Event::Key(KeyCode::KEY_LEFTCTRL, true),
+            Event::Key(KeyCode::KEY_L, true)
+        ]
+    );
+    let (_, profile_switch_release) = fleet
+        .active
+        .get_mut(&first)
+        .unwrap()
+        .engine
+        .activate("K10", 7)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        profile_switch_release,
+        [
+            Event::Key(KeyCode::KEY_L, false),
+            Event::Key(KeyCode::KEY_LEFTCTRL, false)
+        ]
+    );
+    fleet.active.get_mut(&first).unwrap().engine.up("K1");
+    assert!(
+        fleet.active[&first]
+            .engine
+            .status()
+            .contains("profile=personal")
+    );
+    fleet
+        .active
+        .get_mut(&first)
+        .unwrap()
+        .engine
+        .activate("K9", 8)
+        .unwrap();
+    assert!(
+        fleet.active[&first]
+            .engine
+            .status()
+            .contains("profile=Firefox")
+    );
+    assert!(
+        fleet
+            .active
+            .get_mut(&first)
+            .unwrap()
+            .engine
+            .activate("K10", 9)
+            .unwrap()
+            .unwrap()
+            .1
+            .is_empty()
+    );
+    fleet.active.get_mut(&first).unwrap().engine.up("K10");
+    assert!(
+        fleet.active[&first]
+            .engine
+            .status()
+            .contains("profile=personal")
+    );
+    let (_, personal_binding) = fleet
+        .active
+        .get_mut(&first)
+        .unwrap()
+        .engine
+        .activate("K1", 5)
+        .unwrap()
+        .unwrap();
+    assert_eq!(personal_binding, [Event::Key(KeyCode::KEY_Z, true)]);
+    fleet.active.get_mut(&first).unwrap().engine.up("K1");
+    assert_eq!(fleet.active[&first].source, source_a);
+    assert_eq!(fleet.active[&second].source, source_b);
+    assert!(
+        fleet.active[&second]
+            .engine
+            .status()
+            .contains("profile=personal")
+    );
+
+    let path =
+        std::env::temp_dir().join(format!("afsun-profile-scopes-{}.toml", std::process::id()));
+    cfg.save(&path).unwrap();
+    let loaded = Config::load(&path).unwrap();
+    assert_eq!(
+        loaded
+            .devices
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|device| device.id == first)
+            .unwrap()
+            .profile_order,
+        ["personal", "Firefox"]
+    );
+    assert_eq!(
+        loaded
+            .devices
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|device| device.id == first)
+            .unwrap()
+            .profile_overrides["Firefox"]
+            .bindings["K1"],
+        "Ctrl+L"
+    );
+    let inherited =
+        devices::target_profile_binding_edit(&loaded, &first, "Firefox", "K1", None).unwrap();
+    let effective = inherited
+        .devices
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|device| device.id == first)
+        .unwrap()
+        .configuration(&inherited);
+    assert_eq!(
+        effective
+            .profiles
+            .iter()
+            .find(|profile| profile.name == "Firefox")
+            .unwrap()
+            .groups[0]
+            .buttons["K1"],
+        "KEY_Z"
+    );
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
 fn version_one_managed_entries_without_stage_seven_fields_keep_inherited_defaults() {
     let mut cfg = Config::initial().unwrap();
     cfg.devices = Some(vec![devices::SavedDevice {
@@ -1939,6 +2296,8 @@ fn version_one_managed_entries_without_stage_seven_fields_keep_inherited_default
         name: "legacy managed remote".into(),
         enabled: false,
         profile: "personal".into(),
+        profile_order: Vec::new(),
+        profile_overrides: Default::default(),
         group: None,
         dial: None,
         bindings: Default::default(),
@@ -1981,6 +2340,8 @@ fn disconnected_inspection_lists_saved_overrides_without_claiming_runtime() {
         name: "saved remote".into(),
         enabled: true,
         profile: "personal".into(),
+        profile_order: Vec::new(),
+        profile_overrides: Default::default(),
         group: Some("navigation".into()),
         dial: Some("scroll".into()),
         bindings: Default::default(),
@@ -2961,6 +3322,7 @@ fn receiver_functions_have_independent_profiles_grabs_and_cleanup() {
         .insert("BTN_SIDE".into(), "Ctrl".into());
     cfg.profiles.push(work);
     let mouse = &mut cfg.devices.as_mut().unwrap()[1];
+    mouse.profile_order.push("pointer".into());
     mouse.profile = "pointer".into();
     mouse.reversal_ms = Some(27);
     cfg.save(&path).unwrap();

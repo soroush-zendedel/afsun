@@ -113,6 +113,16 @@ hardware revisions or unrestricted simultaneous-button rollover.
 See docs/usage.md for full workflows and recovery steps. Hardware observations
 and their evidence status are under docs/hardware and docs/observations.
 
+## Per-device profiles
+
+Managed devices can have an independent ordered profile sequence while sharing
+profile definitions. Binding precedence is device-profile override, global
+device override, shared profile/group binding, then native/default behavior.
+Existing `devices.bindings` entries keep their global-device meaning. New
+devices start with the currently active profile; adding another profile is an
+explicit operation. See the “Per-device profile workflows” section in
+[`docs/usage.md`](docs/usage.md) for a Terminal/Firefox shortcut-remote example.
+
 ## Draft alpha release notes
 
 The current release candidate notes are in

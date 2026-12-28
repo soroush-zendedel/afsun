@@ -315,6 +315,8 @@ fn wizard_and_cli_mouse_click_names_resolve_to_the_same_action() {
         name: "Fixture mouse".into(),
         enabled: true,
         profile: cfg.active_profile.clone(),
+        profile_order: Vec::new(),
+        profile_overrides: Default::default(),
         group: None,
         dial: None,
         bindings: BTreeMap::new(),

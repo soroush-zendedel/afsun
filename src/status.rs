@@ -98,6 +98,7 @@ struct StatusDevice {
     state: DeviceState,
     detail: Option<String>,
     driver: String,
+    available_profiles: Vec<String>,
     runtime_capabilities: Option<String>,
     permission_available: Option<bool>,
     settings: EffectiveSettings,
@@ -373,8 +374,9 @@ fn make_device(
         .as_ref()
         .map(|settings| settings.profile.as_str())
         .unwrap_or(base.active_profile.as_str());
-    let profile = config.profiles.iter().find(|p| p.name == profile_name);
-    let profile = profile.or_else(|| config.profiles.iter().find(|p| p.name == saved.profile));
+    let profile = base.profiles.iter().find(|p| p.name == profile_name);
+    let profile = profile.or_else(|| base.profiles.iter().find(|p| p.name == saved.profile));
+    let profile_override = saved.profile_overrides.get(profile_name);
     let group = runtime
         .as_ref()
         .map(|settings| settings.group.clone())
@@ -382,6 +384,8 @@ fn make_device(
         .unwrap_or_else(|| "unknown".into());
     let group_source = if runtime.is_some() {
         "active runtime"
+    } else if profile_override.is_some_and(|override_| override_.group.is_some()) {
+        "device profile override"
     } else if saved.group.is_some() {
         "device override"
     } else {
@@ -397,6 +401,8 @@ fn make_device(
     let dial_source = dial_mode.as_ref().map(|_| {
         if runtime.is_some() {
             "active runtime"
+        } else if profile_override.is_some_and(|override_| override_.dial.is_some()) {
+            "device profile override"
         } else if saved.dial.is_some() {
             "device override"
         } else {
@@ -404,47 +410,55 @@ fn make_device(
         }
         .to_owned()
     });
-    let (reversal_control, reversal_ms, reversal_source) =
-        if saved.driver == afsun::hardware::mouse::Mouse::ID {
-            (
-                Some("wheel".into()),
-                runtime
-                    .as_ref()
-                    .and_then(|settings| settings.reversal_ms)
-                    .or(saved.reversal_ms)
-                    .or(Some(base.wheel_reversal_ms)),
-                Some(
-                    if saved.reversal_ms.is_some() {
-                        "device override"
-                    } else if config.wheel_reversal_is_default {
-                        "application default"
-                    } else {
-                        "shared configuration"
-                    }
-                    .into(),
-                ),
-            )
-        } else if is_remote(saved) {
-            let value = runtime
+    let (reversal_control, reversal_ms, reversal_source) = if saved.driver
+        == afsun::hardware::mouse::Mouse::ID
+    {
+        (
+            Some("wheel".into()),
+            runtime
                 .as_ref()
                 .and_then(|settings| settings.reversal_ms)
                 .or(saved.reversal_ms)
-                .or_else(|| profile.map(|p| p.dial_reversal_ms));
-            let source = if saved.reversal_ms.is_some() {
-                "device override"
-            } else if profile.is_some_and(|p| p.dial_reversal_is_default) {
-                "application default"
-            } else {
-                "profile value"
-            };
-            (Some("dial".into()), value, Some(source.into()))
+                .or_else(|| profile_override.and_then(|override_| override_.reversal_ms))
+                .or(Some(base.wheel_reversal_ms)),
+            Some(
+                if saved.reversal_ms.is_some() {
+                    "device override"
+                } else if profile_override.is_some_and(|override_| override_.reversal_ms.is_some())
+                {
+                    "device profile override"
+                } else if config.wheel_reversal_is_default {
+                    "application default"
+                } else {
+                    "shared configuration"
+                }
+                .into(),
+            ),
+        )
+    } else if is_remote(saved) {
+        let value = runtime
+            .as_ref()
+            .and_then(|settings| settings.reversal_ms)
+            .or(saved.reversal_ms)
+            .or_else(|| profile_override.and_then(|override_| override_.reversal_ms))
+            .or_else(|| profile.map(|p| p.dial_reversal_ms));
+        let source = if saved.reversal_ms.is_some() {
+            "device override"
+        } else if profile_override.is_some_and(|override_| override_.reversal_ms.is_some()) {
+            "device profile override"
+        } else if profile.is_some_and(|p| p.dial_reversal_is_default) {
+            "application default"
         } else {
-            (None, None, None)
+            "profile value"
         };
+        (Some("dial".into()), value, Some(source.into()))
+    } else {
+        (None, None, None)
+    };
     let center_action = (saved.remote_mode == RemoteMode::Vendor).then(|| {
-        saved
-            .bindings
-            .get("DIAL_PRESS")
+        profile_override
+            .and_then(|override_| override_.bindings.get("DIAL_PRESS"))
+            .or_else(|| saved.bindings.get("DIAL_PRESS"))
             .cloned()
             .or_else(|| profile.map(|p| p.center.clone()))
             .unwrap_or_else(|| "disabled".into())
@@ -466,6 +480,15 @@ fn make_device(
         state,
         detail,
         driver: saved.driver.clone(),
+        available_profiles: if saved.profile_order.is_empty() {
+            config
+                .profiles
+                .iter()
+                .map(|profile| profile.name.clone())
+                .collect()
+        } else {
+            saved.profile_order.clone()
+        },
         runtime_capabilities,
         permission_available: match state {
             DeviceState::Active => Some(true),
@@ -1147,6 +1170,7 @@ mod tests {
             state,
             detail: None,
             driver: driver.into(),
+            available_profiles: vec!["personal".into()],
             runtime_capabilities: None,
             permission_available: match state {
                 DeviceState::Active => Some(true),
@@ -1397,6 +1421,8 @@ mod tests {
             name: "Fixture keyboard".into(),
             enabled: true,
             profile: "personal".into(),
+            profile_order: Vec::new(),
+            profile_overrides: Default::default(),
             group: None,
             dial: None,
             bindings: Default::default(),
@@ -1438,6 +1464,8 @@ mod tests {
             name: "Fixture keyboard".into(),
             enabled: true,
             profile: "personal".into(),
+            profile_order: Vec::new(),
+            profile_overrides: Default::default(),
             group: None,
             dial: None,
             bindings: Default::default(),
@@ -1466,6 +1494,8 @@ mod tests {
             name: "Keyboard".into(),
             enabled: true,
             profile: config.active_profile.clone(),
+            profile_order: Vec::new(),
+            profile_overrides: Default::default(),
             group: None,
             dial: None,
             bindings: Default::default(),
@@ -1494,6 +1524,8 @@ mod tests {
             name: "Shortcut Remote Keyboard".into(),
             enabled: true,
             profile: config.active_profile.clone(),
+            profile_order: Vec::new(),
+            profile_overrides: Default::default(),
             group: None,
             dial: None,
             bindings: Default::default(),
@@ -1530,6 +1562,8 @@ mod tests {
                 name: id.into(),
                 enabled: true,
                 profile: config.active_profile.clone(),
+                profile_order: Vec::new(),
+                profile_overrides: Default::default(),
                 group: None,
                 dial: None,
                 bindings: Default::default(),

@@ -5,6 +5,119 @@ need a desktop environment, Python, or a service manager. Release artifacts
 are being prepared for GNU/Linux x86_64 and AArch64. They are built on Ubuntu
 22.04 and require glibc 2.35 or newer and libgcc_s.
 
+## Per-device profile workflows
+
+Each enrolled device has an independent ordered profile sequence. Shared
+profiles remain reusable across devices; new profiles are not automatically
+assigned to existing devices. A newly enrolled device starts with the
+configuration's currently active profile. Older configurations with no
+`profile_order` field retain legacy behavior, where every shared profile is
+selectable.
+
+Binding resolution is: device-profile override, global device override,
+shared profile/group binding, then native passthrough or the established
+application default. Existing `[devices.bindings]` entries remain global
+device overrides. `disabled` is an explicit binding at its scope. Removing an
+override with `inherit`/unbind reveals the next lower scope. Profile-specific
+group, dial mode, and reversal settings follow device-profile > global-device
+> shared-profile/default ordering. Driver mode, identity, enrollment, and
+permissions remain device-level.
+
+Profile switching affects only the device that generated the action. It
+releases held synthetic controls and cancels repeat/cycle state before using
+the new profile, preventing a changed binding from losing a physical release.
+The selected profile is saved per device, including changes made by
+`profile.next` or `profile.previous`, and restored after daemon restart or
+reconnection.
+
+### Terminal and Firefox on one shortcut remote
+
+Use the Bluetooth identity shown by `afsun devices` in place of `ID`. The USB
+and Bluetooth entries are separate enrollments and can share profile
+definitions without sharing runtime selection or device overrides.
+
+```sh
+afsun profile create Firefox
+afsun devices profiles ID add Firefox
+afsun devices profiles ID move 2 1   # optional; Firefox becomes first
+afsun devices profile ID personal
+
+# Global device scope keeps navigation available in every profile.
+afsun devices bind ID K9 profile.next
+afsun devices bind ID K10 profile.previous
+
+# Device-profile settings apply only to this remote while in Firefox.
+afsun devices profile-bind ID Firefox K1 Ctrl+T
+afsun devices profile-bind ID Firefox K2 Ctrl+Tab
+afsun devices profile-bind ID Firefox K3 Ctrl+Shift+Tab
+afsun devices profile-bind ID Firefox K4 Ctrl+W
+afsun devices profile-bind ID Firefox K7 Ctrl+R
+afsun devices profile-setting ID Firefox dial zoom
+
+# Terminal mappings can be local to this remote as well.
+afsun devices profile-bind ID personal K1 Ctrl+L
+afsun devices profile-bind ID personal K2 Ctrl+Shift+V
+afsun devices profile-bind ID personal K3 Ctrl+Shift+C
+afsun devices profile-bind ID personal K4 Enter
+afsun devices profile-bind ID personal K7 Ctrl+C
+afsun devices profile-setting ID personal dial scroll
+```
+
+The TUI's device Profiles screen manages profile assignment, selection,
+creation, duplication, rename and order. The binding browser labels both the
+device and the profile being viewed; browsing another profile does not
+activate it. Use `afsun devices profile-unbind ID PROFILE CONTROL` to remove
+one device-profile override and expose the lower scope, or
+`afsun devices profile-disable-binding ID PROFILE CONTROL` to explicitly
+disable it. Existing `devices bind`, `unbind`, and `disable-binding` commands
+keep their global-device scope.
+
+Cycles and cycle policies use matching device-profile commands:
+
+```sh
+afsun devices profile-cycle ID Firefox K5 replace KEY_A KEY_B KEY_C
+afsun devices profile-cycle-repeat ID Firefox K5 cycle 300 100
+afsun devices profile-cycle ID Firefox K5 list
+afsun devices profile-cycle ID Firefox K5 inherit
+```
+
+`afsun devices profile-setting ID PROFILE group|dial|reversal-ms VALUE` sets
+profile-specific device settings; `inherit` removes that override. Removing a
+profile from a device's selectable list does not delete the shared definition
+or its saved overrides. Shared profile edits can affect every device assigned
+to and inheriting that profile/group; device-profile overrides still win.
+The Wizard warns before a profile-specific binding shadows a global
+`profile.next` or `profile.previous` action on the same control.
+
+Configuration version remains 1. Optional `profile_order` and
+`profile_overrides` fields are additive. Existing files and `[devices.bindings]`
+are not reinterpreted or rewritten. The saved active profile remains in the
+existing `profile` field.
+
+The saved shape is conceptually:
+
+```toml
+[[devices]]
+id = "<transport-specific-device-id>"
+profile = "personal"
+profile_order = ["personal", "Firefox"]
+
+[devices.bindings] # global device scope; applies in every profile
+K9 = "profile.next"
+K10 = "profile.previous"
+
+[devices.profile_overrides.Firefox.bindings]
+K1 = "Ctrl+T"
+K2 = "Ctrl+Tab"
+
+[devices.profile_overrides.personal]
+dial = "scroll"
+```
+
+These are optional tables under each existing saved-device entry. They do not
+change the top-level configuration version or make discovery/runtime node
+numbers persistent.
+
 ## Build and install
 
 From source, run `make check`, then `make install` as your regular user.

@@ -141,6 +141,14 @@ impl<R> Fleet<R> {
         Ok(slot.engine.status())
     }
 
+    /// Keep a runtime profile selection aligned with the persisted per-device
+    /// starting profile so subsequent configuration reloads preserve it.
+    pub fn note_profile_persisted(&mut self, id: &str, profile: &str) {
+        if let Some(slot) = self.active.get_mut(id) {
+            slot.baseline.active_profile = profile.to_owned();
+        }
+    }
+
     // Apply each saved device configuration in place, keeping hardware sessions.
     pub fn configure(&mut self, cfg: &Config) -> Vec<Event> {
         let mut releases = vec![];
@@ -178,8 +186,14 @@ impl<R> Fleet<R> {
                 .profiles
                 .iter()
                 .any(|profile| profile.name == old_active_profile)
+                && next
+                    .device_profile_order
+                    .as_ref()
+                    .is_none_or(|profiles| profiles.contains(&old_active_profile))
             {
                 next.active_profile = old_active_profile.clone();
+            } else if old_active_profile != next.active_profile {
+                releases.extend(self.owners.merge(id, slot.engine.release_all()));
             }
 
             let old_dial = slot

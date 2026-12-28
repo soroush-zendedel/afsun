@@ -429,6 +429,42 @@ pub(crate) fn yes_no(prompt: &str) -> io::Result<Option<bool>> {
     }
 }
 
+fn binding_scope_prompt(default_source: &str) -> io::Result<Option<&'static str>> {
+    let default = if default_source.contains("all-profile override") {
+        2
+    } else if default_source.contains("profile override") {
+        1
+    } else if default_source.contains("device override") {
+        2
+    } else if default_source == "inherited from profile" {
+        3
+    } else {
+        1
+    };
+    loop {
+        println!("\nBinding scope (default {default}):");
+        println!("  1. Current profile on this device");
+        println!("  2. All profiles on this device");
+        println!("  3. Shared profile/group (affects inheriting devices)");
+        let Some(value) = line("Scope: ")? else {
+            return Ok(None);
+        };
+        match value.trim() {
+            "1" => return Ok(Some("profile")),
+            "2" => return Ok(Some("device")),
+            "3" => return Ok(Some("shared")),
+            "" => {
+                return Ok(Some(match default {
+                    1 => "profile",
+                    2 => "device",
+                    _ => "shared",
+                }));
+            }
+            _ => println!("Choose 1, 2, or 3, or press Escape to cancel."),
+        }
+    }
+}
+
 fn action_prompt(control: &str, transport: &str) -> io::Result<Option<String>> {
     action_prompt_with(control, transport, line)
 }
@@ -537,6 +573,7 @@ struct BindingInspection<'a> {
     cycle_repeat_delay: u32,
     cycle_repeat_interval: u32,
     cycle_repeat_source: &'a str,
+    group: &'a str,
 }
 
 fn parse_repeat_fields(reply: &str) -> BindingInspection<'_> {
@@ -563,6 +600,7 @@ fn parse_repeat_fields(reply: &str) -> BindingInspection<'_> {
         cycle_repeat_delay: fields.get(11).and_then(|v| v.parse().ok()).unwrap_or(300),
         cycle_repeat_interval: fields.get(12).and_then(|v| v.parse().ok()).unwrap_or(100),
         cycle_repeat_source: fields.get(13).copied().unwrap_or("application default"),
+        group: fields.get(14).copied().unwrap_or("unknown"),
     }
 }
 
@@ -1022,16 +1060,38 @@ fn configure_one(device: &WizardDevice) -> Result<bool> {
         cycle_repeat_delay,
         cycle_repeat_interval,
         cycle_repeat_source,
+        group,
     } = parse_repeat_fields(&reply);
     println!(
-        "Current effective binding: {current}\nBinding source: {source}\nShared profile: {profile}\nRepeat: {}\nInitial delay: {delay} ms\nInterval: {interval} ms\nRepeat source: {repeat_source}\nCycle repeat: {cycle_repeat_mode} · {cycle_repeat_delay} ms delay · {cycle_repeat_interval} ms interval · {cycle_repeat_source}",
+        "Current effective binding: {current}\nBinding source: {source}\nActive profile: {profile}\nCurrent group: {group}\nRepeat: {}\nInitial delay: {delay} ms\nInterval: {interval} ms\nRepeat source: {repeat_source}\nCycle repeat: {cycle_repeat_mode} · {cycle_repeat_delay} ms delay · {cycle_repeat_interval} ms interval · {cycle_repeat_source}",
         if repeat_enabled {
             "Enabled"
         } else {
             "Disabled"
         }
     );
+    if let Some(saved) = afsun::config::Config::load(&cli::path()?)?
+        .devices
+        .iter()
+        .flatten()
+        .find(|saved| saved.id == device.id)
+    {
+        if let Some(global) = saved.bindings.get(&control) {
+            println!("Existing global device override: {global}");
+        }
+        if let Some(profile_binding) = saved
+            .profile_overrides
+            .get(profile)
+            .and_then(|override_| override_.bindings.get(&control))
+        {
+            println!("Existing device-profile override ({profile}): {profile_binding}");
+        }
+    }
     let Some(action) = action_prompt(&display_control, &device.transport)? else {
+        println!("Cancelled; configuration unchanged.");
+        return Ok(false);
+    };
+    let Some(scope) = binding_scope_prompt(source)? else {
         println!("Cancelled; configuration unchanged.");
         return Ok(false);
     };
@@ -1070,11 +1130,25 @@ fn configure_one(device: &WizardDevice) -> Result<bool> {
                         ),
                     },
                 };
-                let mut args = vec![
-                    "cycle-config".to_owned(),
-                    device.id.clone(),
-                    control.clone(),
-                ];
+                let mut args = match scope {
+                    "profile" => vec![
+                        "profile-cycle-config".to_owned(),
+                        device.id.clone(),
+                        profile.into(),
+                        control.clone(),
+                    ],
+                    "shared" => vec![
+                        "shared-cycle-config".into(),
+                        profile.into(),
+                        group.into(),
+                        control.clone(),
+                    ],
+                    _ => vec![
+                        "cycle-config".to_owned(),
+                        device.id.clone(),
+                        control.clone(),
+                    ],
+                };
                 match repeat_choice {
                     CycleRepeatChoice::Keep => args.push("keep".into()),
                     CycleRepeatChoice::Inherit => args.push("inherit".into()),
@@ -1107,23 +1181,55 @@ fn configure_one(device: &WizardDevice) -> Result<bool> {
                 format!(
                     "Remove cycle. Effective fallback: {cycle_fallback} (ordinary binding or native passthrough)."
                 ),
-                vec![
-                    "cycle".into(),
-                    device.id.clone(),
-                    control.clone(),
-                    "disable".into(),
-                ],
+                match scope {
+                    "profile" => vec![
+                        "profile-cycle".into(),
+                        device.id.clone(),
+                        profile.into(),
+                        control.clone(),
+                        "disable".into(),
+                    ],
+                    "shared" => vec![
+                        "cycle".into(),
+                        profile.into(),
+                        group.into(),
+                        control.clone(),
+                        "clear".into(),
+                    ],
+                    _ => vec![
+                        "cycle".into(),
+                        device.id.clone(),
+                        control.clone(),
+                        "disable".into(),
+                    ],
+                },
             ),
             CycleProposal::Inherit => (
                 format!(
                     "Remove device cycle override and inherit the profile cycle. If the profile has no cycle, {cycle_fallback} becomes effective."
                 ),
-                vec![
-                    "cycle".into(),
-                    device.id.clone(),
-                    control.clone(),
-                    "inherit".into(),
-                ],
+                match scope {
+                    "profile" => vec![
+                        "profile-cycle".into(),
+                        device.id.clone(),
+                        profile.into(),
+                        control.clone(),
+                        "inherit".into(),
+                    ],
+                    "shared" => vec![
+                        "cycle".into(),
+                        profile.into(),
+                        group.into(),
+                        control.clone(),
+                        "clear".into(),
+                    ],
+                    _ => vec![
+                        "cycle".into(),
+                        device.id.clone(),
+                        control.clone(),
+                        "inherit".into(),
+                    ],
+                },
             ),
         };
         println!(
@@ -1189,11 +1295,74 @@ fn configure_one(device: &WizardDevice) -> Result<bool> {
             vec!["enable".to_owned(), delay.to_string(), interval.to_string()],
         ),
     };
+    let scope_text = match scope {
+        "profile" => format!("This device · profile {profile}"),
+        "device" => "This device · all profiles".into(),
+        _ => format!("Shared profile {profile} · group {group} (all inheriting devices)"),
+    };
+    let shared_affected = if scope == "shared" {
+        let cfg = afsun::config::Config::load(&cli::path()?)?;
+        let affected = cfg
+            .devices
+            .iter()
+            .flatten()
+            .filter(|saved| {
+                let assigned = saved.profile_order.is_empty()
+                    || saved.profile_order.iter().any(|name| name == profile);
+                let definition = cfg
+                    .profiles
+                    .iter()
+                    .find(|candidate| candidate.name == profile);
+                let device_group = saved
+                    .profile_overrides
+                    .get(profile)
+                    .and_then(|override_| override_.group.as_deref())
+                    .or(saved.group.as_deref())
+                    .or_else(|| definition.map(|definition| definition.group.as_str()));
+                assigned && device_group == Some(group)
+            })
+            .map(|saved| saved.name.clone())
+            .collect::<Vec<_>>();
+        println!(
+            "Shared profile change may affect these enrolled devices: {}",
+            if affected.is_empty() {
+                "none currently enrolled".into()
+            } else {
+                affected.join(", ")
+            }
+        );
+        affected
+    } else {
+        Vec::new()
+    };
+    let shadowed_navigation = if scope == "profile" {
+        afsun::config::Config::load(&cli::path()?)?
+            .devices
+            .as_ref()
+            .and_then(|devices| devices.iter().find(|saved| saved.id == device.id))
+            .and_then(|saved| saved.bindings.get(&control))
+            .filter(|action| matches!(action.as_str(), "profile.next" | "profile.previous"))
+            .cloned()
+    } else {
+        None
+    };
+    if let Some(navigation) = &shadowed_navigation {
+        println!(
+            "Warning: this profile-specific binding will shadow the global {navigation} action for {display_control} while profile {profile} is active."
+        );
+    }
     println!(
-        "\nDevice: {}\nPhysical control: {display_control}\nCurrent action: {current}\nNew action: {proposed}\nRepeat: {repeat_text}\nScope: this device only",
+        "\nDevice: {}\nActive profile: {profile}\nCurrent group: {group}\nPhysical control: {display_control}\nCurrent action: {current}\nNew action: {proposed}\nRepeat: {repeat_text}\nScope: {scope_text}",
         device.name
     );
-    let Some(confirmed) = yes_no("Apply this change? [y/N]: ")? else {
+    let prompt = if !shared_affected.is_empty() {
+        "Apply this shared change to all listed inheriting devices? [y/N]: "
+    } else if shadowed_navigation.is_some() {
+        "Apply and shadow the global profile-navigation binding? [y/N]: "
+    } else {
+        "Apply this change? [y/N]: "
+    };
+    let Some(confirmed) = yes_no(prompt)? else {
         println!("Cancelled; configuration unchanged.");
         return Ok(false);
     };
@@ -1201,13 +1370,31 @@ fn configure_one(device: &WizardDevice) -> Result<bool> {
         println!("Cancelled; configuration unchanged.");
         return Ok(false);
     }
-    let mut args = vec![
-        "bind".to_owned(),
-        device.id.clone(),
-        control.clone(),
-        binding_action.to_owned(),
-        "repeat".to_owned(),
-    ];
+    let mut args = match scope {
+        "profile" => vec![
+            "profile-bind".to_owned(),
+            device.id.clone(),
+            profile.into(),
+            control.clone(),
+            binding_action.to_owned(),
+            "repeat".to_owned(),
+        ],
+        "device" => vec![
+            "bind".to_owned(),
+            device.id.clone(),
+            control.clone(),
+            binding_action.to_owned(),
+            "repeat".to_owned(),
+        ],
+        _ => vec![
+            "shared-bind".to_owned(),
+            profile.into(),
+            group.into(),
+            control.clone(),
+            binding_action.to_owned(),
+            "repeat".to_owned(),
+        ],
+    };
     args.extend(repeat_args);
     let args = args.iter().map(String::as_str).collect::<Vec<_>>();
     let saved = daemon::device_command(&cli::path()?, &args)?;
@@ -1653,6 +1840,8 @@ mod tests {
             name: "Fixture keyboard".into(),
             enabled: true,
             profile: cfg.active_profile.clone(),
+            profile_order: Vec::new(),
+            profile_overrides: Default::default(),
             group: None,
             dial: None,
             bindings: Default::default(),

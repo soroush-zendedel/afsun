@@ -273,7 +273,11 @@ impl Engine {
     pub fn names(&self, kind: &str) -> Result<Vec<String>> {
         let p = &self.cfg.profiles[self.indices().0];
         Ok(match kind {
-            "profile" => self.cfg.profiles.iter().map(|x| x.name.clone()).collect(),
+            "profile" => self
+                .cfg
+                .device_profile_order
+                .clone()
+                .unwrap_or_else(|| self.cfg.profiles.iter().map(|x| x.name.clone()).collect()),
             "group" => p.groups.iter().map(|x| x.name.clone()).collect(),
             "dial" => p.modes.iter().map(|x| x.name.clone()).collect(),
             _ => return Err("expected profile, group or dial".into()),
@@ -306,6 +310,15 @@ impl Engine {
             "profile" => self.cfg.active_profile = selected,
             "group" => p.group = selected,
             _ => p.mode = selected,
+        }
+        if kind == "profile"
+            && let Some(ms) = self
+                .cfg
+                .device_profile_reversal_ms
+                .get(&self.cfg.active_profile)
+        {
+            self.cfg.wheel_reversal_ms = *ms;
+            self.cfg.wheel_reversal_is_default = false;
         }
         self.dial = DialFilter::default();
         self.cycle_positions.clear();

@@ -19,6 +19,17 @@ const HELP: &str = r#"afsun • Linux input remapper
   discover [--raw]                 input inventory or original USB remote paths
   devices [inspect|preview|enable|disable|forget ID]   saved device management
   devices profile|group|dial ID VALUE                  device selection override
+  devices profiles ID list|add NAME|remove NAME|move FROM TO  device profile sequence
+  devices profile-bind ID PROFILE CONTROL ACTION       profile-specific device binding
+  devices profile-repeat ID PROFILE CONTROL POLICY     set/inherit profile repeat policy
+  devices profile-cycle ID PROFILE CONTROL OPERATION    profile-specific device cycle
+  devices profile-cycle-repeat ID PROFILE CONTROL MODE  profile-specific cycle repeat
+  devices profile-setting ID PROFILE group|dial|reversal-ms VALUE
+                                                       profile-specific device setting
+  devices profile-unbind ID PROFILE CONTROL            restore lower-scope binding
+  devices profile-disable-binding ID PROFILE CONTROL   disable at device-profile scope
+  devices shared-bind PROFILE GROUP CONTROL ACTION     shared profile/group binding
+  devices shared-unbind PROFILE GROUP CONTROL          restore profile default behavior
   devices driver-mode ID standard-hid|vendor           explicit ACK05 transport mode
   devices bind ID CONTROL ACTION | unbind ID CONTROL   device binding override
   devices disable-binding ID CONTROL                   explicitly disable a control

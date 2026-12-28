@@ -34,12 +34,20 @@ pub struct SavedDevice {
     pub name: String,
     pub enabled: bool,
     pub profile: String,
+    /// Ordered profiles available to profile.next/previous. Empty is the
+    /// legacy representation and keeps all shared profiles selectable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub profile_order: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dial: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub bindings: BTreeMap<String, String>,
+    /// Overrides scoped to one shared profile. Legacy `bindings` remain the
+    /// all-profile device scope.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub profile_overrides: BTreeMap<String, DeviceProfileOverride>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub repeat: BTreeMap<String, crate::config::RepeatPolicy>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -50,6 +58,37 @@ pub struct SavedDevice {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub disabled_cycles: BTreeSet<String>,
     pub reversal_ms: Option<u32>,
+}
+
+#[derive(Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceProfileOverride {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bindings: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub repeat: BTreeMap<String, crate::config::RepeatPolicy>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cycles: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub disabled_cycles: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cycle_repeat: BTreeMap<String, crate::config::CycleRepeatPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dial: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reversal_ms: Option<u32>,
+}
+
+fn prune_empty_profile_override(device: &mut SavedDevice, profile: &str) {
+    if device
+        .profile_overrides
+        .get(profile)
+        .is_some_and(|override_| *override_ == DeviceProfileOverride::default())
+    {
+        device.profile_overrides.remove(profile);
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, Serialize)]
@@ -188,6 +227,138 @@ pub fn validate(cfg: &Config) -> Result<()> {
         if !cfg.profiles.iter().any(|p| p.name == d.profile) {
             return Err("missing device profile".into());
         }
+        if !d.profile_order.is_empty() {
+            let mut selected = BTreeSet::new();
+            if d.profile_order.iter().any(|name| {
+                !cfg.profiles.iter().any(|profile| &profile.name == name) || !selected.insert(name)
+            }) || !selected.contains(&d.profile)
+            {
+                return Err("device profile order must contain unique existing profiles and the active profile".into());
+            }
+        }
+        for (profile_name, override_) in &d.profile_overrides {
+            let profile = cfg
+                .profiles
+                .iter()
+                .find(|profile| &profile.name == profile_name)
+                .ok_or_else(|| {
+                    format!("device override references missing profile {profile_name}")
+                })?;
+            for (control, value) in &override_.bindings {
+                if !binding_control_supported(&d.driver, control) {
+                    return Err(
+                        format!("control {control} is not supported by {}", d.driver).into(),
+                    );
+                }
+                crate::engine::action(value)?;
+            }
+            for (control, actions) in &override_.cycles {
+                if !binding_control_supported(&d.driver, control)
+                    || !crate::config::cycleable_control(control)
+                    || override_.bindings.contains_key(control)
+                    || override_.repeat.contains_key(control)
+                {
+                    return Err(format!("invalid profile cycle control {control}").into());
+                }
+                crate::config::validate_cycle(actions)?;
+            }
+            for control in &override_.disabled_cycles {
+                if !binding_control_supported(&d.driver, control)
+                    || !crate::config::cycleable_control(control)
+                    || override_.cycles.contains_key(control)
+                {
+                    return Err(format!("invalid disabled profile cycle {control}").into());
+                }
+            }
+            if override_
+                .group
+                .as_ref()
+                .is_some_and(|group| !profile.groups.iter().any(|item| &item.name == group))
+                || override_
+                    .dial
+                    .as_ref()
+                    .is_some_and(|dial| !profile.modes.iter().any(|item| &item.name == dial))
+            {
+                return Err(
+                    "profile-specific group or dial override is not defined by its profile".into(),
+                );
+            }
+            for (control, policy) in &override_.repeat {
+                if !binding_control_supported(&d.driver, control) {
+                    return Err(format!(
+                        "repeat control {control} is not supported by {}",
+                        d.driver
+                    )
+                    .into());
+                }
+                if policy.repeat_enabled {
+                    let group = profile
+                        .groups
+                        .iter()
+                        .find(|group| {
+                            override_
+                                .group
+                                .as_ref()
+                                .map_or(group.name == profile.group, |name| &group.name == name)
+                        })
+                        .ok_or("profile repeat override has no effective group")?;
+                    let action = override_
+                        .bindings
+                        .get(control)
+                        .or_else(|| d.bindings.get(control))
+                        .or_else(|| group.buttons.get(control));
+                    crate::config::validate_repeat(control, *policy, action.map(String::as_str))?;
+                    if override_.cycles.contains_key(control)
+                        || d.cycles.contains_key(control)
+                        || group.cycles.contains_key(control)
+                    {
+                        return Err(format!(
+                            "{control} cannot combine hold-to-repeat with a cycle"
+                        )
+                        .into());
+                    }
+                } else {
+                    crate::config::validate_repeat(control, *policy, None)?;
+                }
+            }
+            for (control, policy) in &override_.cycle_repeat {
+                let group = profile
+                    .groups
+                    .iter()
+                    .find(|group| {
+                        override_
+                            .group
+                            .as_ref()
+                            .map_or(group.name == profile.group, |name| &group.name == name)
+                    })
+                    .ok_or("profile cycle-repeat override has no effective group")?;
+                let actions = override_
+                    .cycles
+                    .get(control)
+                    .or_else(|| {
+                        if override_.disabled_cycles.contains(control)
+                            || d.disabled_cycles.contains(control)
+                        {
+                            None
+                        } else {
+                            d.cycles.get(control)
+                        }
+                    })
+                    .or_else(|| {
+                        if override_.disabled_cycles.contains(control)
+                            || d.disabled_cycles.contains(control)
+                        {
+                            None
+                        } else {
+                            group.cycles.get(control)
+                        }
+                    })
+                    .ok_or_else(|| {
+                        format!("cycle repeat policy for {control} has no effective cycle")
+                    })?;
+                crate::config::validate_cycle_repeat(control, *policy, actions)?;
+            }
+        }
         let profile = cfg.profiles.iter().find(|p| p.name == d.profile).unwrap();
         if d.group
             .as_ref()
@@ -325,6 +496,9 @@ pub fn validate(cfg: &Config) -> Result<()> {
             return Err("zero reversal window conflicts with confirmations".into());
         }
     }
+    for device in cfg.devices.iter().flatten() {
+        device.configuration(cfg).validate()?;
+    }
     Ok(())
 }
 
@@ -333,6 +507,14 @@ impl SavedDevice {
         let mut effective = cfg.clone();
         effective.devices = None;
         effective.active_profile = self.profile.clone();
+        effective.device_profile_order = Some(if self.profile_order.is_empty() {
+            cfg.profiles
+                .iter()
+                .map(|profile| profile.name.clone())
+                .collect()
+        } else {
+            self.profile_order.clone()
+        });
         for profile in &mut effective.profiles {
             if let Some(group) = &self.group
                 && profile
@@ -410,14 +592,96 @@ impl SavedDevice {
                 }
             }
         }
+        for (profile_name, override_) in &self.profile_overrides {
+            let Some(profile) = effective
+                .profiles
+                .iter_mut()
+                .find(|p| &p.name == profile_name)
+            else {
+                continue;
+            };
+            if let Some(group) = &override_.group {
+                profile.group = group.clone();
+            }
+            if let Some(dial) = &override_.dial {
+                profile.mode = dial.clone();
+            }
+            for binding in &override_.bindings {
+                for group in &mut profile.groups {
+                    group.cycles.remove(binding.0);
+                    group.cycle_repeat.remove(binding.0);
+                    group.buttons.insert(binding.0.clone(), binding.1.clone());
+                }
+                match binding.0.as_str() {
+                    "DIAL_PRESS" => profile.center = binding.1.clone(),
+                    "+" => profile
+                        .modes
+                        .iter_mut()
+                        .for_each(|mode| mode.clockwise = binding.1.clone()),
+                    "-" => profile
+                        .modes
+                        .iter_mut()
+                        .for_each(|mode| mode.counterclockwise = binding.1.clone()),
+                    _ => {}
+                }
+            }
+            for control in &override_.disabled_cycles {
+                for group in &mut profile.groups {
+                    group.cycles.remove(control);
+                    group.cycle_repeat.remove(control);
+                }
+            }
+            for cycle in &override_.cycles {
+                for group in &mut profile.groups {
+                    group.buttons.remove(cycle.0);
+                    group.cycles.insert(cycle.0.clone(), cycle.1.clone());
+                }
+            }
+            for repeat in &override_.cycle_repeat {
+                for group in &mut profile.groups {
+                    if group.cycles.contains_key(repeat.0) {
+                        group.cycle_repeat.insert(repeat.0.clone(), *repeat.1);
+                    }
+                }
+            }
+            for repeat in &override_.repeat {
+                for group in &mut profile.groups {
+                    if override_.bindings.contains_key(repeat.0)
+                        || self.bindings.contains_key(repeat.0)
+                        || group.buttons.contains_key(repeat.0)
+                        || group.repeat.contains_key(repeat.0)
+                    {
+                        group.repeat.insert(repeat.0.clone(), *repeat.1);
+                    }
+                }
+            }
+            if let Some(ms) = override_.reversal_ms
+                && self.reversal_ms.is_none()
+            {
+                effective
+                    .device_profile_reversal_ms
+                    .insert(profile_name.clone(), ms);
+                if self.driver == RemoteDriver::ID || self.driver == RemoteDriver::BLUETOOTH_ID {
+                    profile.dial_reversal_ms = ms;
+                    profile.dial_reversal_is_default = false;
+                }
+            }
+        }
         if let Some(ms) = self.reversal_ms {
             if self.driver == Mouse::ID {
                 effective.wheel_reversal_ms = ms;
+                effective.device_profile_reversal_ms.clear();
                 return effective;
             }
             for p in &mut effective.profiles {
                 p.dial_reversal_ms = ms;
             }
+        }
+        if self.driver == Mouse::ID
+            && let Some(ms) = effective.device_profile_reversal_ms.get(&self.profile)
+        {
+            effective.wheel_reversal_ms = *ms;
+            effective.wheel_reversal_is_default = false;
         }
         effective
     }
@@ -511,6 +775,8 @@ fn edit_with_policy(
                     name: name(device),
                     enabled: true,
                     profile: cfg.active_profile.clone(),
+                    profile_order: vec![cfg.active_profile.clone()],
+                    profile_overrides: Default::default(),
                     group: None,
                     dial: None,
                     bindings: Default::default(),
@@ -549,6 +815,11 @@ pub fn target_edit(cfg: &Config, id: &str, kind: &str, value: &str) -> Result<Co
         "profile" => {
             if !next.profiles.iter().any(|p| p.name == value) {
                 return Err("unknown profile".into());
+            }
+            if !entry.profile_order.is_empty()
+                && !entry.profile_order.iter().any(|name| name == value)
+            {
+                return Err("profile is not assigned to this device; add it with `devices profiles ID add NAME` first".into());
             }
             entry.profile = value.into();
         }
@@ -602,6 +873,474 @@ pub fn target_edit(cfg: &Config, id: &str, kind: &str, value: &str) -> Result<Co
         }
         _ => return Err("expected profile, group, dial or reversal-ms".into()),
     }
+    next.validate()?;
+    Ok(next)
+}
+
+pub fn target_profiles_edit(
+    cfg: &Config,
+    id: &str,
+    operation: &[&str],
+) -> Result<(Config, String)> {
+    let mut next = cfg.clone();
+    let entry = next
+        .devices
+        .as_mut()
+        .and_then(|devices| devices.iter_mut().find(|device| device.id == id))
+        .ok_or("device is not saved")?;
+    if entry.profile_order.is_empty() {
+        entry.profile_order = cfg
+            .profiles
+            .iter()
+            .map(|profile| profile.name.clone())
+            .collect();
+    }
+    let message = match operation {
+        ["list"] => {
+            return Ok((
+                cfg.clone(),
+                entry
+                    .profile_order
+                    .iter()
+                    .map(|name| {
+                        format!(
+                            "{}{}",
+                            if name == &entry.profile { "* " } else { "  " },
+                            name
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ));
+        }
+        ["add", name] => {
+            if !next.profiles.iter().any(|profile| profile.name == *name) {
+                return Err("unknown profile".into());
+            }
+            if entry.profile_order.iter().any(|existing| existing == name) {
+                return Err("profile is already assigned to this device".into());
+            }
+            entry.profile_order.push((*name).into());
+            format!("added profile {name} to device")
+        }
+        ["remove", name] => {
+            if entry.profile_order.len() <= 1 {
+                return Err("a device must keep at least one selectable profile".into());
+            }
+            if *name == entry.profile {
+                return Err("select another profile before removing the active one".into());
+            }
+            let index = entry
+                .profile_order
+                .iter()
+                .position(|existing| existing == name)
+                .ok_or("profile is not assigned to this device")?;
+            entry.profile_order.remove(index);
+            format!("removed profile {name} from device; shared profile was preserved")
+        }
+        ["move", from, to] => {
+            let from: usize = from.parse()?;
+            let to: usize = to.parse()?;
+            let from = from.checked_sub(1).ok_or("profile indexes start at 1")?;
+            let to = to.checked_sub(1).ok_or("profile indexes start at 1")?;
+            if from >= entry.profile_order.len() || to >= entry.profile_order.len() {
+                return Err("profile index is out of range".into());
+            }
+            let profile = entry.profile_order.remove(from);
+            entry.profile_order.insert(to, profile);
+            "reordered device profiles".into()
+        }
+        ["inherit"] => {
+            entry.profile_order.clear();
+            "restored legacy all-profile selection".into()
+        }
+        _ => {
+            return Err(
+                "expected list, add PROFILE, remove PROFILE, move FROM TO, or inherit".into(),
+            );
+        }
+    };
+    next.validate()?;
+    Ok((next, message))
+}
+
+pub fn target_profile_binding_edit(
+    cfg: &Config,
+    id: &str,
+    profile: &str,
+    control: &str,
+    value: Option<&str>,
+) -> Result<Config> {
+    target_profile_binding_repeat_edit(cfg, id, profile, control, value, None)
+}
+
+pub fn target_profile_binding_repeat_edit(
+    cfg: &Config,
+    id: &str,
+    profile: &str,
+    control: &str,
+    value: Option<&str>,
+    repeat: Option<Option<crate::config::RepeatPolicy>>,
+) -> Result<Config> {
+    let mut next = cfg.clone();
+    let entry = next
+        .devices
+        .as_mut()
+        .and_then(|devices| devices.iter_mut().find(|device| device.id == id))
+        .ok_or("device is not saved")?;
+    next.profiles
+        .iter()
+        .find(|candidate| candidate.name == profile)
+        .ok_or("unknown profile")?;
+    if !entry.profile_order.is_empty() && !entry.profile_order.iter().any(|name| name == profile) {
+        return Err("profile is not assigned to this device".into());
+    }
+    if !binding_control_supported(&entry.driver, control) {
+        return Err(format!("control {control} is not supported by {}", entry.driver).into());
+    }
+    let overrides = entry.profile_overrides.entry(profile.into()).or_default();
+    if let Some(value) = value.filter(|value| *value != "inherit") {
+        crate::engine::action(value)?;
+        overrides.cycles.remove(control);
+        overrides.cycle_repeat.remove(control);
+        overrides.bindings.insert(control.into(), value.into());
+    } else {
+        overrides.bindings.remove(control);
+        overrides.cycles.remove(control);
+        overrides.cycle_repeat.remove(control);
+    }
+    if let Some(policy) = repeat {
+        if let Some(policy) = policy {
+            overrides.repeat.insert(control.into(), policy);
+        } else {
+            overrides.repeat.remove(control);
+        }
+    }
+    prune_empty_profile_override(entry, profile);
+    next.validate()?;
+    next.devices
+        .as_ref()
+        .and_then(|devices| devices.iter().find(|device| device.id == id))
+        .ok_or("device is not saved")?
+        .configuration(&next)
+        .validate()?;
+    Ok(next)
+}
+
+pub fn target_shared_binding_repeat_edit(
+    cfg: &Config,
+    profile: &str,
+    group: &str,
+    control: &str,
+    value: Option<&str>,
+    repeat: Option<Option<crate::config::RepeatPolicy>>,
+) -> Result<Config> {
+    let mut next = cfg.clone();
+    let profile_name = profile.to_owned();
+    {
+        let profile = next
+            .profiles
+            .iter_mut()
+            .find(|candidate| candidate.name == profile_name)
+            .ok_or("unknown profile")?;
+        let group = profile
+            .groups
+            .iter_mut()
+            .find(|candidate| candidate.name == group)
+            .ok_or("unknown group")?;
+        if let Some(value) = value.filter(|value| *value != "inherit") {
+            crate::engine::action(value)?;
+            group.cycles.remove(control);
+            group.cycle_repeat.remove(control);
+            group.buttons.insert(control.into(), value.into());
+        } else {
+            group.buttons.remove(control);
+            group.cycles.remove(control);
+            group.cycle_repeat.remove(control);
+        }
+        if let Some(policy) = repeat {
+            if let Some(policy) = policy {
+                group.repeat.insert(control.into(), policy);
+            } else {
+                group.repeat.remove(control);
+            }
+        }
+    }
+    next.validate()?;
+    for device in next.devices.iter().flatten().filter(|device| {
+        device.enabled
+            && (device.profile == profile_name || device.profile_order.contains(&profile_name))
+    }) {
+        device.configuration(&next).validate()?;
+    }
+    Ok(next)
+}
+
+pub fn target_profile_repeat_edit(
+    cfg: &Config,
+    id: &str,
+    profile: &str,
+    control: &str,
+    policy: Option<crate::config::RepeatPolicy>,
+) -> Result<Config> {
+    let mut next = cfg.clone();
+    let entry = next
+        .devices
+        .as_mut()
+        .and_then(|devices| devices.iter_mut().find(|device| device.id == id))
+        .ok_or("device is not saved")?;
+    if !binding_control_supported(&entry.driver, control) {
+        return Err(format!("control {control} is not supported by {}", entry.driver).into());
+    }
+    if !next
+        .profiles
+        .iter()
+        .any(|candidate| candidate.name == profile)
+    {
+        return Err("unknown profile".into());
+    }
+    let override_ = entry.profile_overrides.entry(profile.into()).or_default();
+    if let Some(policy) = policy {
+        override_.repeat.insert(control.into(), policy);
+    } else {
+        override_.repeat.remove(control);
+    }
+    prune_empty_profile_override(entry, profile);
+    next.validate()?;
+    Ok(next)
+}
+
+pub fn target_profile_cycle_edit(
+    cfg: &Config,
+    id: &str,
+    profile: &str,
+    control: &str,
+    args: &[&str],
+) -> Result<(Config, String)> {
+    let mut next = cfg.clone();
+    let entry = next
+        .devices
+        .as_mut()
+        .and_then(|devices| devices.iter_mut().find(|device| device.id == id))
+        .ok_or("device is not saved")?;
+    if !binding_control_supported(&entry.driver, control)
+        || !crate::config::cycleable_control(control)
+    {
+        return Err(format!("cycles are not supported for {control} on {}", entry.driver).into());
+    }
+    let profile_definition = next
+        .profiles
+        .iter()
+        .find(|candidate| candidate.name == profile)
+        .ok_or("unknown profile")?;
+    if !entry.profile_order.is_empty() && !entry.profile_order.iter().any(|name| name == profile) {
+        return Err("profile is not assigned to this device".into());
+    }
+    let group_name = entry
+        .profile_overrides
+        .get(profile)
+        .and_then(|override_| override_.group.as_deref())
+        .or(entry.group.as_deref())
+        .unwrap_or(&profile_definition.group);
+    let group = profile_definition
+        .groups
+        .iter()
+        .find(|group| group.name == group_name)
+        .ok_or("unknown effective group")?;
+    let seed = entry
+        .cycles
+        .get(control)
+        .or_else(|| {
+            if entry.disabled_cycles.contains(control) {
+                None
+            } else {
+                group.cycles.get(control)
+            }
+        })
+        .and_then(|actions| actions.first().map(String::as_str))
+        .or_else(|| entry.bindings.get(control).map(String::as_str))
+        .or_else(|| group.buttons.get(control).map(String::as_str));
+    let override_ = entry.profile_overrides.entry(profile.into()).or_default();
+    let op = args.first().copied().ok_or("missing cycle operation")?;
+    let message = if op == "inherit" || op == "clear" {
+        override_.cycles.remove(control);
+        override_.disabled_cycles.remove(control);
+        override_.cycle_repeat.remove(control);
+        format!("restored lower-scope cycle behavior for {profile} {control}")
+    } else if op == "disable" {
+        override_.cycles.remove(control);
+        override_.cycle_repeat.remove(control);
+        override_.disabled_cycles.insert(control.into());
+        format!(
+            "disabled cycle for {profile} {control}; lower-scope ordinary behavior remains available"
+        )
+    } else {
+        override_.disabled_cycles.remove(control);
+        let message = cycle_operation(&mut override_.cycles, control, args, seed)?;
+        override_.cycle_repeat.remove(control);
+        message
+    };
+    prune_empty_profile_override(entry, profile);
+    next.validate()?;
+    Ok((next, message))
+}
+
+pub fn target_profile_cycle_repeat_edit(
+    cfg: &Config,
+    id: &str,
+    profile: &str,
+    control: &str,
+    policy: Option<crate::config::CycleRepeatPolicy>,
+) -> Result<Config> {
+    let mut next = cfg.clone();
+    let entry = next
+        .devices
+        .as_mut()
+        .and_then(|devices| devices.iter_mut().find(|device| device.id == id))
+        .ok_or("device is not saved")?;
+    if !binding_control_supported(&entry.driver, control)
+        || !crate::config::cycleable_control(control)
+    {
+        return Err(format!(
+            "cycle repeat is not supported for {control} on {}",
+            entry.driver
+        )
+        .into());
+    }
+    if !next
+        .profiles
+        .iter()
+        .any(|candidate| candidate.name == profile)
+    {
+        return Err("unknown profile".into());
+    }
+    if !entry.profile_order.is_empty() && !entry.profile_order.iter().any(|name| name == profile) {
+        return Err("profile is not assigned to this device".into());
+    }
+    let override_ = entry.profile_overrides.entry(profile.into()).or_default();
+    if let Some(policy) = policy {
+        override_.cycle_repeat.insert(control.into(), policy);
+    } else {
+        override_.cycle_repeat.remove(control);
+    }
+    prune_empty_profile_override(entry, profile);
+    next.validate()?;
+    Ok(next)
+}
+
+pub fn target_profile_cycle_config_edit(
+    cfg: &Config,
+    id: &str,
+    profile: &str,
+    control: &str,
+    repeat: Option<Option<crate::config::CycleRepeatPolicy>>,
+    operation: &[&str],
+) -> Result<(Config, String)> {
+    let previous = cfg
+        .devices
+        .iter()
+        .flatten()
+        .find(|device| device.id == id)
+        .and_then(|device| device.profile_overrides.get(profile))
+        .and_then(|override_| override_.cycle_repeat.get(control))
+        .copied();
+    let (mut next, message) = target_profile_cycle_edit(cfg, id, profile, control, operation)?;
+    if let Some(policy) = repeat {
+        let entry = next
+            .devices
+            .as_mut()
+            .and_then(|devices| devices.iter_mut().find(|device| device.id == id))
+            .ok_or("device is not saved")?;
+        let override_ = entry.profile_overrides.entry(profile.into()).or_default();
+        match policy {
+            Some(policy) => {
+                override_.cycle_repeat.insert(control.into(), policy);
+            }
+            None => {
+                override_.cycle_repeat.remove(control);
+            }
+        }
+    } else if let Some(policy) = previous {
+        let entry = next
+            .devices
+            .as_mut()
+            .and_then(|devices| devices.iter_mut().find(|device| device.id == id))
+            .ok_or("device is not saved")?;
+        entry
+            .profile_overrides
+            .entry(profile.into())
+            .or_default()
+            .cycle_repeat
+            .insert(control.into(), policy);
+    }
+    next.validate()?;
+    Ok((next, message))
+}
+
+pub fn target_profile_setting_edit(
+    cfg: &Config,
+    id: &str,
+    profile: &str,
+    setting: &str,
+    value: &str,
+) -> Result<Config> {
+    let mut next = cfg.clone();
+    let entry = next
+        .devices
+        .as_mut()
+        .and_then(|devices| devices.iter_mut().find(|device| device.id == id))
+        .ok_or("device is not saved")?;
+    let definition = next
+        .profiles
+        .iter()
+        .find(|candidate| candidate.name == profile)
+        .ok_or("unknown profile")?;
+    if !entry.profile_order.is_empty() && !entry.profile_order.iter().any(|name| name == profile) {
+        return Err("profile is not assigned to this device".into());
+    }
+    let override_ = entry.profile_overrides.entry(profile.into()).or_default();
+    match setting {
+        "group" => {
+            if value == "inherit" {
+                override_.group = None;
+            } else if definition.groups.iter().any(|group| group.name == value) {
+                override_.group = Some(value.into());
+            } else {
+                return Err("unknown group in profile".into());
+            }
+        }
+        "dial" => {
+            if entry.driver != RemoteDriver::ID && entry.driver != RemoteDriver::BLUETOOTH_ID {
+                return Err("dial mode is only supported by remote devices".into());
+            }
+            if value == "inherit" {
+                override_.dial = None;
+            } else if definition.modes.iter().any(|mode| mode.name == value) {
+                override_.dial = Some(value.into());
+            } else {
+                return Err("unknown dial mode in profile".into());
+            }
+        }
+        "reversal-ms" => {
+            if entry.driver != Mouse::ID
+                && entry.driver != RemoteDriver::ID
+                && entry.driver != RemoteDriver::BLUETOOTH_ID
+            {
+                return Err("reversal window requires a mouse or remote".into());
+            }
+            override_.reversal_ms = if value == "inherit" {
+                None
+            } else {
+                let milliseconds: u32 = value.parse()?;
+                if milliseconds > 60_000 {
+                    return Err("reversal window must be 0..60000 ms".into());
+                }
+                Some(milliseconds)
+            };
+        }
+        _ => return Err("expected group, dial or reversal-ms".into()),
+    }
+    prune_empty_profile_override(entry, profile);
     next.validate()?;
     Ok(next)
 }
@@ -1077,6 +1816,36 @@ pub fn profile_cycle_repeat_edit(
     Ok(next)
 }
 
+pub fn shared_cycle_config_edit(
+    cfg: &Config,
+    profile: &str,
+    group: &str,
+    control: &str,
+    repeat: Option<Option<crate::config::CycleRepeatPolicy>>,
+    operation: &[&str],
+) -> Result<(Config, String)> {
+    let previous = cfg
+        .profiles
+        .iter()
+        .find(|candidate| candidate.name == profile)
+        .and_then(|profile| {
+            profile
+                .groups
+                .iter()
+                .find(|candidate| candidate.name == group)
+        })
+        .and_then(|group| group.cycle_repeat.get(control))
+        .copied();
+    let (mut next, message) = profile_cycle_edit(cfg, profile, group, control, operation)?;
+    if let Some(policy) = repeat {
+        next = profile_cycle_repeat_edit(&next, profile, group, control, policy)?;
+    } else if let Some(policy) = previous {
+        next = profile_cycle_repeat_edit(&next, profile, group, control, Some(policy))?;
+    }
+    next.validate()?;
+    Ok((next, message))
+}
+
 /// Apply a cycle edit and an optional device repeat-mode update as one config
 /// transaction. `None` keeps the current device policy; `Some(None)` inherits.
 pub fn target_cycle_config_edit(
@@ -1191,6 +1960,183 @@ pub fn command_at(
     root: &Path,
 ) -> Result<(String, Option<Config>)> {
     match args {
+        ["profiles", key, operation @ ..] if operation == ["list"] => {
+            let (next, message) = target_profiles_edit(cfg, key, operation)?;
+            let _ = next;
+            Ok((message, None))
+        }
+        ["profiles", key, operation @ ..] => {
+            let (next, message) = target_profiles_edit(cfg, key, operation)?;
+            next.save(path)?;
+            Ok((message, Some(next)))
+        }
+        ["profile-bind", key, profile, control, value] => {
+            let next = target_profile_binding_edit(cfg, key, profile, control, Some(value))?;
+            next.save(path)?;
+            Ok((format!("saved device-profile binding {key} {profile} {control} {value}"), Some(next)))
+        }
+        ["profile-bind", key, profile, control, value, "repeat", "keep"] => {
+            let next = target_profile_binding_repeat_edit(cfg, key, profile, control, Some(value), None)?;
+            next.save(path)?;
+            Ok((format!("saved device-profile binding {key} {profile} {control} {value} (repeat kept)"), Some(next)))
+        }
+        ["profile-bind", key, profile, control, value, "repeat", "inherit"] => {
+            let next = target_profile_binding_repeat_edit(cfg, key, profile, control, Some(value), Some(None))?;
+            next.save(path)?;
+            Ok((format!("saved device-profile binding {key} {profile} {control} {value} (repeat inherited)"), Some(next)))
+        }
+        ["profile-bind", key, profile, control, value, "repeat", "disable"] => {
+            let policy = crate::config::RepeatPolicy { repeat_enabled: false, repeat_delay_ms: 300, repeat_interval_ms: 100 };
+            let next = target_profile_binding_repeat_edit(cfg, key, profile, control, Some(value), Some(Some(policy)))?;
+            next.save(path)?;
+            Ok((format!("saved device-profile binding {key} {profile} {control} with repeat disabled"), Some(next)))
+        }
+        ["profile-bind", key, profile, control, value, "repeat", "enable", delay, interval] => {
+            let policy = crate::config::RepeatPolicy::enabled(delay.parse()?, interval.parse()?);
+            let next = target_profile_binding_repeat_edit(cfg, key, profile, control, Some(value), Some(Some(policy)))?;
+            next.save(path)?;
+            Ok((format!("saved device-profile binding {key} {profile} {control} with repeat ({delay} ms delay, {interval} ms interval)"), Some(next)))
+        }
+        ["profile-disable-binding", key, profile, control] => {
+            let next = target_profile_binding_edit(cfg, key, profile, control, Some("disabled"))?;
+            next.save(path)?;
+            Ok((format!("disabled {control} for device {key} in profile {profile}"), Some(next)))
+        }
+        ["profile-unbind", key, profile, control] => {
+            let next = target_profile_binding_edit(cfg, key, profile, control, None)?;
+            next.save(path)?;
+            Ok((format!("removed device-profile override {key} {profile} {control}"), Some(next)))
+        }
+        ["profile-repeat", key, profile, control, "inherit"] => {
+            let next = target_profile_repeat_edit(cfg, key, profile, control, None)?;
+            next.save(path)?;
+            Ok((format!("restored inherited repeat policy for {key} {profile} {control}"), Some(next)))
+        }
+        ["profile-repeat", key, profile, control, "disable"] => {
+            let policy = crate::config::RepeatPolicy { repeat_enabled: false, repeat_delay_ms: 300, repeat_interval_ms: 100 };
+            let next = target_profile_repeat_edit(cfg, key, profile, control, Some(policy))?;
+            next.save(path)?;
+            Ok((format!("disabled repeat for {key} {profile} {control}"), Some(next)))
+        }
+        ["profile-repeat", key, profile, control, "enable", delay, interval] => {
+            let policy = crate::config::RepeatPolicy::enabled(delay.parse()?, interval.parse()?);
+            let next = target_profile_repeat_edit(cfg, key, profile, control, Some(policy))?;
+            next.save(path)?;
+            Ok((format!("enabled repeat for {key} {profile} {control}"), Some(next)))
+        }
+        ["profile-setting", key, profile, setting, value] => {
+            let next = target_profile_setting_edit(cfg, key, profile, setting, value)?;
+            next.save(path)?;
+            Ok((format!("saved {setting} setting for device {key} in profile {profile}: {value}"), Some(next)))
+        }
+        ["profile-cycle", key, profile, control, "list"] => {
+            let entry = cfg.devices.iter().flatten().find(|device| device.id == *key).ok_or("device is not saved")?;
+            let effective = entry.configuration(cfg);
+            let group = effective.profiles.iter().find(|item| item.name == *profile).and_then(|item| item.groups.iter().find(|g| g.name == item.group)).ok_or("missing profile group")?;
+            let scoped = entry.profile_overrides.get(*profile);
+            let actions = scoped.and_then(|override_| override_.cycles.get(*control)).or_else(|| if scoped.is_some_and(|override_| override_.disabled_cycles.contains(*control)) || entry.disabled_cycles.contains(*control) { None } else { group.cycles.get(*control) }).or_else(|| entry.cycles.get(*control));
+            let source = if scoped.is_some_and(|override_| override_.disabled_cycles.contains(*control)) || entry.disabled_cycles.contains(*control) { "disabled at a device scope" } else if scoped.is_some_and(|override_| override_.cycles.contains_key(*control)) { "device-profile override" } else if entry.cycles.contains_key(*control) { "global device override" } else if group.cycles.contains_key(*control) { "shared profile" } else { "no cycle" };
+            let body = actions.map_or_else(|| format!("{control}: {source}; ordinary binding or native passthrough is effective"), |actions| format!("{control} cycle ({source}; runtime starts at action 1):\n{}", actions.iter().enumerate().map(|(index, action)| format!("  {}. {action}", index + 1)).collect::<Vec<_>>().join("\n")));
+            Ok((body, None))
+        }
+        ["profile-cycle", key, profile, control, operation @ ..] => {
+            let (next, message) = target_profile_cycle_edit(cfg, key, profile, control, operation)?;
+            next.save(path)?;
+            Ok((message, Some(next)))
+        }
+        ["profile-cycle-repeat", key, profile, control, "inherit"] => {
+            let next = target_profile_cycle_repeat_edit(cfg, key, profile, control, None)?;
+            next.save(path)?;
+            Ok((format!("restored inherited cycle-repeat policy for {key} {profile} {control}"), Some(next)))
+        }
+        ["profile-cycle-repeat", key, profile, control, mode @ ("native" | "none")] => {
+            let next = target_profile_cycle_repeat_edit(cfg, key, profile, control, Some(cycle_repeat_policy(mode, None, None)?))?;
+            next.save(path)?;
+            Ok((format!("saved {mode} cycle-repeat policy for {key} {profile} {control}"), Some(next)))
+        }
+        ["profile-cycle-repeat", key, profile, control, "cycle"] => {
+            let next = target_profile_cycle_repeat_edit(cfg, key, profile, control, Some(cycle_repeat_policy("cycle", None, None)?))?;
+            next.save(path)?;
+            Ok((format!("saved Cycle Repeat for {key} {profile} {control}"), Some(next)))
+        }
+        ["profile-cycle-repeat", key, profile, control, "cycle", delay, interval] => {
+            let next = target_profile_cycle_repeat_edit(cfg, key, profile, control, Some(cycle_repeat_policy("cycle", Some(delay), Some(interval))?))?;
+            next.save(path)?;
+            Ok((format!("saved Cycle Repeat for {key} {profile} {control}"), Some(next)))
+        }
+        ["profile-cycle-config", key, profile, control, mode, "replace", replacement @ ..] => {
+            let operation = ["replace"].into_iter().chain(replacement.iter().copied()).collect::<Vec<_>>();
+            let repeat = match *mode {
+                "keep" => None,
+                "inherit" => Some(None),
+                "native" | "none" => Some(Some(cycle_repeat_policy(mode, None, None)?)),
+                "cycle" => {
+                    return Err("cycle repeat requires a delay and interval before replace".into());
+                }
+                _ => return Err("expected keep, inherit, native, none, or cycle DELAY INTERVAL".into()),
+            };
+            let (next, message) = target_profile_cycle_config_edit(cfg, key, profile, control, repeat, &operation)?;
+            next.save(path)?;
+            Ok((message, Some(next)))
+        }
+        ["profile-cycle-config", key, profile, control, "cycle", delay, interval, "replace", replacement @ ..] => {
+            let operation = ["replace"].into_iter().chain(replacement.iter().copied()).collect::<Vec<_>>();
+            let repeat = Some(Some(cycle_repeat_policy("cycle", Some(delay), Some(interval))?));
+            let (next, message) = target_profile_cycle_config_edit(cfg, key, profile, control, repeat, &operation)?;
+            next.save(path)?;
+            Ok((message, Some(next)))
+        }
+        ["shared-cycle-config", profile, group, control, mode, "replace", replacement @ ..] => {
+            let operation = ["replace"].into_iter().chain(replacement.iter().copied()).collect::<Vec<_>>();
+            let repeat = match *mode {
+                "keep" => None,
+                "inherit" => Some(None),
+                "native" | "none" => Some(Some(cycle_repeat_policy(mode, None, None)?)),
+                _ => return Err("expected keep, inherit, native, none, or cycle DELAY INTERVAL".into()),
+            };
+            let (next, message) = shared_cycle_config_edit(cfg, profile, group, control, repeat, &operation)?;
+            next.save(path)?;
+            Ok((message, Some(next)))
+        }
+        ["shared-cycle-config", profile, group, control, "cycle", delay, interval, "replace", replacement @ ..] => {
+            let operation = ["replace"].into_iter().chain(replacement.iter().copied()).collect::<Vec<_>>();
+            let repeat = Some(Some(cycle_repeat_policy("cycle", Some(delay), Some(interval))?));
+            let (next, message) = shared_cycle_config_edit(cfg, profile, group, control, repeat, &operation)?;
+            next.save(path)?;
+            Ok((message, Some(next)))
+        }
+        ["shared-bind", profile, group, control, value] => {
+            let next = target_shared_binding_repeat_edit(cfg, profile, group, control, Some(value), None)?;
+            next.save(path)?;
+            Ok((format!("saved shared binding {profile}/{group} {control} {value}"), Some(next)))
+        }
+        ["shared-bind", profile, group, control, value, "repeat", "inherit"] => {
+            let next = target_shared_binding_repeat_edit(cfg, profile, group, control, Some(value), Some(None))?;
+            next.save(path)?;
+            Ok((format!("saved shared binding {profile}/{group} {control} with inherited repeat"), Some(next)))
+        }
+        ["shared-bind", profile, group, control, value, "repeat", "disable"] => {
+            let policy = crate::config::RepeatPolicy { repeat_enabled: false, repeat_delay_ms: 300, repeat_interval_ms: 100 };
+            let next = target_shared_binding_repeat_edit(cfg, profile, group, control, Some(value), Some(Some(policy)))?;
+            next.save(path)?;
+            Ok((format!("saved shared binding {profile}/{group} {control} with repeat disabled"), Some(next)))
+        }
+        ["shared-bind", profile, group, control, value, "repeat", "enable", delay, interval] => {
+            let policy = crate::config::RepeatPolicy::enabled(delay.parse()?, interval.parse()?);
+            let next = target_shared_binding_repeat_edit(cfg, profile, group, control, Some(value), Some(Some(policy)))?;
+            next.save(path)?;
+            Ok((format!("saved shared binding {profile}/{group} {control} with repeat ({delay} ms delay, {interval} ms interval)"), Some(next)))
+        }
+        ["shared-disable-binding", profile, group, control] => {
+            let next = target_shared_binding_repeat_edit(cfg, profile, group, control, Some("disabled"), None)?;
+            next.save(path)?;
+            Ok((format!("disabled shared binding {profile}/{group} {control}"), Some(next)))
+        }
+        ["shared-unbind", profile, group, control] => {
+            let next = target_shared_binding_repeat_edit(cfg, profile, group, control, None, Some(None))?;
+            next.save(path)?;
+            Ok((format!("removed shared binding {profile}/{group} {control}"), Some(next)))
+        }
         ["bind", key, control, value] => {
             let next = target_binding_edit(cfg, key, control, Some(value))?;
             next.save(path)?;

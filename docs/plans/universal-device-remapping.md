@@ -269,4 +269,14 @@ isolation, connection types, and recovery behavior have been verified.
   pen and pointer streams?
 - Should per-device actions inherit a shared profile with explicit overrides?
 - How should users safely manage their only keyboard?
+
+## Stage 15 implementation note
+
+Per-device profile collections and device-profile binding overrides are
+implemented in architecture note
+[`0017-per-device-profiles.md`](../architecture/0017-per-device-profiles.md).
+Existing device-wide overrides remain global across profiles. Profile
+switching is manual and device-local; automatic application detection remains
+out of scope. See the operator guide for CLI examples and the Terminal/Firefox
+workflow.
 - Which wireless receiver implementations expose paired-device identities?
