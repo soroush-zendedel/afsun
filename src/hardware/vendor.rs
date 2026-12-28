@@ -547,11 +547,15 @@ fn bluetooth_target(objects: &zbus::fdo::ManagedObjects) -> io::Result<Bluetooth
 }
 
 fn discover_bluetooth() -> io::Result<(Connection, BluetoothTarget)> {
-    let connection = Connection::system().map_err(|e| {
-        io::Error::other(format!(
-            "cannot connect to system D-Bus: {e}; verify that BlueZ is installed and running"
-        ))
-    })?;
+    // Keep service discovery, notification setup, and shutdown bounded when
+    // BlueZ is unavailable or stops answering while a managed session closes.
+    let connection = zbus::blocking::connection::Builder::system()
+        .and_then(|builder| builder.method_timeout(Duration::from_secs(2)).build())
+        .map_err(|e| {
+            io::Error::other(format!(
+                "cannot connect to system D-Bus: {e}; verify that BlueZ is installed and running"
+            ))
+        })?;
     let manager = ObjectManagerProxy::new(&connection, "org.bluez", "/")
         .map_err(|e| io::Error::other(format!("BlueZ ObjectManager unavailable: {e}")))?;
     let objects = manager

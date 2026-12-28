@@ -1296,7 +1296,15 @@ impl Session {
             if fds[0].revents & libc::POLLIN != 0 {
                 let (stream, _) = listener.accept()?;
                 if let Err(e) = self.request(stream, path) {
-                    eprintln!("control request: {e}")
+                    let expected_disconnect = e.downcast_ref::<io::Error>().is_some_and(|error| {
+                        matches!(
+                            error.kind(),
+                            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                        )
+                    });
+                    if !expected_disconnect {
+                        eprintln!("control request: {e}")
+                    }
                 }
                 if stopping() {
                     break;
@@ -1486,21 +1494,40 @@ pub fn run(path: &Path, simulate: bool, allow_bash: bool) -> Result<()> {
         wizard_capture: None,
         wizard_serial: 0,
     };
-    let result = state.serve(listener, path);
+    let serve_result = state.serve(listener, path);
+    // Always attempt both layers of synthetic release. In particular, a
+    // failed fleet release must not skip cleanup of the legacy engine.
     let releases = state.fleet.stop();
-    state.emit(releases)?;
-    state.release()?;
-    result
+    let managed_release_result = state.emit(releases);
+    let legacy_release_result = state.release();
+    serve_result.and(managed_release_result.map(|_| ()))?;
+    legacy_release_result.map(|_| ())
 }
 
 pub fn stop() -> Result<String> {
+    STOP.store(false, Ordering::Relaxed);
+    signals();
     let socket = socket_path(false)?;
-    let reply = client("stop")?;
+    let reply = match stop_request() {
+        Ok(reply) => reply,
+        Err(_) if stopping() => {
+            return Err(
+                "stop waiting was interrupted; the stop request may have reached the daemon, so check `afsun status` before retrying".into(),
+            );
+        }
+        Err(error) => return Err(error),
+    };
     if reply.trim() != "stopping" {
         return Err(format!("unexpected daemon stop response: {}", reply.trim()).into());
     }
+    eprintln!("Stopping Afsun; waiting for device sessions and synthetic input cleanup.");
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
+        if stopping() {
+            return Err(
+                "stop waiting was interrupted; the daemon received the request and continues cleanup in the background".into(),
+            );
+        }
         let socket_gone = match fs::symlink_metadata(&socket) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => true,
             Ok(_) => false,
@@ -1523,14 +1550,49 @@ pub fn stop() -> Result<String> {
     }
 }
 
+fn stop_request() -> Result<String> {
+    let mut stream = UnixStream::connect(socket_path(true)?)
+        .map_err(|error| format!("cannot connect to afsun daemon: {error}"))?;
+    stream.set_read_timeout(Some(Duration::from_millis(100)))?;
+    stream.write_all(b"stop")?;
+    stream.shutdown(std::net::Shutdown::Write)?;
+    let mut reply = Vec::new();
+    let mut buffer = [0; 256];
+    loop {
+        if stopping() {
+            return Err(
+                "stop waiting was interrupted; the stop request may have reached the daemon, so check `afsun status` before retrying".into(),
+            );
+        }
+        match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(size) => reply.extend_from_slice(&buffer[..size]),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let reply = String::from_utf8(reply)?;
+    if let Some(message) = reply.strip_prefix("error ") {
+        return Err(message.to_owned().into());
+    }
+    if reply.is_empty() {
+        return Err("empty daemon reply".into());
+    }
+    Ok(reply)
+}
+
 pub fn start(option: Option<&str>) -> Result<()> {
     use std::{
         os::unix::process::CommandExt,
         process::{Command, Stdio},
     };
-    if client("status").is_ok() {
-        return Err("already running; stop the daemon before changing options".into());
-    }
+    wait_until_startable(&socket_path(false)?, Duration::from_secs(10))?;
     let mut cmd = Command::new(env::current_exe()?);
     cmd.arg("daemon")
         .args(option)
@@ -1567,6 +1629,43 @@ pub fn start(option: Option<&str>) -> Result<()> {
     let _ = child.kill();
     let _ = child.wait();
     Err("daemon startup timed out".into())
+}
+
+fn wait_until_startable(socket: &Path, timeout: Duration) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if UnixStream::connect(socket)
+            .and_then(|stream| {
+                exchange(stream, "status").map_err(|error| io::Error::other(error.to_string()))
+            })
+            .is_ok()
+        {
+            return Err("already running; stop the daemon before changing options".into());
+        }
+
+        match lock_socket(socket) {
+            Ok(lock) => {
+                drop(lock);
+                return Ok(());
+            }
+            Err(error) if error.to_string().contains("already running") => {
+                if Instant::now() >= deadline {
+                    return Err("daemon shutdown is still in progress after 10 seconds; inspect `afsun status` and `afsun doctor`".into());
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(error)
+                if error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|io_error| io_error.kind() == io::ErrorKind::NotFound) =>
+            {
+                // No runtime directory or lock exists yet. The child creates it
+                // and still performs the authoritative exclusive lock operation.
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 #[cfg(test)]

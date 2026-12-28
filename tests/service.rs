@@ -308,6 +308,7 @@ fn stop_waits_for_cleanup_and_allows_immediate_daemon_restart() {
     fs::create_dir(&dir).unwrap();
     let mut service = TestService { dir, child: None };
     service.ok("init");
+    let config_before_stop = fs::read(service.dir.join("config.toml")).unwrap();
     service.child = Some(service.command("daemon --simulate").spawn().unwrap());
     for _ in 0..100 {
         if service.dir.join("afsun/control.sock").exists() {
@@ -315,17 +316,30 @@ fn stop_waits_for_cleanup_and_allows_immediate_daemon_restart() {
         }
         sleep(Duration::from_millis(10));
     }
-    assert_eq!(service.ok("stop").trim(), "stopped");
+    let stopped = service.call("stop");
+    assert!(stopped.status.success());
+    assert_eq!(String::from_utf8(stopped.stdout).unwrap(), "stopped\n");
+    assert_eq!(
+        String::from_utf8(stopped.stderr).unwrap(),
+        "Stopping Afsun; waiting for device sessions and synthetic input cleanup.\n"
+    );
     assert!(service.child.as_mut().unwrap().wait().unwrap().success());
     assert!(!service.dir.join("afsun/control.sock").exists());
+    assert_eq!(
+        fs::read(service.dir.join("config.toml")).unwrap(),
+        config_before_stop
+    );
 
     service.child = Some(service.command("daemon --simulate").spawn().unwrap());
     for _ in 0..100 {
-        if service.call("status").status.success() {
+        if service.dir.join("afsun/control.sock").exists()
+            && service.ok("status").contains("Service: Running")
+        {
             break;
         }
         sleep(Duration::from_millis(10));
     }
+    assert!(service.dir.join("afsun/control.sock").exists());
     assert!(service.ok("status").contains("Service: Running"));
     use std::os::unix::fs::PermissionsExt;
     assert_eq!(
@@ -339,4 +353,150 @@ fn stop_waits_for_cleanup_and_allows_immediate_daemon_restart() {
     assert_eq!(service.ok("stop").trim(), "stopped");
     assert!(service.child.as_mut().unwrap().wait().unwrap().success());
     assert!(!service.dir.join("afsun/control.sock").exists());
+}
+
+#[test]
+fn start_waits_for_shutdown_lock_release_instead_of_racing_old_sessions() {
+    use std::{fs::OpenOptions, os::fd::AsRawFd, thread};
+
+    let dir = std::env::temp_dir().join(format!("afsun-start-race-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let service = TestService { dir, child: None };
+    service.ok("init");
+    fs::create_dir_all(service.dir.join("afsun")).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(service.dir.join("afsun"), fs::Permissions::from_mode(0o700)).unwrap();
+    let lock_path = service.dir.join("afsun/control.lock");
+    let lock = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)
+        .unwrap();
+    // Hold the same advisory lock used while an old daemon is finishing
+    // cleanup. Startup should wait instead of spawning a competing session.
+    assert_eq!(
+        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+    let release = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(150));
+        assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) }, 0);
+    });
+    let started = service.call("start --simulate");
+    release.join().unwrap();
+    assert!(
+        started.status.success(),
+        "{}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    assert!(service.ok("status").contains("Service: Running"));
+    assert_eq!(service.ok("stop").trim(), "stopped");
+}
+
+#[test]
+fn daemon_signal_shutdown_releases_socket_and_lock_for_restart() {
+    let dir = std::env::temp_dir().join(format!("afsun-signal-stop-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let mut service = TestService { dir, child: None };
+    service.ok("init");
+    service.child = Some(service.command("daemon --simulate").spawn().unwrap());
+    for _ in 0..100 {
+        if service.dir.join("afsun/control.sock").exists()
+            && service.ok("status").contains("Service: Running")
+        {
+            break;
+        }
+        sleep(Duration::from_millis(10));
+    }
+    assert!(service.dir.join("afsun/control.sock").exists());
+    let daemon_pid = service.child.as_ref().unwrap().id() as libc::pid_t;
+    assert_eq!(unsafe { libc::kill(daemon_pid, libc::SIGINT) }, 0);
+    assert!(service.child.as_mut().unwrap().wait().unwrap().success());
+    assert!(!service.dir.join("afsun/control.sock").exists());
+    let restarted = service.call("start --simulate");
+    assert!(
+        restarted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&restarted.stderr)
+    );
+    assert_eq!(service.ok("stop").trim(), "stopped");
+}
+
+#[test]
+fn interrupting_stop_wait_reports_uncertain_ack_and_daemon_can_finish_cleanup() {
+    let dir = std::env::temp_dir().join(format!("afsun-stop-interrupt-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let mut service = TestService { dir, child: None };
+    service.ok("init");
+    service.child = Some(service.command("daemon --simulate").spawn().unwrap());
+    for _ in 0..100 {
+        if service.dir.join("afsun/control.sock").exists()
+            && service.ok("status").contains("Service: Running")
+        {
+            break;
+        }
+        sleep(Duration::from_millis(10));
+    }
+    assert!(service.dir.join("afsun/control.sock").exists());
+    let daemon_pid = service.child.as_ref().unwrap().id() as libc::pid_t;
+    assert_eq!(unsafe { libc::kill(daemon_pid, libc::SIGSTOP) }, 0);
+    for _ in 0..100 {
+        let state = fs::read_to_string(format!("/proc/{daemon_pid}/stat"))
+            .ok()
+            .and_then(|stat| {
+                stat.rsplit_once(')')
+                    .map(|(_, rest)| rest.trim_start().chars().next())
+            });
+        if state == Some(Some('T')) {
+            break;
+        }
+        sleep(Duration::from_millis(5));
+    }
+    assert!(service.dir.join("afsun/control.sock").exists());
+    let stop_client = service
+        .command("stop")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stop_pid = stop_client.id();
+    let mut connected = false;
+    for _ in 0..100 {
+        if fs::read_dir(format!("/proc/{stop_pid}/fd"))
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(std::result::Result::ok)
+            .filter_map(|entry| fs::read_link(entry.path()).ok())
+            .any(|target| target.to_string_lossy().starts_with("socket:["))
+        {
+            connected = true;
+            break;
+        }
+        sleep(Duration::from_millis(5));
+    }
+    assert!(connected, "stop client did not connect before interruption");
+    assert_eq!(
+        unsafe { libc::kill(stop_client.id() as libc::pid_t, libc::SIGINT) },
+        0
+    );
+    let output = stop_client.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        diagnostic.contains("interrupted") || diagnostic.contains("timed out"),
+        "{diagnostic}"
+    );
+
+    assert_eq!(unsafe { libc::kill(daemon_pid, libc::SIGCONT) }, 0);
+    assert!(service.child.as_mut().unwrap().wait().unwrap().success());
+    assert!(!service.dir.join("afsun/control.sock").exists());
+    let restarted = service.call("start --simulate");
+    assert!(
+        restarted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&restarted.stderr)
+    );
+    assert_eq!(service.ok("stop").trim(), "stopped");
 }

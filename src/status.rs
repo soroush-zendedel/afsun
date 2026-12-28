@@ -14,6 +14,7 @@ enum DeviceState {
     Active,
     Disabled,
     Disconnected,
+    ConnectionUnknown,
     Paused,
     PermissionRequired,
     DriverActivationFailed,
@@ -25,6 +26,7 @@ impl DeviceState {
             Self::Active => "Active",
             Self::Disabled => "Disabled",
             Self::Disconnected => "Disconnected",
+            Self::ConnectionUnknown => "Unknown (daemon stopped)",
             Self::Paused => "Paused",
             Self::PermissionRequired => "Permission required",
             Self::DriverActivationFailed => "Driver activation failed",
@@ -274,8 +276,8 @@ fn device_state(
     }
     if !daemon_running {
         return (
-            DeviceState::Disconnected,
-            Some("daemon stopped; connection state is not being observed".into()),
+            DeviceState::ConnectionUnknown,
+            Some("connection state is unknown while the daemon is stopped".into()),
         );
     }
     match live {
@@ -985,7 +987,7 @@ fn state_text(device: &StatusDevice, color: bool) -> String {
     }
     let color_code = match device.state {
         DeviceState::Active => 32,
-        DeviceState::Disabled | DeviceState::Disconnected => 90,
+        DeviceState::Disabled | DeviceState::Disconnected | DeviceState::ConnectionUnknown => 90,
         DeviceState::Paused => 33,
         DeviceState::PermissionRequired | DeviceState::DriverActivationFailed => 31,
     };
@@ -1202,7 +1204,8 @@ mod tests {
             | DeviceState::PermissionRequired
             | DeviceState::DriverActivationFailed => 1,
             DeviceState::Disconnected => 2,
-            DeviceState::Disabled => 3,
+            DeviceState::ConnectionUnknown => 3,
+            DeviceState::Disabled => 4,
         });
         assert_ne!(devices[0].display_name, devices[1].display_name);
         assert!(devices[0].display_name.contains("USB"));
@@ -1323,6 +1326,33 @@ mod tests {
             device_state(&saved, Some(&activation), true).0,
             DeviceState::DriverActivationFailed
         );
+    }
+
+    #[test]
+    fn stopped_daemon_marks_enabled_device_connection_state_unknown() {
+        let saved = SavedDevice {
+            id: "device".into(),
+            identity_policy: Default::default(),
+            driver: "usb-keyboard".into(),
+            remote_mode: RemoteMode::StandardHid,
+            name: "Fixture keyboard".into(),
+            enabled: true,
+            profile: "personal".into(),
+            group: None,
+            dial: None,
+            bindings: Default::default(),
+            repeat: Default::default(),
+            cycles: Default::default(),
+            cycle_repeat: Default::default(),
+            disabled_cycles: Default::default(),
+            reversal_ms: None,
+        };
+        let (state, reason) = device_state(&saved, None, false);
+        assert_eq!(state, DeviceState::ConnectionUnknown);
+        assert_eq!(state.label(), "Unknown (daemon stopped)");
+        assert!(reason.unwrap().contains("unknown"));
+        let json = serde_json::to_value(state).unwrap();
+        assert_eq!(json, "connection_unknown");
     }
 
     #[test]
