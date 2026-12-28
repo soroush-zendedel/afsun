@@ -810,7 +810,22 @@ impl Session {
                 let (mut text, changes) = devices::command(&cfg, args, path)?;
                 if let Some(next) = changes {
                     let target = args.get(1).copied();
+                    let explicit_profile = match args {
+                        ["profile", id, profile] => Some((*id, *profile)),
+                        _ => None,
+                    };
                     self.apply(next)?;
+                    // A device profile selection is an explicit runtime
+                    // command, even when it selects the already-saved profile.
+                    // Fleet::configure normally preserves a runtime-only
+                    // profile.next selection during unrelated config edits;
+                    // honor this explicit target after applying saved config.
+                    if let Some((id, profile)) = explicit_profile
+                        && self.fleet.active.contains_key(id)
+                    {
+                        let (_, events) = self.fleet.select(id, "profile", profile)?;
+                        self.emit(events)?;
+                    }
                     if let Some(id) = target {
                         return Ok(format!("{text}\n{}", self.fleet.status(Some(id))));
                     }

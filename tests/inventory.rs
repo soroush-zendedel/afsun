@@ -1599,6 +1599,336 @@ fn device_profile_override_updates_only_its_active_session() {
 }
 
 #[test]
+fn device_bindings_and_runtime_profile_changes_remain_consistent() {
+    let tree = Tree::new();
+    managed_remote(&tree, "a", "event1", "hidraw5", "first");
+    managed_remote(&tree, "b", "event2", "hidraw6", "second");
+    let snapshot = tree.scan();
+    let a = devices::id(&snapshot.devices[0]).unwrap();
+    let b = devices::id(&snapshot.devices[1]).unwrap();
+    let cfg = devices::edit(&Config::initial().unwrap(), &snapshot, "enable", &a).unwrap();
+    let mut cfg = devices::edit(&cfg, &snapshot, "enable", &b).unwrap();
+
+    let mut work = cfg.profiles[0].clone();
+    work.name = "work".into();
+    work.groups[0].buttons.insert("K2".into(), "KEY_A".into());
+    work.groups[0].buttons.insert("K7".into(), "KEY_B".into());
+    work.groups[0].buttons.insert("K9".into(), "KEY_C".into());
+    cfg.profiles.push(work);
+    for profile in &mut cfg.profiles {
+        for group in &mut profile.groups {
+            group
+                .cycles
+                .insert("K10".into(), vec!["KEY_A".into(), "KEY_B".into()]);
+        }
+    }
+    let saved = cfg
+        .devices
+        .as_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|d| d.id == a)
+        .unwrap();
+    saved.group = Some("navigation".into());
+    saved.dial = Some("scroll".into());
+    saved.reversal_ms = Some(200);
+    saved.remote_mode = devices::RemoteMode::Vendor;
+    saved.bindings.insert("K2".into(), "Ctrl+Shift+V".into());
+    saved.bindings.insert("K7".into(), "profile.next".into());
+    saved
+        .bindings
+        .insert("K9".into(), "profile.previous".into());
+    saved.bindings.insert("K4".into(), "disabled".into());
+    saved
+        .repeat
+        .insert("K2".into(), afsun::config::RepeatPolicy::enabled(300, 100));
+    saved
+        .cycles
+        .insert("K8".into(), vec!["KEY_X".into(), "KEY_Y".into()]);
+    saved.cycle_repeat.insert(
+        "K8".into(),
+        afsun::config::CycleRepeatPolicy::cycle(450, 125),
+    );
+    saved.disabled_cycles.insert("K10".into());
+    cfg.validate().unwrap();
+
+    // Both profile definitions resolve the same per-device settings, while
+    // the other saved remote still has only its shared profile behavior.
+    let effective = cfg.devices.as_ref().unwrap()[0].configuration(&cfg);
+    for profile in &effective.profiles {
+        assert_eq!(profile.group, "navigation");
+        assert_eq!(profile.mode, "scroll");
+        for group in &profile.groups {
+            assert_eq!(group.buttons["K2"], "Ctrl+Shift+V");
+            assert_eq!(group.buttons["K7"], "profile.next");
+            assert_eq!(group.buttons["K9"], "profile.previous");
+            assert_eq!(group.buttons["K4"], "disabled");
+            assert_eq!(group.repeat["K2"].repeat_interval_ms, 100);
+            assert_eq!(group.cycles["K8"], ["KEY_X", "KEY_Y"]);
+            assert_eq!(
+                group.cycle_repeat["K8"].mode,
+                afsun::config::CycleRepeatMode::Cycle
+            );
+            assert!(!group.cycles.contains_key("K10"));
+        }
+        assert_eq!(profile.dial_reversal_ms, 200);
+    }
+    assert_eq!(
+        cfg.devices.as_ref().unwrap()[1]
+            .configuration(&cfg)
+            .profiles[1]
+            .groups[0]
+            .buttons["K2"],
+        "KEY_A"
+    );
+
+    let mut fleet = Fleet::new();
+    fleet.reconcile(&cfg, &snapshot, |_| Ok("session"));
+    assert!(fleet.status(Some(&a)).contains("driver_mode=vendor"));
+    assert!(
+        fleet.active[&a]
+            .engine
+            .status()
+            .contains("profile=personal")
+    );
+    assert!(
+        fleet.active[&a]
+            .engine
+            .status()
+            .contains("group=navigation")
+    );
+    assert!(fleet.active[&a].engine.status().contains("dial=scroll"));
+    assert!(fleet.active[&a].engine.status().contains("dial_ms=200"));
+    assert!(
+        fleet.active[&b]
+            .engine
+            .status()
+            .contains("profile=personal")
+    );
+
+    for (control, expected_profile) in [
+        ("K7", "work"),
+        ("K7", "personal"),
+        ("K9", "work"),
+        ("K9", "personal"),
+    ] {
+        let (_, events) = fleet
+            .active
+            .get_mut(&a)
+            .unwrap()
+            .engine
+            .activate(control, 1)
+            .unwrap()
+            .unwrap();
+        assert!(events.is_empty());
+        assert!(
+            fleet.active[&a]
+                .engine
+                .status()
+                .contains(&format!("profile={expected_profile}"))
+        );
+        assert!(
+            fleet.active[&b]
+                .engine
+                .status()
+                .contains("profile=personal")
+        );
+        assert_eq!(
+            fleet.active[&a].engine.cfg.profiles[fleet.active[&a].engine.indices().0].groups[0]
+                .buttons["K2"],
+            "Ctrl+Shift+V"
+        );
+        assert!(
+            fleet.active[&a]
+                .engine
+                .status()
+                .contains("group=navigation")
+        );
+        assert!(fleet.active[&a].engine.status().contains("dial=scroll"));
+        assert!(
+            fleet
+                .active
+                .get_mut(&a)
+                .unwrap()
+                .engine
+                .up(control)
+                .is_empty()
+        );
+    }
+
+    let (_, first_repeat_action) = fleet
+        .active
+        .get_mut(&a)
+        .unwrap()
+        .engine
+        .activate("K2", 2)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        first_repeat_action,
+        [
+            Event::Key(KeyCode::KEY_LEFTCTRL, true),
+            Event::Key(KeyCode::KEY_LEFTSHIFT, true),
+            Event::Key(KeyCode::KEY_V, true),
+            Event::Key(KeyCode::KEY_V, false),
+            Event::Key(KeyCode::KEY_LEFTSHIFT, false),
+            Event::Key(KeyCode::KEY_LEFTCTRL, false),
+        ]
+    );
+    assert_eq!(
+        fleet
+            .active
+            .get_mut(&a)
+            .unwrap()
+            .engine
+            .advance_time(300_002)
+            .unwrap(),
+        first_repeat_action
+    );
+    assert!(fleet.active.get_mut(&a).unwrap().engine.up("K2").is_empty());
+    let (_, shared) = fleet
+        .active
+        .get_mut(&b)
+        .unwrap()
+        .engine
+        .activate("K2", 2)
+        .unwrap()
+        .unwrap();
+    assert_eq!(shared, [Event::Key(KeyCode::KEY_LEFTSHIFT, true)]);
+    fleet.active.get_mut(&b).unwrap().engine.up("K2");
+
+    // The device cycle and its Cycle Repeat timer remain effective in the
+    // profile reached by profile.next.
+    let (_, first_cycle_step) = fleet
+        .active
+        .get_mut(&a)
+        .unwrap()
+        .engine
+        .activate("K8", 0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        first_cycle_step,
+        [
+            Event::Key(KeyCode::KEY_X, true),
+            Event::Key(KeyCode::KEY_X, false)
+        ]
+    );
+    assert_eq!(
+        fleet
+            .active
+            .get_mut(&a)
+            .unwrap()
+            .engine
+            .advance_time(450_000)
+            .unwrap(),
+        [
+            Event::Key(KeyCode::KEY_Y, true),
+            Event::Key(KeyCode::KEY_Y, false)
+        ]
+    );
+    assert!(fleet.active.get_mut(&a).unwrap().engine.up("K8").is_empty());
+    assert!(
+        fleet
+            .active
+            .get_mut(&a)
+            .unwrap()
+            .engine
+            .activate("K4", 500_000)
+            .unwrap()
+            .unwrap()
+            .1
+            .is_empty()
+    );
+    assert!(fleet.active.get_mut(&a).unwrap().engine.up("K4").is_empty());
+
+    // Internal switching is runtime-only. An explicit device-targeted profile
+    // selection must still restore the saved profile even if it is already
+    // the saved value, and must preserve valid group/dial overrides.
+    assert_eq!(cfg.devices.as_ref().unwrap()[0].profile, "personal");
+    let (_, switch_back) = fleet
+        .active
+        .get_mut(&a)
+        .unwrap()
+        .engine
+        .activate("K7", 600_000)
+        .unwrap()
+        .unwrap();
+    assert!(switch_back.is_empty());
+    assert!(fleet.active[&a].engine.status().contains("profile=work"));
+    let selected_same = devices::target_edit(&cfg, &a, "profile", "personal").unwrap();
+    assert_eq!(
+        selected_same.devices.as_ref().unwrap()[0].group.as_deref(),
+        Some("navigation")
+    );
+    assert_eq!(
+        selected_same.devices.as_ref().unwrap()[0].dial.as_deref(),
+        Some("scroll")
+    );
+    assert!(fleet.configure(&selected_same).is_empty());
+    fleet.select(&a, "profile", "personal").unwrap();
+    assert!(
+        fleet.active[&a]
+            .engine
+            .status()
+            .contains("profile=personal")
+    );
+
+    let selected_work = devices::target_edit(&selected_same, &a, "profile", "work").unwrap();
+    assert_eq!(
+        selected_work.devices.as_ref().unwrap()[0].group.as_deref(),
+        Some("navigation")
+    );
+    assert_eq!(
+        selected_work.devices.as_ref().unwrap()[0].dial.as_deref(),
+        Some("scroll")
+    );
+    assert!(fleet.configure(&selected_work).is_empty());
+    assert!(fleet.active[&a].engine.status().contains("profile=work"));
+    assert!(
+        fleet.active[&a]
+            .engine
+            .status()
+            .contains("group=navigation")
+    );
+    assert!(fleet.active[&a].engine.status().contains("dial=scroll"));
+
+    // Save/reload/reconnect initializes the saved selection and every device
+    // override identically without changing the other active remote.
+    let round_trip = Config::parse(&toml::to_string(&selected_work).unwrap()).unwrap();
+    assert_eq!(
+        fleet.reconcile(&round_trip, &snapshot, |_| Ok("replacement")),
+        []
+    );
+    assert!(fleet.active[&a].engine.status().contains("profile=work"));
+    assert_eq!(
+        fleet.active[&a].engine.cfg.profiles[1].groups[0].buttons["K7"],
+        "profile.next"
+    );
+    assert!(
+        fleet.active[&a].engine.cfg.profiles[1].groups[0]
+            .cycles
+            .contains_key("K8")
+    );
+    assert_eq!(
+        fleet.active[&a].engine.cfg.profiles[1].dial_reversal_ms,
+        200
+    );
+    let source_b = fleet.active[&b].source;
+    fleet.remove(&a);
+    fleet.reconcile(&round_trip, &snapshot, |_| Ok("reconnected"));
+    assert!(fleet.active[&a].engine.status().contains("profile=work"));
+    assert!(fleet.active[&a].engine.status().contains("dial_ms=200"));
+    assert_eq!(fleet.active[&b].source, source_b);
+    assert!(
+        fleet.active[&b]
+            .engine
+            .status()
+            .contains("profile=personal")
+    );
+}
+
+#[test]
 fn version_one_managed_entries_without_stage_seven_fields_keep_inherited_defaults() {
     let mut cfg = Config::initial().unwrap();
     cfg.devices = Some(vec![devices::SavedDevice {

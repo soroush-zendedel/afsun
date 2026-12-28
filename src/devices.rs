@@ -333,17 +333,29 @@ impl SavedDevice {
         let mut effective = cfg.clone();
         effective.devices = None;
         effective.active_profile = self.profile.clone();
-        if let Some(profile) = effective
-            .profiles
-            .iter_mut()
-            .find(|p| p.name == self.profile)
-        {
-            if let Some(group) = &self.group {
+        for profile in &mut effective.profiles {
+            if let Some(group) = &self.group
+                && profile
+                    .groups
+                    .iter()
+                    .any(|candidate| &candidate.name == group)
+            {
                 profile.group = group.clone();
             }
-            if let Some(dial) = &self.dial {
+            if let Some(dial) = &self.dial
+                && profile
+                    .modes
+                    .iter()
+                    .any(|candidate| &candidate.name == dial)
+            {
                 profile.mode = dial.clone();
             }
+        }
+        // Device overrides belong to the device, not just its saved starting
+        // profile. Profile.next/previous switch the Engine's active profile at
+        // runtime, so apply these overrides to every profile definition before
+        // handing the effective config to the Engine.
+        for profile in &mut effective.profiles {
             for binding in &self.bindings {
                 for group in &mut profile.groups {
                     group.cycles.remove(binding.0);
@@ -539,8 +551,6 @@ pub fn target_edit(cfg: &Config, id: &str, kind: &str, value: &str) -> Result<Co
                 return Err("unknown profile".into());
             }
             entry.profile = value.into();
-            entry.group = None;
-            entry.dial = None;
         }
         "reversal-ms" => {
             entry.reversal_ms = if value == "inherit" {
