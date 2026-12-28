@@ -65,8 +65,28 @@ afsun devices profile-setting ID personal dial scroll
 
 The TUI's device Profiles screen manages profile assignment, selection,
 creation, duplication, rename and order. The binding browser labels both the
-device and the profile being viewed; browsing another profile does not
-activate it. Use `afsun devices profile-unbind ID PROFILE CONTROL` to remove
+device and the profile being viewed, alongside the active runtime profile;
+browsing another profile does not activate it. Every edit offers a
+destination-scope selector and defaults to `This device / <viewed profile>`.
+That destination is independent from the displayed effective binding source.
+For example, editing a K1 that currently comes from the global device scope
+while viewing Firefox creates a Firefox-only override by default. Choose
+`This device / all profiles` or `Shared profile / <viewed profile>` only when
+you intend the wider effect. Shared edits show affected assigned devices.
+
+Use the separate **Manage global device bindings · all profiles** browser for
+permanent controls such as K9=`profile.next` and K10=`profile.previous`.
+Repeat, cycle, cycle-repeat, disable, and restore operations use the same
+destination selector. Restore removes only the override at the selected
+scope; lower-precedence behavior becomes effective again.
+
+The TUI's Detect and add action captures from the selected active device but
+passes the viewed profile to the Wizard for inspection and saving. It does
+not activate an inactive viewed profile. An edit to the active profile
+applies immediately; an edit to another profile takes effect when that
+profile is selected.
+
+Use `afsun devices profile-unbind ID PROFILE CONTROL` to remove
 one device-profile override and expose the lower scope, or
 `afsun devices profile-disable-binding ID PROFILE CONTROL` to explicitly
 disable it. Existing `devices bind`, `unbind`, and `disable-binding` commands
@@ -187,6 +207,10 @@ afsun directory under XDG_RUNTIME_DIR, falling back to ~/.cache.
 Only one instance can own the socket. Use `afsun start --simulate` for a
 detached simulator, or `afsun start` for a detached live daemon. Closing
 the terminal leaves the detached daemon running. Stop it with `afsun stop`.
+Stopping an already stopped daemon succeeds with an `already stopped`
+message only when the lifecycle lock is free; a daemon that is unresponsive
+while still holding its lock is reported as an error and is not treated as
+stopped.
 This does not configure automatic startup or guarantee survival at logout.
 Run `afsun` or `afsun tui` in a terminal to open the interactive dashboard.
 Quitting the TUI leaves the daemon running. Synthetic press, release, tap, disconnect and hex report commands are

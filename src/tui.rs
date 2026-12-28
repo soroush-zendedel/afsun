@@ -193,16 +193,93 @@ struct BindingRow {
     cycle_repeat_source: String,
 }
 
-fn binding_scope(source: &str) -> &'static str {
-    if source.contains("Device / Profile") {
-        "profile"
-    } else if source.contains("Device / All profiles") || source == "Device cycle disabled" {
-        "device"
-    } else if source == "Shared profile" {
-        "shared"
-    } else {
-        "profile"
+fn binding_source_label(scope: &str, profile: &str, detail: Option<&str>) -> String {
+    let base = match scope {
+        "profile" => format!("Device: {profile}"),
+        "device" => "Device: all profiles".into(),
+        "shared" => format!("Shared: {profile}"),
+        _ => "Native".into(),
+    };
+    match detail {
+        Some(detail) => format!("{base} ({detail})"),
+        None => base,
     }
+}
+
+fn choose_binding_scope(
+    device: &DeviceRow,
+    viewed_profile: &str,
+    active_profile: Option<&str>,
+    default_scope: &str,
+) -> Result<Option<&'static str>> {
+    let choices = vec![
+        format!("This device / {viewed_profile} (recommended)"),
+        "This device / all profiles".into(),
+        format!("Shared profile / {viewed_profile}"),
+    ];
+    let active = active_profile.map_or_else(
+        || "runtime profile unavailable".to_owned(),
+        |profile| format!("active runtime profile: {profile}"),
+    );
+    let mut selected = match default_scope {
+        "device" => 1,
+        "shared" => 2,
+        _ => 0,
+    };
+    let Some(choice) = menu_with_selection(
+        &format!("Devices / {} / Save binding to", device.name),
+        format!("viewed profile: {viewed_profile} · {active}"),
+        &choices,
+        &mut selected,
+    )?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(binding_scope_choice(choice)))
+}
+
+fn binding_scope_choice(choice: usize) -> &'static str {
+    match choice {
+        0 => "profile",
+        1 => "device",
+        _ => "shared",
+    }
+}
+
+fn binding_is_cycle(binding: &BindingRow) -> bool {
+    binding.kind.starts_with("Cycle") || binding.source.contains("cycle disabled")
+}
+
+fn binding_destination_label(scope: &str, profile: &str) -> String {
+    match scope {
+        "profile" => format!("This device / {profile}"),
+        "device" => "This device / all profiles".into(),
+        "shared" => format!("Shared profile / {profile}"),
+        _ => "Native behavior".into(),
+    }
+}
+
+fn shared_affected_devices(cfg: &Config, profile: &str, group: &str) -> Vec<String> {
+    cfg.devices
+        .iter()
+        .flatten()
+        .filter(|saved| {
+            let assigned = saved.profile_order.is_empty()
+                || saved.profile_order.iter().any(|name| name == profile);
+            let definition = cfg
+                .profiles
+                .iter()
+                .find(|candidate| candidate.name == profile);
+            let effective_group = saved
+                .profile_overrides
+                .get(profile)
+                .and_then(|override_| override_.group.as_deref())
+                .or(saved.group.as_deref())
+                .or_else(|| definition.map(|definition| definition.group.as_str()));
+            assigned && effective_group == Some(group)
+        })
+        .map(|saved| saved.name.clone())
+        .collect()
 }
 
 fn binding_scope_command(
@@ -215,6 +292,19 @@ fn binding_scope_command(
     disable: bool,
 ) -> Vec<String> {
     match (scope, is_cycle, disable) {
+        ("profile", true, true) => vec![
+            "profile-cycle".into(),
+            device_id.into(),
+            profile.into(),
+            control.into(),
+            "disable".into(),
+        ],
+        ("device", true, true) => vec![
+            "cycle".into(),
+            device_id.into(),
+            control.into(),
+            "disable".into(),
+        ],
         ("profile", _, true) => vec![
             "profile-disable-binding".into(),
             device_id.into(),
@@ -362,20 +452,20 @@ fn binding_rows_for_profile(
             let cycle_disabled = profile_cycle_disabled || saved.disabled_cycles.contains(&control);
             let cycle_source = if cycle_disabled {
                 if profile_cycle_disabled {
-                    "Device / Profile: disabled cycle"
+                    binding_source_label("profile", profile_name, Some("cycle disabled"))
                 } else {
-                    "Device / All profiles: disabled cycle"
+                    binding_source_label("device", profile_name, Some("cycle disabled"))
                 }
             } else if profile_override
                 .is_some_and(|override_| override_.cycles.contains_key(&control))
             {
-                "Device / Profile"
+                binding_source_label("profile", profile_name, None)
             } else if saved.cycles.contains_key(&control) {
-                "Device / All profiles"
+                binding_source_label("device", profile_name, None)
             } else if group.cycles.contains_key(&control) {
-                "Shared profile"
+                binding_source_label("shared", profile_name, None)
             } else {
-                "None"
+                "None".into()
             };
             let ordinary_action = match control.as_str() {
                 "+" => effective_profile
@@ -392,7 +482,11 @@ fn binding_rows_for_profile(
             };
             let cycle_active = !cycle_actions.is_empty() && !cycle_disabled;
             let (action, source, kind) = if cycle_active {
-                (cycle_actions.join(" → "), cycle_source, "Cycle".to_owned())
+                (
+                    cycle_actions.join(" → "),
+                    cycle_source.clone(),
+                    "Cycle".to_owned(),
+                )
             } else if profile_override
                 .is_some_and(|override_| override_.bindings.contains_key(&control))
             {
@@ -404,7 +498,7 @@ fn binding_rows_for_profile(
                         action
                     }
                     .to_owned(),
-                    "Device / Profile",
+                    binding_source_label("profile", profile_name, None),
                     if action == "disabled" {
                         "Disabled"
                     } else {
@@ -421,7 +515,7 @@ fn binding_rows_for_profile(
                         action
                     }
                     .to_owned(),
-                    "Device / All profiles",
+                    binding_source_label("device", profile_name, None),
                     if action == "disabled" {
                         "Disabled"
                     } else {
@@ -438,9 +532,9 @@ fn binding_rows_for_profile(
                     }
                     .to_owned(),
                     if cycle_disabled && !saved.bindings.contains_key(&control) {
-                        "Device cycle disabled"
+                        binding_source_label("device", profile_name, Some("cycle disabled"))
                     } else {
-                        "Shared profile"
+                        binding_source_label("shared", profile_name, None)
                     },
                     if action == "disabled" {
                         "Disabled"
@@ -456,14 +550,14 @@ fn binding_rows_for_profile(
                 (
                     "Native passthrough".into(),
                     if cycle_disabled {
-                        "Device cycle disabled"
+                        binding_source_label("device", profile_name, Some("cycle disabled"))
                     } else {
-                        "Native"
+                        "Native".into()
                     },
                     "Passthrough".into(),
                 )
             } else {
-                ("Unbound".into(), "None", "Unbound".into())
+                ("Unbound".into(), "None".into(), "Unbound".into())
             };
             let repeat_policy = profile_override
                 .and_then(|override_| override_.repeat.get(&control))
@@ -473,13 +567,13 @@ fn binding_rows_for_profile(
             let repeat_source = if profile_override
                 .is_some_and(|override_| override_.repeat.contains_key(&control))
             {
-                "Device / Profile"
+                binding_source_label("profile", profile_name, None)
             } else if saved.repeat.contains_key(&control) {
-                "Device / All profiles"
+                binding_source_label("device", profile_name, None)
             } else if group.repeat.contains_key(&control) {
-                "Profile"
+                binding_source_label("shared", profile_name, None)
             } else {
-                "Application default"
+                "Application default".into()
             };
             let repeat = repeat_policy.map_or_else(
                 || "Off".into(),
@@ -503,13 +597,13 @@ fn binding_rows_for_profile(
             let cycle_repeat_source = if profile_override
                 .is_some_and(|override_| override_.cycle_repeat.contains_key(&control))
             {
-                "Device / Profile"
+                binding_source_label("profile", profile_name, None)
             } else if saved.cycle_repeat.contains_key(&control) {
-                "Device / All profiles"
+                binding_source_label("device", profile_name, None)
             } else if group.cycle_repeat.contains_key(&control) {
-                "Profile"
+                binding_source_label("shared", profile_name, None)
             } else {
-                "Application default"
+                "Application default".into()
             };
             let kind = if cycle_active {
                 format!(
@@ -529,19 +623,19 @@ fn binding_rows_for_profile(
                 control,
                 action,
                 kind,
-                source: source.into(),
+                source,
                 repeat,
-                repeat_source: repeat_source.into(),
+                repeat_source,
                 cycle_actions,
                 cycle_repeat,
-                cycle_repeat_source: cycle_repeat_source.into(),
+                cycle_repeat_source,
             }
         })
         .collect())
 }
 
 fn binding_label(row: &BindingRow, width: usize) -> String {
-    let action_width = width.saturating_sub(48).max(10);
+    let action_width = width.saturating_sub(53).max(10);
     let fit = |text: &str, len: usize| {
         if text.chars().count() > len {
             format!(
@@ -557,8 +651,156 @@ fn binding_label(row: &BindingRow, width: usize) -> String {
         fit(&row.control, 13),
         fit(&row.action, action_width),
         fit(&row.kind, 14),
-        fit(&row.source, 15)
+        fit(&row.source, 20)
     )
+}
+
+fn global_binding_rows(cfg: &Config, id: &str, profile: &str) -> Result<Vec<BindingRow>> {
+    use std::collections::BTreeSet;
+    let saved = cfg
+        .devices
+        .iter()
+        .flatten()
+        .find(|device| device.id == id)
+        .ok_or("device is not saved")?;
+    let effective = binding_rows_for_profile(cfg, id, Some(profile))?;
+    let mut controls = BTreeSet::new();
+    controls.extend(saved.bindings.keys().cloned());
+    controls.extend(saved.cycles.keys().cloned());
+    controls.extend(saved.disabled_cycles.iter().cloned());
+    controls.extend(saved.repeat.keys().cloned());
+    controls.extend(saved.cycle_repeat.keys().cloned());
+    Ok(controls
+        .into_iter()
+        .map(|control| {
+            let mut row = effective
+                .iter()
+                .find(|row| row.control == control)
+                .cloned()
+                .unwrap_or_else(|| BindingRow {
+                    control: control.clone(),
+                    action: "Unbound".into(),
+                    kind: "Unbound".into(),
+                    source: binding_source_label("device", profile, None),
+                    repeat: "Off".into(),
+                    repeat_source: "Application default".into(),
+                    cycle_actions: Vec::new(),
+                    cycle_repeat: Default::default(),
+                    cycle_repeat_source: "Application default".into(),
+                });
+            row.source = binding_source_label("device", profile, None);
+            if let Some(actions) = saved.cycles.get(&control)
+                && !saved.disabled_cycles.contains(&control)
+            {
+                row.action = actions.join(" → ");
+                row.kind = format!(
+                    "Cycle · {}",
+                    match row.cycle_repeat.mode {
+                        afsun::config::CycleRepeatMode::Native => "Native Repeat",
+                        afsun::config::CycleRepeatMode::None => "No Repeat",
+                        afsun::config::CycleRepeatMode::Cycle => "Cycle Repeat",
+                    }
+                );
+                row.cycle_actions = actions.clone();
+            } else if let Some(action) = saved.bindings.get(&control) {
+                row.action = if action == "disabled" {
+                    "Disabled".into()
+                } else {
+                    action.clone()
+                };
+                row.kind = if action == "disabled" {
+                    "Disabled".into()
+                } else {
+                    "Single".into()
+                };
+                row.cycle_actions.clear();
+            } else if saved.disabled_cycles.contains(&control) {
+                row.source = binding_source_label("device", profile, Some("cycle disabled"));
+                row.cycle_actions.clear();
+            }
+            if let Some(policy) = saved.repeat.get(&control) {
+                row.repeat = if policy.repeat_enabled {
+                    format!(
+                        "Hold · {} / {} ms",
+                        policy.repeat_delay_ms, policy.repeat_interval_ms
+                    )
+                } else {
+                    "Off".into()
+                };
+                row.repeat_source = binding_source_label("device", profile, None);
+            }
+            if let Some(policy) = saved.cycle_repeat.get(&control) {
+                row.cycle_repeat = *policy;
+                row.cycle_repeat_source = binding_source_label("device", profile, None);
+            }
+            row
+        })
+        .collect())
+}
+
+fn global_binding_browser(
+    device: &DeviceRow,
+    profile: &str,
+    active_profile: Option<&str>,
+) -> Result<()> {
+    let mut selected = 0;
+    loop {
+        let cfg = Config::load(&cli::path()?)?;
+        let rows = global_binding_rows(&cfg, &device.id, profile)?;
+        let mut items = rows
+            .iter()
+            .map(|row| binding_label(row, terminal_size().1))
+            .collect::<Vec<_>>();
+        let count = items.len();
+        items.push("Add a global device binding".into());
+        items.push("Back".into());
+        let Some(index) = menu_with_selection(
+            &format!("Devices / {} / Global bindings", device.name),
+            format!(
+                "Global device overrides apply across profiles · viewed: {profile} · active: {}",
+                active_profile.unwrap_or("unavailable")
+            ),
+            &items,
+            &mut selected,
+        )?
+        else {
+            return Ok(());
+        };
+        if index == count {
+            let unconfigured = supported_unconfigured_controls(device, &rows)?;
+            if unconfigured.is_empty() {
+                show("Global bindings", "No additional verified controls.");
+                continue;
+            }
+            let labels = unconfigured
+                .iter()
+                .map(|control| wizard::friendly_control(control))
+                .collect::<Vec<_>>();
+            if let Some(selected) = menu(
+                &format!("Devices / {} / Add global binding", device.name),
+                "This device-wide binding will apply in every assigned profile",
+                &labels,
+            )? {
+                let blank = BindingRow {
+                    control: unconfigured[selected].clone(),
+                    action: "Native passthrough".into(),
+                    kind: "Passthrough".into(),
+                    source: "Native".into(),
+                    repeat: "Off".into(),
+                    repeat_source: "Application default".into(),
+                    cycle_actions: Vec::new(),
+                    cycle_repeat: Default::default(),
+                    cycle_repeat_source: "Application default".into(),
+                };
+                binding_editor(device, &blank, profile, active_profile, "device")?;
+            }
+            continue;
+        }
+        if index > count {
+            return Ok(());
+        }
+        binding_editor(device, &rows[index], profile, active_profile, "device")?;
+    }
 }
 
 fn device_overview(row: &DeviceRow, cfg: &Config) -> Result<String> {
@@ -2110,6 +2352,12 @@ fn binding_browser(row: &DeviceRow) -> Result<()> {
                 .map(|device| device.profile.clone());
         }
         let profile_name = viewed_profile.as_deref().ok_or("device is not saved")?;
+        let active_runtime_profile = daemon::managed_device_states().ok().and_then(|devices| {
+            devices
+                .into_iter()
+                .find(|state| state.id == row.id)
+                .map(|state| state.profile)
+        });
         let all = binding_rows_for_profile(&cfg, &row.id, Some(profile_name))?;
         let visible = all
             .iter()
@@ -2136,13 +2384,17 @@ fn binding_browser(row: &DeviceRow) -> Result<()> {
         }
         items.extend([
             "Change viewed profile".into(),
+            "Manage global device bindings · all profiles".into(),
             "Show supported unconfigured controls".into(),
             "Detect and add a binding".into(),
             "Back".into(),
         ]);
         let Some(index) = menu_with_selection(
             &format!("Devices / {} / {} / Bindings", row.name, profile_name),
-            "CONTROL       ACTION                    TYPE            SOURCE · Enter edits, Esc returns",
+            format!(
+                "Viewing profile: {profile_name} · active runtime profile: {} · Enter edits, Esc returns",
+                active_runtime_profile.as_deref().unwrap_or("unavailable")
+            ),
             &items,
             &mut selected,
         )?
@@ -2150,7 +2402,13 @@ fn binding_browser(row: &DeviceRow) -> Result<()> {
             return Ok(());
         };
         if index < action_count {
-            binding_editor(row, &visible[index], profile_name)?;
+            binding_editor(
+                row,
+                &visible[index],
+                profile_name,
+                active_runtime_profile.as_deref(),
+                "profile",
+            )?;
             continue;
         }
         let mut next = action_count;
@@ -2197,6 +2455,11 @@ fn binding_browser(row: &DeviceRow) -> Result<()> {
         }
         next += 1;
         if index == next {
+            global_binding_browser(row, profile_name, active_runtime_profile.as_deref())?;
+            continue;
+        }
+        next += 1;
+        if index == next {
             let unconfigured = supported_unconfigured_controls(row, &all)?;
             if unconfigured.is_empty() {
                 show("Supported controls", "No additional verified controls.");
@@ -2222,7 +2485,13 @@ fn binding_browser(row: &DeviceRow) -> Result<()> {
                     cycle_repeat: Default::default(),
                     cycle_repeat_source: "Application default".into(),
                 };
-                binding_editor(row, &blank, profile_name)?;
+                binding_editor(
+                    row,
+                    &blank,
+                    profile_name,
+                    active_runtime_profile.as_deref(),
+                    "profile",
+                )?;
             }
             continue;
         }
@@ -2237,7 +2506,7 @@ fn binding_browser(row: &DeviceRow) -> Result<()> {
                     ),
                 );
             } else {
-                wizard::run_for_device(Some(&row.id))?;
+                wizard::run_for_device_profile(Some(&row.id), Some(profile_name))?;
             }
             continue;
         }
@@ -2245,7 +2514,13 @@ fn binding_browser(row: &DeviceRow) -> Result<()> {
     }
 }
 
-fn binding_editor(device: &DeviceRow, binding: &BindingRow, profile: &str) -> Result<()> {
+fn binding_editor(
+    device: &DeviceRow,
+    binding: &BindingRow,
+    profile: &str,
+    active_profile: Option<&str>,
+    default_scope: &str,
+) -> Result<()> {
     let cycleable = afsun::config::cycleable_control(&binding.control);
     loop {
         let mut choices = vec!["Edit action".into()];
@@ -2266,10 +2541,17 @@ fn binding_editor(device: &DeviceRow, binding: &BindingRow, profile: &str) -> Re
             "Back".into(),
         ]);
         let Some(index) = menu(
-            &format!("Devices / {} / {}", device.name, binding.control),
+            &format!(
+                "Devices / {} / {} / {}",
+                device.name, profile, binding.control
+            ),
             format!(
-                "Effective action: {} · source: {} · {} · repeat: {}",
-                binding.action, binding.source, binding.kind, binding.repeat
+                "Viewed profile: {profile} · active: {} · effective: {} · source: {} · {} · repeat: {}",
+                active_profile.unwrap_or("unavailable"),
+                binding.action,
+                binding.source,
+                binding.kind,
+                binding.repeat
             ),
             &choices,
         )?
@@ -2305,11 +2587,11 @@ fn binding_editor(device: &DeviceRow, binding: &BindingRow, profile: &str) -> Re
             continue;
         }
         if choice == "Configure Hold-to-Repeat" {
-            repeat_editor(device, binding, profile)?;
+            repeat_editor(device, binding, profile, active_profile, default_scope)?;
             return Ok(());
         }
         if choice == "Create cycle" || choice == "Edit cycle and repeat mode" {
-            cycle_editor(device, binding, profile)?;
+            cycle_editor(device, binding, profile, active_profile, default_scope)?;
             return Ok(());
         }
         if choice == "Edit action" {
@@ -2329,11 +2611,12 @@ fn binding_editor(device: &DeviceRow, binding: &BindingRow, profile: &str) -> Re
             if action.is_empty() {
                 continue;
             }
-            let scope = binding_scope(&binding.source);
+            let Some(scope) = choose_binding_scope(device, profile, active_profile, default_scope)?
+            else {
+                continue;
+            };
             let (args, prompt) = if action == "inherit" {
-                let args = if binding.kind.starts_with("Cycle")
-                    || binding.source == "Device cycle disabled"
-                {
+                let args = if binding_is_cycle(binding) {
                     match scope {
                         "profile" => vec![
                             "profile-cycle".to_owned(),
@@ -2417,8 +2700,9 @@ fn binding_editor(device: &DeviceRow, binding: &BindingRow, profile: &str) -> Re
                 (
                     args,
                     format!(
-                        "Remove this device override and inherit behavior for {}?",
-                        binding.control
+                        "Remove the override for {} at {}? The next lower-priority source will become effective.",
+                        binding.control,
+                        binding_destination_label(scope, profile)
                     ),
                 )
             } else if action == "disabled" {
@@ -2531,8 +2815,10 @@ fn binding_editor(device: &DeviceRow, binding: &BindingRow, profile: &str) -> Re
                 (
                     args,
                     format!(
-                        "Set {} to {action} on {} only?",
-                        binding.control, device.name
+                        "Set {} to {action} for {} at {}?",
+                        binding.control,
+                        device.name,
+                        binding_destination_label(scope, profile)
                     ),
                 )
             };
@@ -2540,27 +2826,7 @@ fn binding_editor(device: &DeviceRow, binding: &BindingRow, profile: &str) -> Re
             if scope == "shared" {
                 let config = Config::load(&cli::path()?)?;
                 let group = args.get(2).map(String::as_str).unwrap_or("");
-                let affected = config
-                    .devices
-                    .iter()
-                    .flatten()
-                    .filter(|saved| {
-                        let assigned = saved.profile_order.is_empty()
-                            || saved.profile_order.iter().any(|name| name == profile);
-                        let definition = config
-                            .profiles
-                            .iter()
-                            .find(|candidate| candidate.name == profile);
-                        let effective_group = saved
-                            .profile_overrides
-                            .get(profile)
-                            .and_then(|override_| override_.group.as_deref())
-                            .or(saved.group.as_deref())
-                            .or_else(|| definition.map(|definition| definition.group.as_str()));
-                        assigned && effective_group == Some(group)
-                    })
-                    .map(|saved| saved.name.clone())
-                    .collect::<Vec<_>>();
+                let affected = shared_affected_devices(&config, profile, group);
                 prompt = format!(
                     "{prompt}\nShared change may affect: {}",
                     if affected.is_empty() {
@@ -2601,7 +2867,10 @@ fn binding_editor(device: &DeviceRow, binding: &BindingRow, profile: &str) -> Re
         if choice == "Restore inherited behavior / native passthrough"
             || choice == "Explicitly disable control"
         {
-            let scope = binding_scope(&binding.source);
+            let Some(scope) = choose_binding_scope(device, profile, active_profile, default_scope)?
+            else {
+                continue;
+            };
             let cfg = Config::load(&cli::path()?)?;
             let saved = cfg
                 .devices
@@ -2620,8 +2889,7 @@ fn binding_editor(device: &DeviceRow, binding: &BindingRow, profile: &str) -> Re
                 .and_then(|override_| override_.group.as_deref())
                 .or(saved.group.as_deref())
                 .unwrap_or(&definition.group);
-            let is_cycle =
-                binding.kind.starts_with("Cycle") || binding.source.contains("disabled cycle");
+            let is_cycle = binding_is_cycle(binding);
             let disabling = choice == "Explicitly disable control";
             let args = binding_scope_command(
                 scope,
@@ -2637,17 +2905,28 @@ fn binding_editor(device: &DeviceRow, binding: &BindingRow, profile: &str) -> Re
                 "shared" => format!("shared profile {profile}/{group}"),
                 _ => "all profiles on this device".into(),
             };
-            let prompt = if disabling {
+            let mut prompt = if disabling {
                 format!(
-                    "Explicitly disable {} for {} at the {scope_label} scope?",
-                    binding.control, device.name
+                    "Explicitly disable {} for {} at {}?",
+                    binding.control, device.name, scope_label
                 )
             } else {
                 format!(
-                    "Remove the override for {} on {} at the {scope_label} scope? The next lower-priority binding will become effective; native passthrough applies if no binding remains.",
-                    binding.control, device.name,
+                    "Remove the override for {} on {} at {}? The next lower-priority binding will become effective; native passthrough applies if no binding remains.",
+                    binding.control, device.name, scope_label
                 )
             };
+            if scope == "shared" {
+                let affected = shared_affected_devices(&cfg, profile, group);
+                prompt.push_str(&format!(
+                    "\nAffected assigned devices: {}",
+                    if affected.is_empty() {
+                        "none currently enrolled".into()
+                    } else {
+                        affected.join(", ")
+                    }
+                ));
+            }
             if confirm(&prompt)? {
                 let args = args.iter().map(String::as_str).collect::<Vec<_>>();
                 match daemon::device_command(&cli::path()?, &args) {
@@ -2671,7 +2950,13 @@ fn repeat_eligible(control: &str) -> bool {
         )
 }
 
-fn repeat_editor(device: &DeviceRow, binding: &BindingRow, profile: &str) -> Result<()> {
+fn repeat_editor(
+    device: &DeviceRow,
+    binding: &BindingRow,
+    profile: &str,
+    active_profile: Option<&str>,
+    default_scope: &str,
+) -> Result<()> {
     if !repeat_eligible(&binding.control) {
         show(
             "Repeat unavailable",
@@ -2679,6 +2964,9 @@ fn repeat_editor(device: &DeviceRow, binding: &BindingRow, profile: &str) -> Res
         );
         return Ok(());
     }
+    let Some(scope) = choose_binding_scope(device, profile, active_profile, default_scope)? else {
+        return Ok(());
+    };
     let options = vec![
         "Set delay and interval".into(),
         "Disable custom repeat".into(),
@@ -2686,8 +2974,13 @@ fn repeat_editor(device: &DeviceRow, binding: &BindingRow, profile: &str) -> Res
         "Back".into(),
     ];
     let Some(choice) = menu(
-        &format!("Devices / {} / Repeat", device.name),
-        format!("{} · current: {}", binding.control, binding.repeat),
+        &format!("Devices / {} / {} / Repeat", device.name, profile),
+        format!(
+            "{} · current: {} · destination: {}",
+            binding.control,
+            binding.repeat,
+            binding_destination_label(scope, profile)
+        ),
         &options,
     )?
     else {
@@ -2697,8 +2990,8 @@ fn repeat_editor(device: &DeviceRow, binding: &BindingRow, profile: &str) -> Res
         return Ok(());
     }
     let path = cli::path()?;
-    let profile_scoped = binding.repeat_source == "Device / Profile";
-    let shared_prefix = if binding.repeat_source == "Shared profile" {
+    let profile_scoped = scope == "profile";
+    let shared_prefix = if scope == "shared" {
         let cfg = Config::load(&path)?;
         let definition = cfg
             .profiles
@@ -2723,7 +3016,7 @@ fn repeat_editor(device: &DeviceRow, binding: &BindingRow, profile: &str) -> Res
     } else {
         None
     };
-    let (args, prompt) = match choice {
+    let (args, mut prompt) = match choice {
         0 => {
             let Some(values) = line("Initial delay and interval in ms (example: 300 100): ")?
             else {
@@ -2834,6 +3127,22 @@ fn repeat_editor(device: &DeviceRow, binding: &BindingRow, profile: &str) -> Res
             format!("Restore inherited repeat behavior for {}?", binding.control),
         ),
     };
+    prompt.push_str(&format!(
+        "\nDestination: {}",
+        binding_destination_label(scope, profile)
+    ));
+    if let Some((group, _)) = &shared_prefix {
+        let cfg = Config::load(&path)?;
+        let affected = shared_affected_devices(&cfg, profile, group);
+        prompt.push_str(&format!(
+            "\nAffected assigned devices: {}",
+            if affected.is_empty() {
+                "none currently enrolled".into()
+            } else {
+                affected.join(", ")
+            }
+        ));
+    }
     if confirm(&prompt)? {
         let args = args.iter().map(String::as_str).collect::<Vec<_>>();
         match daemon::device_command(&path, &args) {
@@ -2847,15 +3156,15 @@ fn repeat_editor(device: &DeviceRow, binding: &BindingRow, profile: &str) -> Res
     Ok(())
 }
 
-fn cycle_editor(device: &DeviceRow, binding: &BindingRow, profile: &str) -> Result<()> {
-    let scope = if binding.source.contains("Device / Profile") {
-        "profile"
-    } else if binding.source.contains("Device / All profiles")
-        || binding.source == "Device cycle disabled"
-    {
-        "device"
-    } else {
-        "shared"
+fn cycle_editor(
+    device: &DeviceRow,
+    binding: &BindingRow,
+    profile: &str,
+    active_profile: Option<&str>,
+    default_scope: &str,
+) -> Result<()> {
+    let Some(scope) = choose_binding_scope(device, profile, active_profile, default_scope)? else {
+        return Ok(());
     };
     let mut actions = binding.cycle_actions.clone();
     if actions.is_empty() && binding.action != "Native passthrough" && binding.action != "Unbound" {
@@ -2885,10 +3194,14 @@ fn cycle_editor(device: &DeviceRow, binding: &BindingRow, profile: &str) -> Resu
             "Cancel".into(),
         ];
         let Some(choice) = menu(
-            &format!("Devices / {} / Cycle / {}", device.name, binding.control),
+            &format!(
+                "Devices / {} / {} / Cycle / {}",
+                device.name, profile, binding.control
+            ),
             format!(
-                "{listing}\n\nRepeat policy: {}",
-                cycle_repeat_label(&repeat_mode, binding)
+                "{listing}\n\nRepeat policy: {} · destination: {}",
+                cycle_repeat_label(&repeat_mode, binding),
+                binding_destination_label(scope, profile)
             ),
             &options,
         )?
@@ -2970,69 +3283,80 @@ fn cycle_editor(device: &DeviceRow, binding: &BindingRow, profile: &str) -> Resu
                     continue;
                 }
                 if actions.len() <= 2 {
-                    let options = vec![
-                        "Remove the whole device cycle".into(),
-                        "Restore the profile cycle".into(),
-                        "Cancel removal".into(),
-                    ];
+                    let options = if scope == "shared" {
+                        vec![
+                            "Remove the shared cycle; use ordinary binding/default".into(),
+                            "Cancel removal".into(),
+                        ]
+                    } else {
+                        vec![
+                            format!(
+                                "Disable cycle at {}",
+                                binding_destination_label(scope, profile)
+                            ),
+                            "Restore the next lower-scope cycle".into(),
+                            "Cancel removal".into(),
+                        ]
+                    };
                     if let Some(remove) = menu(
                         "Cycle would be too short",
                         format!(
-                            "Removing this action leaves fewer than two. Effective ordinary behavior: {}",
+                            "Removing this action leaves fewer than two. Effective ordinary behavior after removal: {}",
                             binding.action
                         ),
                         &options,
-                    )? && remove < 2
+                    )? && ((scope == "shared" && remove == 0)
+                        || (scope != "shared" && remove < 2))
                     {
-                        let operation = if remove == 0 { "disable" } else { "inherit" };
+                        let operation = if scope == "shared" {
+                            "remove"
+                        } else if remove == 0 {
+                            "disable"
+                        } else {
+                            "inherit"
+                        };
                         if confirm(&format!(
-                            "Apply cycle operation '{operation}' to {}?",
-                            binding.control
+                            "Apply cycle operation '{operation}' to {} at {}?",
+                            binding.control,
+                            binding_destination_label(scope, profile)
                         ))? {
-                            let args = match scope {
-                                "profile" => vec![
-                                    "profile-cycle".to_owned(),
-                                    device.id.clone(),
-                                    profile.into(),
-                                    binding.control.clone(),
-                                    operation.into(),
-                                ],
-                                "shared" => {
-                                    let cfg = Config::load(&cli::path()?)?;
-                                    let definition = cfg
-                                        .profiles
-                                        .iter()
-                                        .find(|candidate| candidate.name == profile)
-                                        .ok_or("profile is unavailable")?;
-                                    let group = cfg
-                                        .devices
-                                        .as_ref()
-                                        .and_then(|devices| {
-                                            devices.iter().find(|saved| saved.id == device.id)
-                                        })
-                                        .and_then(|saved| {
-                                            saved
-                                                .profile_overrides
-                                                .get(profile)
-                                                .and_then(|override_| override_.group.as_ref())
-                                                .or(saved.group.as_ref())
-                                        })
-                                        .cloned()
-                                        .unwrap_or_else(|| definition.group.clone());
-                                    vec![
-                                        "cycle".into(),
-                                        profile.into(),
-                                        group,
-                                        binding.control.clone(),
-                                        "clear".into(),
-                                    ]
-                                }
-                                _ => vec![
+                            let cfg = Config::load(&cli::path()?)?;
+                            let definition = cfg
+                                .profiles
+                                .iter()
+                                .find(|candidate| candidate.name == profile)
+                                .ok_or("profile is unavailable")?;
+                            let group = cfg
+                                .devices
+                                .iter()
+                                .flatten()
+                                .find(|saved| saved.id == device.id)
+                                .and_then(|saved| {
+                                    saved
+                                        .profile_overrides
+                                        .get(profile)
+                                        .and_then(|override_| override_.group.as_deref())
+                                        .or(saved.group.as_deref())
+                                })
+                                .unwrap_or(&definition.group);
+                            let args = if scope == "shared" {
+                                vec![
                                     "cycle".into(),
-                                    device.id.clone(),
+                                    profile.into(),
+                                    group.into(),
                                     binding.control.clone(),
-                                    operation.into(),
-                                ],
+                                    "clear".into(),
+                                ]
+                            } else {
+                                binding_scope_command(
+                                    scope,
+                                    &device.id,
+                                    profile,
+                                    group,
+                                    &binding.control,
+                                    true,
+                                    remove == 0,
+                                )
                             };
                             let refs = args.iter().map(String::as_str).collect::<Vec<_>>();
                             let _ = daemon::device_command(&cli::path()?, &refs)?;
@@ -3147,9 +3471,25 @@ fn cycle_editor(device: &DeviceRow, binding: &BindingRow, profile: &str) -> Resu
                     }
                     _ => "This device / all profiles".into(),
                 };
+                let affected_text = if scope == "shared" {
+                    let cfg = Config::load(&cli::path()?)?;
+                    let group = args.get(2).map(String::as_str).unwrap_or("");
+                    let affected = shared_affected_devices(&cfg, profile, group);
+                    format!(
+                        "\nAffected assigned devices: {}",
+                        if affected.is_empty() {
+                            "none currently enrolled".into()
+                        } else {
+                            affected.join(", ")
+                        }
+                    )
+                } else {
+                    String::new()
+                };
                 let preview = format!(
-                    "Device: {}\nControl: {}\nActions:\n{}\nCycle repeat: {}\nScope: {scope_text}",
+                    "Device: {}\nViewed profile: {profile}\nActive profile: {}\nControl: {}\nActions:\n{}\nCycle repeat: {}\nScope: {scope_text}{affected_text}",
                     device.name,
+                    active_profile.unwrap_or("unavailable"),
                     binding.control,
                     actions
                         .iter()
@@ -3176,10 +3516,42 @@ fn cycle_editor(device: &DeviceRow, binding: &BindingRow, profile: &str) -> Resu
             }
             6 | 7 => {
                 let operation = if choice == 6 { "disable" } else { "inherit" };
-                if confirm(&format!(
+                let mut prompt = format!(
                     "{operation} cycle for {} on {}?",
                     binding.control, device.name
-                ))? {
+                );
+                if scope == "shared" {
+                    let cfg = Config::load(&cli::path()?)?;
+                    let group = cfg
+                        .devices
+                        .iter()
+                        .flatten()
+                        .find(|saved| saved.id == device.id)
+                        .and_then(|saved| {
+                            saved
+                                .profile_overrides
+                                .get(profile)
+                                .and_then(|override_| override_.group.as_deref())
+                                .or(saved.group.as_deref())
+                        })
+                        .or_else(|| {
+                            cfg.profiles
+                                .iter()
+                                .find(|candidate| candidate.name == profile)
+                                .map(|definition| definition.group.as_str())
+                        })
+                        .ok_or("profile group is unavailable")?;
+                    let affected = shared_affected_devices(&cfg, profile, group);
+                    prompt.push_str(&format!(
+                        "\nAffected assigned devices: {}",
+                        if affected.is_empty() {
+                            "none currently enrolled".into()
+                        } else {
+                            affected.join(", ")
+                        }
+                    ));
+                }
+                if confirm(&prompt)? {
                     let args = match scope {
                         "profile" => vec![
                             "profile-cycle".to_owned(),
@@ -3800,29 +4172,37 @@ mod tests {
     fn binding_browser_removal_and_disable_keep_original_scope() {
         let cases = [
             (
-                "Device / Profile",
+                "Device: firefox",
                 "profile",
                 vec!["profile-unbind", "device", "Terminal", "K1"],
                 vec!["profile-disable-binding", "device", "Terminal", "K1"],
                 vec!["profile-cycle", "device", "Terminal", "K1", "inherit"],
+                vec!["profile-cycle", "device", "Terminal", "K1", "disable"],
             ),
             (
-                "Device / All profiles",
+                "Device: all profiles",
                 "device",
                 vec!["unbind", "device", "K1"],
                 vec!["disable-binding", "device", "K1"],
                 vec!["cycle", "device", "K1", "inherit"],
+                vec!["cycle", "device", "K1", "disable"],
             ),
             (
-                "Shared profile",
+                "Shared: firefox",
                 "shared",
                 vec!["shared-unbind", "Terminal", "drawing", "K1"],
                 vec!["shared-disable-binding", "Terminal", "drawing", "K1"],
                 vec!["cycle", "Terminal", "drawing", "K1", "clear"],
+                vec!["shared-disable-binding", "Terminal", "drawing", "K1"],
             ),
         ];
-        for (source, scope, unbind, disable, clear_cycle) in cases {
-            assert_eq!(binding_scope(source), scope);
+        for (source, scope, unbind, disable, clear_cycle, disable_cycle) in cases {
+            let profile = if scope == "device" {
+                "Terminal"
+            } else {
+                "firefox"
+            };
+            assert_eq!(binding_source_label(scope, profile, None), source);
             assert_eq!(
                 binding_scope_command(scope, "device", "Terminal", "drawing", "K1", false, false),
                 unbind
@@ -3834,6 +4214,10 @@ mod tests {
             assert_eq!(
                 binding_scope_command(scope, "device", "Terminal", "drawing", "K1", true, false),
                 clear_cycle
+            );
+            assert_eq!(
+                binding_scope_command(scope, "device", "Terminal", "drawing", "K1", true, true),
+                disable_cycle
             );
         }
     }
@@ -4248,16 +4632,16 @@ mod tests {
         let rows = binding_rows_for_profile(&cfg, "keyboard-id", None).unwrap();
         let profile_binding = rows.iter().find(|row| row.control == "KEY_A").unwrap();
         assert_eq!(profile_binding.action, "KEY_B");
-        assert_eq!(profile_binding.source, "Shared profile");
+        assert_eq!(profile_binding.source, "Shared: personal");
         let device_binding = rows.iter().find(|row| row.control == "KEY_F").unwrap();
         assert_eq!(device_binding.action, "Ctrl+KEY_G");
-        assert_eq!(device_binding.source, "Device / All profiles");
+        assert_eq!(device_binding.source, "Device: all profiles");
         assert!(device_binding.kind.contains("Hold Repeat"));
-        assert_eq!(device_binding.repeat_source, "Device / All profiles");
+        assert_eq!(device_binding.repeat_source, "Device: all profiles");
         let cycle = rows.iter().find(|row| row.control == "KEY_C").unwrap();
         assert_eq!(cycle.action, "KEY_D → KEY_E");
         assert!(cycle.kind.starts_with("Cycle"));
-        assert_eq!(cycle.source, "Shared profile");
+        assert_eq!(cycle.source, "Shared: personal");
     }
 
     #[test]
@@ -4289,10 +4673,118 @@ mod tests {
         let rows = binding_rows_for_profile(&cfg, "keyboard-scopes", Some(&profile_name)).unwrap();
         let top = rows.iter().find(|row| row.control == "KEY_A").unwrap();
         assert_eq!(top.action, "KEY_C");
-        assert_eq!(top.source, "Device / Profile");
+        assert_eq!(top.source, "Device: personal");
         let global = rows.iter().find(|row| row.control == "KEY_C").unwrap();
         assert_eq!(global.action, "KEY_D");
-        assert_eq!(global.source, "Shared profile");
+        assert_eq!(global.source, "Shared: personal");
+    }
+
+    #[test]
+    fn profile_browser_destination_defaults_to_viewed_profile_not_effective_source() {
+        let mut cfg = Config::initial().unwrap();
+        let profile_name = cfg.profiles[0].name.clone();
+        let mut device = saved(
+            "scope-destination",
+            "Remote",
+            afsun::hardware::RemoteDriver::BLUETOOTH_ID,
+            true,
+        );
+        device.profile_order = vec![profile_name.clone(), "Firefox".into()];
+        device.bindings.insert("K1".into(), "Ctrl+L".into());
+        let mut firefox = cfg.profiles[0].clone();
+        firefox.name = "Firefox".into();
+        cfg.profiles.push(firefox);
+        cfg.devices = Some(vec![device]);
+
+        assert_eq!(binding_scope_choice(0), "profile");
+        assert_eq!(binding_scope_choice(1), "device");
+        assert_eq!(binding_scope_choice(2), "shared");
+        // The global source remains visible, but does not choose the write
+        // target. The profile browser's default is always its viewed profile.
+        let rows = binding_rows_for_profile(&cfg, "scope-destination", Some("Firefox")).unwrap();
+        assert_eq!(
+            rows.iter().find(|row| row.control == "K1").unwrap().source,
+            "Device: all profiles"
+        );
+    }
+
+    #[test]
+    fn explicitly_disabled_cycle_source_routes_to_cycle_operations() {
+        let binding = BindingRow {
+            control: "K1".into(),
+            action: "Native passthrough".into(),
+            kind: "Passthrough".into(),
+            source: binding_source_label("profile", "Firefox", Some("cycle disabled")),
+            repeat: "Off".into(),
+            repeat_source: "Application default".into(),
+            cycle_actions: Vec::new(),
+            cycle_repeat: Default::default(),
+            cycle_repeat_source: "Application default".into(),
+        };
+        assert!(binding_is_cycle(&binding));
+        assert_eq!(
+            binding_scope_command("profile", "device", "Firefox", "main", "K1", true, false),
+            ["profile-cycle", "device", "Firefox", "K1", "inherit"]
+        );
+    }
+
+    #[test]
+    fn global_binding_browser_keeps_global_action_visible_when_profile_shadows_it() {
+        let mut cfg = Config::initial().unwrap();
+        let profile_name = cfg.profiles[0].name.clone();
+        let mut firefox = cfg.profiles[0].clone();
+        firefox.name = "Firefox".into();
+        cfg.profiles.push(firefox);
+        let mut device = saved(
+            "global-browser",
+            "Remote",
+            afsun::hardware::RemoteDriver::BLUETOOTH_ID,
+            true,
+        );
+        device.profile_order = vec![profile_name, "Firefox".into()];
+        device.bindings.insert("K9".into(), "profile.next".into());
+        device
+            .profile_overrides
+            .entry("Firefox".into())
+            .or_default()
+            .bindings
+            .insert("K9".into(), "Ctrl+R".into());
+        cfg.devices = Some(vec![device]);
+
+        let effective = binding_rows_for_profile(&cfg, "global-browser", Some("Firefox")).unwrap();
+        assert_eq!(
+            effective
+                .iter()
+                .find(|row| row.control == "K9")
+                .unwrap()
+                .action,
+            "Ctrl+R"
+        );
+        assert_eq!(
+            effective
+                .iter()
+                .find(|row| row.control == "K9")
+                .unwrap()
+                .source,
+            "Device: Firefox"
+        );
+        let global = global_binding_rows(&cfg, "global-browser", "Firefox").unwrap();
+        assert_eq!(
+            global
+                .iter()
+                .find(|row| row.control == "K9")
+                .unwrap()
+                .action,
+            "profile.next"
+        );
+        assert_eq!(
+            global
+                .iter()
+                .find(|row| row.control == "K9")
+                .unwrap()
+                .source,
+            "Device: all profiles"
+        );
     }
 
     #[test]

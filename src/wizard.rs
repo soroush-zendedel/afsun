@@ -429,21 +429,11 @@ pub(crate) fn yes_no(prompt: &str) -> io::Result<Option<bool>> {
     }
 }
 
-fn binding_scope_prompt(default_source: &str) -> io::Result<Option<&'static str>> {
-    let default = if default_source.contains("all-profile override") {
-        2
-    } else if default_source.contains("profile override") {
-        1
-    } else if default_source.contains("device override") {
-        2
-    } else if default_source == "inherited from profile" {
-        3
-    } else {
-        1
-    };
+fn binding_scope_prompt() -> io::Result<Option<&'static str>> {
+    let default = 1;
     loop {
         println!("\nBinding scope (default {default}):");
-        println!("  1. Current profile on this device");
+        println!("  1. Viewed profile on this device (recommended)");
         println!("  2. All profiles on this device");
         println!("  3. Shared profile/group (affects inheriting devices)");
         let Some(value) = line("Scope: ")? else {
@@ -1033,7 +1023,7 @@ fn cycle_editor(
     }
 }
 
-fn configure_one(device: &WizardDevice) -> Result<bool> {
+fn configure_one(device: &WizardDevice, requested_profile: Option<&str>) -> Result<bool> {
     if device.state != "connected" {
         println!(
             "{} is {} and cannot be captured. It will not be enabled automatically.",
@@ -1044,11 +1034,15 @@ fn configure_one(device: &WizardDevice) -> Result<bool> {
     let control = capture(device)?;
     let display_control = friendly_control(&control);
     println!("\nDetected physical control: {display_control}");
-    let reply = daemon::client(&format!("wizard binding {} {control}", device.id))?;
+    let requested_profile = requested_profile.unwrap_or(&device.profile);
+    let reply = daemon::client(&format!(
+        "wizard binding {} {control} {requested_profile}",
+        device.id
+    ))?;
     let BindingInspection {
         action: current,
         source,
-        profile,
+        profile: viewed_profile,
         repeat_enabled,
         delay,
         interval,
@@ -1062,8 +1056,13 @@ fn configure_one(device: &WizardDevice) -> Result<bool> {
         cycle_repeat_source,
         group,
     } = parse_repeat_fields(&reply);
+    if viewed_profile != requested_profile {
+        return Err("daemon returned settings for a different viewed profile".into());
+    }
+    let profile = viewed_profile;
     println!(
-        "Current effective binding: {current}\nBinding source: {source}\nActive profile: {profile}\nCurrent group: {group}\nRepeat: {}\nInitial delay: {delay} ms\nInterval: {interval} ms\nRepeat source: {repeat_source}\nCycle repeat: {cycle_repeat_mode} · {cycle_repeat_delay} ms delay · {cycle_repeat_interval} ms interval · {cycle_repeat_source}",
+        "Current effective binding: {current}\nEffective binding source: {source}\nBinding profile: {profile}\nActive profile: {}\nCurrent group: {group}\nRepeat: {}\nInitial delay: {delay} ms\nInterval: {interval} ms\nRepeat source: {repeat_source}\nCycle repeat: {cycle_repeat_mode} · {cycle_repeat_delay} ms delay · {cycle_repeat_interval} ms interval · {cycle_repeat_source}",
+        device.profile,
         if repeat_enabled {
             "Enabled"
         } else {
@@ -1091,7 +1090,7 @@ fn configure_one(device: &WizardDevice) -> Result<bool> {
         println!("Cancelled; configuration unchanged.");
         return Ok(false);
     };
-    let Some(scope) = binding_scope_prompt(source)? else {
+    let Some(scope) = binding_scope_prompt()? else {
         println!("Cancelled; configuration unchanged.");
         return Ok(false);
     };
@@ -1233,8 +1232,14 @@ fn configure_one(device: &WizardDevice) -> Result<bool> {
             ),
         };
         println!(
-            "\nDevice: {}\nPhysical control: {display_control}\nCurrent: {current}\n{summary}\nScope: this device only",
-            device.name
+            "\nDevice: {}\nActive profile: {}\nViewed profile: {profile}\nPhysical control: {display_control}\nCurrent: {current}\n{summary}\nScope: {}",
+            device.name,
+            device.profile,
+            match scope {
+                "profile" => format!("This device / {profile}"),
+                "device" => "This device / all profiles".into(),
+                _ => format!("Shared profile / {profile} · group {group}"),
+            }
         );
         let Some(confirmed) = yes_no("Apply this cycle change? [y/N]: ")? else {
             println!("Cancelled; configuration unchanged.");
@@ -1285,13 +1290,16 @@ fn configure_one(device: &WizardDevice) -> Result<bool> {
             },
             vec!["keep".to_owned()],
         ),
-        RepeatChoice::Inherit => ("Inherit from profile".into(), vec!["inherit".to_owned()]),
+        RepeatChoice::Inherit => (
+            "Restore lower-scope repeat policy".into(),
+            vec!["inherit".to_owned()],
+        ),
         RepeatChoice::Disable => (
-            "Disabled · device override".into(),
+            "Disabled at selected scope".into(),
             vec!["disable".to_owned()],
         ),
         RepeatChoice::Enable(delay, interval) => (
-            format!("Enabled · {delay} ms delay · {interval} ms interval · device override"),
+            format!("Enabled · {delay} ms delay · {interval} ms interval · selected scope"),
             vec!["enable".to_owned(), delay.to_string(), interval.to_string()],
         ),
     };
@@ -1352,8 +1360,8 @@ fn configure_one(device: &WizardDevice) -> Result<bool> {
         );
     }
     println!(
-        "\nDevice: {}\nActive profile: {profile}\nCurrent group: {group}\nPhysical control: {display_control}\nCurrent action: {current}\nNew action: {proposed}\nRepeat: {repeat_text}\nScope: {scope_text}",
-        device.name
+        "\nDevice: {}\nActive profile: {}\nViewed profile: {profile}\nCurrent group: {group}\nPhysical control: {display_control}\nCurrent action: {current}\nNew action: {proposed}\nRepeat: {repeat_text}\nScope: {scope_text}",
+        device.name, device.profile
     );
     let prompt = if !shared_affected.is_empty() {
         "Apply this shared change to all listed inheriting devices? [y/N]: "
@@ -1411,6 +1419,13 @@ pub fn run(args: &[&str]) -> Result<()> {
 }
 
 pub(crate) fn run_for_device(selected_id: Option<&str>) -> Result<()> {
+    run_for_device_profile(selected_id, None)
+}
+
+pub(crate) fn run_for_device_profile(
+    selected_id: Option<&str>,
+    viewed_profile: Option<&str>,
+) -> Result<()> {
     daemon::signals();
     loop {
         let devices = daemon::managed_device_states()?;
@@ -1440,8 +1455,31 @@ pub(crate) fn run_for_device(selected_id: Option<&str>) -> Result<()> {
             println!("{message} Returning to device selection.");
             continue;
         }
+        if let Some(profile) = viewed_profile {
+            let cfg = afsun::config::Config::load(&cli::path()?)?;
+            let saved = cfg
+                .devices
+                .iter()
+                .flatten()
+                .find(|saved| saved.id == device.id)
+                .ok_or("selected device is not enrolled")?;
+            let assigned = saved.profile_order.is_empty()
+                || saved.profile_order.iter().any(|name| name == profile);
+            if !assigned
+                || !cfg
+                    .profiles
+                    .iter()
+                    .any(|definition| definition.name == profile)
+            {
+                return Err(format!(
+                    "profile {profile} is not assigned to {}; no capture started",
+                    device.name
+                )
+                .into());
+            }
+        }
         loop {
-            match configure_one(device) {
+            match configure_one(device, viewed_profile) {
                 Ok(true) => {}
                 Ok(false) => return Ok(()),
                 Err(error) => return Err(error),

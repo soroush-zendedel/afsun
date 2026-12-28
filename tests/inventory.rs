@@ -2286,6 +2286,621 @@ fn device_profile_scopes_switch_independently_with_three_level_precedence() {
 }
 
 #[test]
+fn editing_viewed_profile_does_not_change_other_profile_runtime_and_survives_reconnect() {
+    let tree = Tree::new();
+    managed_remote(
+        &tree,
+        "profile-editor-a",
+        "event1",
+        "hidraw5",
+        "profile-editor-a",
+    );
+    managed_remote(
+        &tree,
+        "profile-editor-b",
+        "event2",
+        "hidraw6",
+        "profile-editor-b",
+    );
+    let snapshot = tree.scan();
+    let first = devices::id(&snapshot.devices[0]).unwrap();
+    let second = devices::id(&snapshot.devices[1]).unwrap();
+    let mut cfg = devices::edit(&Config::initial().unwrap(), &snapshot, "enable", &first).unwrap();
+    cfg = devices::edit(&cfg, &snapshot, "enable", &second).unwrap();
+    cfg.profiles[0].groups[0]
+        .buttons
+        .insert("K1".into(), "Ctrl+P".into());
+    let mut firefox = cfg.profiles[0].clone();
+    firefox.name = "Firefox".into();
+    firefox.groups[0]
+        .buttons
+        .insert("K1".into(), "Ctrl+W".into());
+    cfg.profiles.push(firefox);
+    let first_saved = cfg
+        .devices
+        .as_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|saved| saved.id == first)
+        .unwrap();
+    first_saved.profile_order = vec!["personal".into(), "Firefox".into()];
+    first_saved.bindings.insert("K1".into(), "Ctrl+L".into());
+    first_saved
+        .bindings
+        .insert("K9".into(), "profile.next".into());
+    first_saved
+        .bindings
+        .insert("K10".into(), "profile.previous".into());
+    cfg.devices
+        .as_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|saved| saved.id == second)
+        .unwrap()
+        .profile_order = vec!["personal".into()];
+    cfg.validate().unwrap();
+
+    let mut fleet = Fleet::new();
+    fleet.reconcile(&cfg, &snapshot, |_| Ok("session"));
+    let first_source = fleet.active[&first].source;
+    let second_source = fleet.active[&second].source;
+    let (_, terminal_before) = fleet
+        .active
+        .get_mut(&first)
+        .unwrap()
+        .engine
+        .activate("K1", 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        terminal_before,
+        [
+            Event::Key(KeyCode::KEY_LEFTCTRL, true),
+            Event::Key(KeyCode::KEY_L, true)
+        ]
+    );
+    fleet.active.get_mut(&first).unwrap().engine.up("K1");
+
+    // Editing an inherited global action in Firefox must create only a
+    // Firefox device-profile override, even while Terminal is active.
+    let edited =
+        devices::target_profile_binding_edit(&cfg, &first, "Firefox", "K1", Some("Ctrl+T"))
+            .unwrap();
+    let first_saved = edited
+        .devices
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|saved| saved.id == first)
+        .unwrap();
+    assert_eq!(first_saved.bindings["K1"], "Ctrl+L");
+    assert!(
+        first_saved
+            .profile_overrides
+            .get("personal")
+            .is_none_or(|override_| !override_.bindings.contains_key("K1"))
+    );
+    assert_eq!(
+        first_saved.profile_overrides["Firefox"].bindings["K1"],
+        "Ctrl+T"
+    );
+    assert!(fleet.configure(&edited).is_empty());
+    assert_eq!(fleet.active[&first].source, first_source);
+    assert_eq!(fleet.active[&second].source, second_source);
+    assert!(
+        fleet.active[&first]
+            .engine
+            .status()
+            .contains("profile=personal")
+    );
+    let (_, terminal_after_edit) = fleet
+        .active
+        .get_mut(&first)
+        .unwrap()
+        .engine
+        .activate("K1", 2)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        terminal_after_edit,
+        [
+            Event::Key(KeyCode::KEY_LEFTCTRL, true),
+            Event::Key(KeyCode::KEY_L, true)
+        ]
+    );
+    fleet.active.get_mut(&first).unwrap().engine.up("K1");
+
+    fleet
+        .active
+        .get_mut(&first)
+        .unwrap()
+        .engine
+        .activate("K9", 3)
+        .unwrap();
+    fleet.active.get_mut(&first).unwrap().engine.up("K9");
+    assert!(
+        fleet.active[&first]
+            .engine
+            .status()
+            .contains("profile=Firefox")
+    );
+    let (_, firefox_output) = fleet
+        .active
+        .get_mut(&first)
+        .unwrap()
+        .engine
+        .activate("K1", 4)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        firefox_output,
+        [
+            Event::Key(KeyCode::KEY_LEFTCTRL, true),
+            Event::Key(KeyCode::KEY_T, true)
+        ]
+    );
+    fleet.active.get_mut(&first).unwrap().engine.up("K1");
+
+    let changed_again =
+        devices::target_profile_binding_edit(&edited, &first, "Firefox", "K1", Some("Ctrl+Alt+T"))
+            .unwrap();
+    fleet.configure(&changed_again);
+    let (_, active_firefox) = fleet
+        .active
+        .get_mut(&first)
+        .unwrap()
+        .engine
+        .activate("K1", 5)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        active_firefox,
+        [
+            Event::Key(KeyCode::KEY_LEFTCTRL, true),
+            Event::Key(KeyCode::KEY_LEFTALT, true),
+            Event::Key(KeyCode::KEY_T, true)
+        ]
+    );
+    fleet.active.get_mut(&first).unwrap().engine.up("K1");
+
+    fleet
+        .active
+        .get_mut(&first)
+        .unwrap()
+        .engine
+        .activate("K10", 6)
+        .unwrap();
+    fleet.active.get_mut(&first).unwrap().engine.up("K10");
+    assert!(
+        fleet.active[&first]
+            .engine
+            .status()
+            .contains("profile=personal")
+    );
+    let (_, terminal_restored) = fleet
+        .active
+        .get_mut(&first)
+        .unwrap()
+        .engine
+        .activate("K1", 7)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        terminal_restored,
+        [
+            Event::Key(KeyCode::KEY_LEFTCTRL, true),
+            Event::Key(KeyCode::KEY_L, true)
+        ]
+    );
+    fleet.active.get_mut(&first).unwrap().engine.up("K1");
+    assert!(
+        fleet.active[&second]
+            .engine
+            .status()
+            .contains("profile=personal")
+    );
+    let (_, other_device) = fleet
+        .active
+        .get_mut(&second)
+        .unwrap()
+        .engine
+        .activate("K1", 8)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        other_device,
+        [
+            Event::Key(KeyCode::KEY_LEFTCTRL, true),
+            Event::Key(KeyCode::KEY_P, true)
+        ]
+    );
+    fleet.active.get_mut(&second).unwrap().engine.up("K1");
+
+    // Removing only the Firefox override restores its global device binding.
+    let inherited =
+        devices::target_profile_binding_edit(&changed_again, &first, "Firefox", "K1", None)
+            .unwrap();
+    let saved = inherited
+        .devices
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|saved| saved.id == first)
+        .unwrap();
+    assert_eq!(
+        saved
+            .configuration(&inherited)
+            .profiles
+            .iter()
+            .find(|profile| profile.name == "Firefox")
+            .unwrap()
+            .groups[0]
+            .buttons["K1"],
+        "Ctrl+L"
+    );
+
+    let selected = devices::target_edit(&changed_again, &first, "profile", "Firefox").unwrap();
+    let path =
+        std::env::temp_dir().join(format!("afsun-profile-editor-{}.toml", std::process::id()));
+    selected.save(&path).unwrap();
+    let loaded = Config::load(&path).unwrap();
+    let saved = loaded
+        .devices
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|saved| saved.id == first)
+        .unwrap();
+    assert_eq!(saved.profile, "Firefox");
+    assert_eq!(
+        saved.profile_overrides["Firefox"].bindings["K1"],
+        "Ctrl+Alt+T"
+    );
+    fleet.stop();
+    fleet.reconcile(&loaded, &snapshot, |_| Ok("new-session"));
+    assert!(
+        fleet.active[&first]
+            .engine
+            .status()
+            .contains("profile=Firefox")
+    );
+    let (_, after_reconnect) = fleet
+        .active
+        .get_mut(&first)
+        .unwrap()
+        .engine
+        .activate("K1", 9)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        after_reconnect,
+        [
+            Event::Key(KeyCode::KEY_LEFTCTRL, true),
+            Event::Key(KeyCode::KEY_LEFTALT, true),
+            Event::Key(KeyCode::KEY_T, true)
+        ]
+    );
+    let _ = fs::remove_file(path);
+}
+
+#[test]
+fn profile_binding_edit_while_another_profile_is_active_stays_device_local() {
+    let tree = Tree::new();
+    managed_remote(
+        &tree,
+        "profile-edit-a",
+        "event1",
+        "hidraw5",
+        "profile-edit-a",
+    );
+    managed_remote(
+        &tree,
+        "profile-edit-b",
+        "event2",
+        "hidraw6",
+        "profile-edit-b",
+    );
+    let snapshot = tree.scan();
+    let first = devices::id(&snapshot.devices[0]).unwrap();
+    let second = devices::id(&snapshot.devices[1]).unwrap();
+    let mut cfg = devices::edit(&Config::initial().unwrap(), &snapshot, "enable", &first).unwrap();
+    cfg = devices::edit(&cfg, &snapshot, "enable", &second).unwrap();
+    cfg.profiles[0].groups[0]
+        .buttons
+        .insert("K1".into(), "Ctrl+P".into());
+    let mut firefox = cfg.profiles[0].clone();
+    firefox.name = "Firefox".into();
+    firefox.groups[0]
+        .buttons
+        .insert("K1".into(), "Ctrl+W".into());
+    cfg.profiles.push(firefox);
+    let first_saved = cfg
+        .devices
+        .as_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|saved| saved.id == first)
+        .unwrap();
+    first_saved.profile_order = vec!["personal".into(), "Firefox".into()];
+    first_saved.bindings.insert("K1".into(), "Ctrl+L".into());
+    first_saved
+        .bindings
+        .insert("K9".into(), "profile.next".into());
+    first_saved
+        .bindings
+        .insert("K10".into(), "profile.previous".into());
+    cfg.devices
+        .as_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|saved| saved.id == second)
+        .unwrap()
+        .profile_order = vec!["personal".into()];
+    cfg.validate().unwrap();
+
+    let mut fleet = Fleet::new();
+    fleet.reconcile(&cfg, &snapshot, |_| Ok("session"));
+    let first_source = fleet.active[&first].source;
+    let second_source = fleet.active[&second].source;
+    let (_, terminal_before) = fleet
+        .active
+        .get_mut(&first)
+        .unwrap()
+        .engine
+        .activate("K1", 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        terminal_before,
+        [
+            Event::Key(KeyCode::KEY_LEFTCTRL, true),
+            Event::Key(KeyCode::KEY_L, true)
+        ]
+    );
+    let release = fleet.active.get_mut(&first).unwrap().engine.up("K1");
+    fleet.owners.merge(&first, release);
+
+    // This is the command the profile Binding Browser must issue by default,
+    // even though K1 currently inherits a global device binding.
+    let edited =
+        devices::target_profile_binding_edit(&cfg, &first, "Firefox", "K1", Some("Ctrl+T"))
+            .unwrap();
+    assert_eq!(
+        edited
+            .devices
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|saved| saved.id == first)
+            .unwrap()
+            .bindings["K1"],
+        "Ctrl+L"
+    );
+    let first_saved = edited
+        .devices
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|saved| saved.id == first)
+        .unwrap();
+    assert!(
+        first_saved
+            .profile_overrides
+            .get("personal")
+            .is_none_or(|override_| !override_.bindings.contains_key("K1"))
+    );
+    assert_eq!(
+        edited
+            .devices
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|saved| saved.id == first)
+            .unwrap()
+            .profile_overrides["Firefox"]
+            .bindings["K1"],
+        "Ctrl+T"
+    );
+
+    assert!(fleet.configure(&edited).is_empty());
+    assert_eq!(fleet.active[&first].source, first_source);
+    assert_eq!(fleet.active[&second].source, second_source);
+    assert!(
+        fleet.active[&first]
+            .engine
+            .status()
+            .contains("profile=personal")
+    );
+    let (_, terminal_after_edit) = fleet
+        .active
+        .get_mut(&first)
+        .unwrap()
+        .engine
+        .activate("K1", 2)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        terminal_after_edit,
+        [
+            Event::Key(KeyCode::KEY_LEFTCTRL, true),
+            Event::Key(KeyCode::KEY_L, true)
+        ]
+    );
+    fleet.active.get_mut(&first).unwrap().engine.up("K1");
+
+    fleet
+        .active
+        .get_mut(&first)
+        .unwrap()
+        .engine
+        .activate("K9", 3)
+        .unwrap();
+    fleet.active.get_mut(&first).unwrap().engine.up("K9");
+    assert!(
+        fleet.active[&first]
+            .engine
+            .status()
+            .contains("profile=Firefox")
+    );
+    let (_, firefox_output) = fleet
+        .active
+        .get_mut(&first)
+        .unwrap()
+        .engine
+        .activate("K1", 4)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        firefox_output,
+        [
+            Event::Key(KeyCode::KEY_LEFTCTRL, true),
+            Event::Key(KeyCode::KEY_T, true)
+        ]
+    );
+    fleet.active.get_mut(&first).unwrap().engine.up("K1");
+
+    let changed_again =
+        devices::target_profile_binding_edit(&edited, &first, "Firefox", "K1", Some("Ctrl+Alt+T"))
+            .unwrap();
+    fleet.configure(&changed_again);
+    let (_, live_firefox) = fleet
+        .active
+        .get_mut(&first)
+        .unwrap()
+        .engine
+        .activate("K1", 5)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        live_firefox,
+        [
+            Event::Key(KeyCode::KEY_LEFTCTRL, true),
+            Event::Key(KeyCode::KEY_LEFTALT, true),
+            Event::Key(KeyCode::KEY_T, true)
+        ]
+    );
+    fleet.active.get_mut(&first).unwrap().engine.up("K1");
+
+    fleet
+        .active
+        .get_mut(&first)
+        .unwrap()
+        .engine
+        .activate("K10", 6)
+        .unwrap();
+    fleet.active.get_mut(&first).unwrap().engine.up("K10");
+    assert!(
+        fleet.active[&first]
+            .engine
+            .status()
+            .contains("profile=personal")
+    );
+    let (_, terminal_restored) = fleet
+        .active
+        .get_mut(&first)
+        .unwrap()
+        .engine
+        .activate("K1", 7)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        terminal_restored,
+        [
+            Event::Key(KeyCode::KEY_LEFTCTRL, true),
+            Event::Key(KeyCode::KEY_L, true)
+        ]
+    );
+    fleet.active.get_mut(&first).unwrap().engine.up("K1");
+    assert!(
+        fleet.active[&second]
+            .engine
+            .status()
+            .contains("profile=personal")
+    );
+    let (_, other_device) = fleet
+        .active
+        .get_mut(&second)
+        .unwrap()
+        .engine
+        .activate("K1", 8)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        other_device,
+        [
+            Event::Key(KeyCode::KEY_LEFTCTRL, true),
+            Event::Key(KeyCode::KEY_P, true)
+        ]
+    );
+
+    // Profile-specific unbind exposes the device-wide binding again.
+    let inherited =
+        devices::target_profile_binding_edit(&changed_again, &first, "Firefox", "K1", None)
+            .unwrap();
+    let saved = inherited
+        .devices
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|saved| saved.id == first)
+        .unwrap();
+    assert_eq!(
+        saved
+            .configuration(&inherited)
+            .profiles
+            .iter()
+            .find(|profile| profile.name == "Firefox")
+            .unwrap()
+            .groups[0]
+            .buttons["K1"],
+        "Ctrl+L"
+    );
+
+    let selected = devices::target_edit(&changed_again, &first, "profile", "Firefox").unwrap();
+    let path =
+        std::env::temp_dir().join(format!("afsun-profile-editor-{}.toml", std::process::id()));
+    selected.save(&path).unwrap();
+    let loaded = Config::load(&path).unwrap();
+    let saved = loaded
+        .devices
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|saved| saved.id == first)
+        .unwrap();
+    assert_eq!(saved.profile, "Firefox");
+    assert_eq!(
+        saved.profile_overrides["Firefox"].bindings["K1"],
+        "Ctrl+Alt+T"
+    );
+    fleet.stop();
+    fleet.reconcile(&loaded, &snapshot, |_| Ok("new-session"));
+    assert!(
+        fleet.active[&first]
+            .engine
+            .status()
+            .contains("profile=Firefox")
+    );
+    let (_, after_reconnect) = fleet
+        .active
+        .get_mut(&first)
+        .unwrap()
+        .engine
+        .activate("K1", 9)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        after_reconnect,
+        [
+            Event::Key(KeyCode::KEY_LEFTCTRL, true),
+            Event::Key(KeyCode::KEY_LEFTALT, true),
+            Event::Key(KeyCode::KEY_T, true)
+        ]
+    );
+    let _ = fs::remove_file(path);
+}
+
+#[test]
 fn version_one_managed_entries_without_stage_seven_fields_keep_inherited_defaults() {
     let mut cfg = Config::initial().unwrap();
     cfg.devices = Some(vec![devices::SavedDevice {

@@ -49,10 +49,13 @@ cycle policies are rejected.
 
 Shared definitions remain common to every assigned device that does not
 override them. A device-profile edit changes only one saved device. The
-interactive Wizard defaults new bindings to the selected device/profile and
-keeps an existing binding's source scope by default. A deliberate shared
-change identifies the profile/group and asks for confirmation because it can
-affect multiple devices.
+interactive Wizard and TUI default binding writes to the selected
+device/profile. The effective source shown in the browser is informational; it
+does not determine the destination of an edit. The user can deliberately
+choose the global device scope or shared profile scope. A shared change names
+the devices assigned to and inheriting that profile/group and requires
+confirmation. The TUI has a separate all-profile device binding browser for
+permanent controls such as profile navigation.
 
 ## Runtime and profile navigation
 
@@ -89,10 +92,16 @@ rename. Its binding browser can inspect any assigned profile without making
 it active, and labels shared, global-device and device-profile sources.
 
 The Wizard captures the original normalized physical control using the
-selected active session. It previews the chosen scope and action before
+selected active session. The TUI can pass its viewed profile to the Wizard;
+the daemon resolves that profile from saved configuration without activating
+it. The Wizard displays effective source, active profile, viewed profile, and
+destination separately. It previews the chosen scope and action before
 calling the existing validated atomic device operation. Cancellation does not
 persist. A profile-specific setting can be edited without activating the
-profile through the profile settings path.
+profile through the profile settings path. Runtime Fleet configuration
+updates the selected device's effective profile definitions in place, so an
+inactive profile edit remains dormant until selected, while an active profile
+edit applies immediately without reopening hardware.
 
 ## Validation and limitations
 

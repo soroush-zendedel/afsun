@@ -553,16 +553,45 @@ impl Session {
         )
     }
 
-    fn wizard_binding(&self, id: &str, control: &str, cfg: &Config) -> Result<String> {
+    fn wizard_binding(
+        &self,
+        id: &str,
+        control: &str,
+        requested_profile: Option<&str>,
+        cfg: &Config,
+    ) -> Result<String> {
         let active = self.fleet.active.get(id).ok_or("device is not active")?;
-        let (pi, gi, mi) = active.engine.indices();
-        let profile = &active.engine.cfg.profiles[pi];
         let saved = cfg
             .devices
             .iter()
             .flatten()
             .find(|device| device.id == id)
             .ok_or("device is not saved")?;
+        let mut effective = saved.configuration(cfg);
+        let profile_name = requested_profile.unwrap_or(&active.engine.cfg.active_profile);
+        if !effective
+            .device_profile_order
+            .as_ref()
+            .is_some_and(|profiles| profiles.iter().any(|name| name == profile_name))
+        {
+            return Err(format!("profile {profile_name} is not assigned to this device").into());
+        }
+        effective.active_profile = profile_name.into();
+        let profile = effective
+            .profiles
+            .iter()
+            .find(|profile| profile.name == profile_name)
+            .ok_or("requested device profile is unavailable")?;
+        let gi = profile
+            .groups
+            .iter()
+            .position(|group| group.name == profile.group)
+            .ok_or("requested device profile group is unavailable")?;
+        let mi = profile
+            .modes
+            .iter()
+            .position(|mode| mode.name == profile.mode)
+            .ok_or("requested device profile dial mode is unavailable")?;
         let profile_override = saved.profile_overrides.get(&profile.name);
         let action = match control {
             "+" => Some(profile.modes[mi].clockwise.as_str()),
@@ -628,36 +657,14 @@ impl Session {
             afsun::config::CycleRepeatMode::Cycle => "cycle",
         };
         let fallback = if cycle.is_some() {
-            let base_profile = cfg
-                .profiles
-                .iter()
-                .find(|candidate| candidate.name == saved.profile);
-            let base_group = base_profile.and_then(|candidate| {
-                candidate.groups.iter().find(|group| {
-                    saved
-                        .group
-                        .as_ref()
-                        .map_or(group.name == candidate.group, |name| &group.name == name)
-                })
-            });
-            let base_dial = base_profile.and_then(|candidate| {
-                candidate.modes.iter().find(|mode| {
-                    saved
-                        .dial
-                        .as_ref()
-                        .map_or(mode.name == candidate.mode, |name| &mode.name == name)
-                })
-            });
-            saved
-                .bindings
-                .get(control)
+            profile_override
+                .and_then(|override_| override_.bindings.get(control))
+                .or_else(|| saved.bindings.get(control))
                 .map(String::as_str)
                 .or_else(|| match control {
-                    "+" => base_dial.map(|mode| mode.clockwise.as_str()),
-                    "-" => base_dial.map(|mode| mode.counterclockwise.as_str()),
-                    _ => {
-                        base_group.and_then(|group| group.buttons.get(control).map(String::as_str))
-                    }
+                    "+" => Some(profile.modes[mi].clockwise.as_str()),
+                    "-" => Some(profile.modes[mi].counterclockwise.as_str()),
+                    _ => profile.groups[gi].buttons.get(control).map(String::as_str),
                 })
                 .unwrap_or({
                     if matches!(
@@ -821,7 +828,10 @@ impl Session {
                 return Err("binding capture token mismatch".into());
             }
             ["wizard", "binding", id, control] => {
-                return self.wizard_binding(id, control, &cfg);
+                return self.wizard_binding(id, control, None, &cfg);
+            }
+            ["wizard", "binding", id, control, profile] => {
+                return self.wizard_binding(id, control, Some(profile), &cfg);
             }
             ["devices", args @ ..] => {
                 if matches!(
@@ -1783,7 +1793,15 @@ pub fn stop() -> Result<String> {
                 "stop waiting was interrupted; the stop request may have reached the daemon, so check `afsun status` before retrying".into(),
             );
         }
-        Err(error) => return Err(error),
+        Err(error) => {
+            if daemon_lock_is_free(&socket)? {
+                return Ok("already stopped".into());
+            }
+            return Err(format!(
+                "daemon is unresponsive or shutting down while holding its lifecycle lock; refusing to report it stopped ({error})"
+            )
+            .into());
+        }
     };
     if reply.trim() != "stopping" {
         return Err(format!("unexpected daemon stop response: {}", reply.trim()).into());
@@ -1815,6 +1833,24 @@ pub fn stop() -> Result<String> {
             return Err("daemon did not finish shutdown within 10 seconds; inspect `afsun status` and `afsun doctor`".into());
         }
         std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn daemon_lock_is_free(socket: &Path) -> Result<bool> {
+    match lock_socket(socket) {
+        Ok(lock) => {
+            drop(lock);
+            Ok(true)
+        }
+        Err(error) if error.to_string().contains("already running") => Ok(false),
+        Err(error)
+            if error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|io_error| io_error.kind() == io::ErrorKind::NotFound) =>
+        {
+            Ok(true)
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -2262,6 +2298,18 @@ mod lifecycle_path_tests {
         drop(first);
         let second = lock_socket(&socket).unwrap();
         drop(second);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stop_is_idempotent_only_when_lifecycle_lock_is_free() {
+        let dir = temp_dir("stop-idempotent");
+        let socket = dir.join("control.sock");
+        assert!(daemon_lock_is_free(&socket).unwrap());
+        let daemon = lock_socket(&socket).unwrap();
+        assert!(!daemon_lock_is_free(&socket).unwrap());
+        drop(daemon);
+        assert!(daemon_lock_is_free(&socket).unwrap());
         fs::remove_dir_all(dir).unwrap();
     }
 
