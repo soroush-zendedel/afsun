@@ -338,11 +338,14 @@ impl Session {
                     .unwrap_or(saved.profile.as_str());
                 let capabilities = match saved.driver.as_str() {
                     afsun::hardware::RemoteDriver::ID
-                    | afsun::hardware::RemoteDriver::BLUETOOTH_ID => "K1–K10, dial",
+                    | afsun::hardware::RemoteDriver::BLUETOOTH_ID => {
+                        afsun::devices::remote_controls(saved.remote_mode)
+                    }
                     afsun::hardware::keyboard::Keyboard::ID => "keyboard keys",
                     afsun::hardware::mouse::Mouse::ID => "mouse buttons, wheels",
                     _ => "unsupported",
                 };
+                let capabilities = format!("configured controls: {capabilities}");
                 format!(
                     "{}\t{}\t{}\t{}\t{}\t{}",
                     saved.id,
@@ -1681,7 +1684,9 @@ mod tests {
         state.persisted = cfg.clone();
         state.engine = Engine::new(cfg);
         let listing = state.handle("wizard list", Path::new("unused")).unwrap();
-        assert!(listing.contains("HP Keyboard\tUSB\tdisconnected\tpersonal\tkeyboard keys"));
+        assert!(listing.contains(
+            "HP Keyboard\tUSB\tdisconnected\tpersonal\tconfigured controls: keyboard keys"
+        ));
         assert!(state.fleet.active.is_empty());
         assert!(state.wizard_capture.is_none());
         assert!(
@@ -1693,6 +1698,36 @@ mod tests {
                 .is_err()
         );
         assert!(state.wizard_capture.is_none());
+    }
+
+    #[test]
+    fn wizard_device_capabilities_follow_saved_remote_mode_while_disconnected() {
+        let mut state = simulated();
+        let mut cfg = state.persisted.clone();
+        cfg.devices = Some(vec![afsun::devices::SavedDevice {
+            id: "0005-28bd-0202-b6573030".into(),
+            identity_policy: afsun::devices::IdentityPolicy::Bluetooth,
+            driver: afsun::hardware::RemoteDriver::BLUETOOTH_ID.into(),
+            remote_mode: afsun::devices::RemoteMode::Vendor,
+            name: "Fixture Bluetooth Remote".into(),
+            enabled: true,
+            profile: cfg.active_profile.clone(),
+            group: None,
+            dial: None,
+            bindings: Default::default(),
+            repeat: Default::default(),
+            cycles: Default::default(),
+            disabled_cycles: Default::default(),
+            cycle_repeat: Default::default(),
+            reversal_ms: None,
+        }]);
+        state.persisted = cfg.clone();
+        state.engine = Engine::new(cfg);
+        let listing = state.handle("wizard list", Path::new("unused")).unwrap();
+        assert!(listing.contains(
+            "disconnected\tpersonal\tconfigured controls: K1–K11 (DIAL_PRESS) and dial turns"
+        ));
+        assert!(state.fleet.active.is_empty());
     }
 
     #[test]

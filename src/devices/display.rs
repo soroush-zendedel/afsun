@@ -79,6 +79,20 @@ fn receiver_heading(d: &Device, seen: &mut BTreeSet<PathBuf>, out: &mut String) 
     }
 }
 
+fn append_remote_capabilities(out: &mut String, d: &Device, mode: super::RemoteMode, source: &str) {
+    if matches!(
+        crate::hardware::driver(d).as_deref(),
+        Ok(RemoteDriver::ID | RemoteDriver::BLUETOOTH_ID)
+    ) {
+        writeln!(
+            out,
+            "  Configured remote controls · {} · {source}",
+            crate::devices::remote_controls(mode)
+        )
+        .unwrap();
+    }
+}
+
 fn describe(d: &Device, raw: &[(PathBuf, PathBuf)], out: &mut String) {
     let bt = d.identity.bus == Some(5);
     let matches = if bt {
@@ -197,7 +211,7 @@ fn describe(d: &Device, raw: &[(PathBuf, PathBuf)], out: &mut String) {
         required_raw = raw_node(hid).ok();
         writeln!(
             out,
-            "  Shortcut remote · K1–K10 and dial · uinput={}",
+            "  Shortcut remote · uinput={}",
             access(Path::new("/dev/uinput"), libc::R_OK | libc::W_OK)
         )
         .unwrap();
@@ -251,12 +265,35 @@ fn describe(d: &Device, raw: &[(PathBuf, PathBuf)], out: &mut String) {
 }
 
 pub fn discovery(snapshot: &Inventory, root: &Path) -> String {
+    discovery_with_config(snapshot, root, None)
+}
+
+pub fn discovery_with_config(snapshot: &Inventory, root: &Path, cfg: Option<&Config>) -> String {
     let raw = raw_nodes(root);
     let mut out = String::new();
     let mut parents = BTreeSet::new();
     for d in &snapshot.devices {
         receiver_heading(d, &mut parents, &mut out);
         describe(d, &raw, &mut out);
+        let saved = id(d).and_then(|key| {
+            cfg.and_then(|config| {
+                config
+                    .devices
+                    .iter()
+                    .flatten()
+                    .find(|saved| saved.id == key)
+            })
+        });
+        append_remote_capabilities(
+            &mut out,
+            d,
+            saved.map_or(super::RemoteMode::StandardHid, |device| device.remote_mode),
+            if saved.is_some() {
+                "configured mode; interface currently discovered"
+            } else {
+                "Standard HID default; not enrolled"
+            },
+        );
     }
     for (path, parent) in raw {
         if !snapshot
@@ -401,6 +438,16 @@ pub fn listing(
         receiver_heading(d, &mut parents, &mut out);
         writeln!(out, "{key}  connected").unwrap();
         describe(d, &raw, &mut out);
+        append_remote_capabilities(
+            &mut out,
+            d,
+            saved.map_or(super::RemoteMode::StandardHid, |device| device.remote_mode),
+            if saved.is_some() {
+                "configured mode; interface currently discovered"
+            } else {
+                "Standard HID default; not enrolled"
+            },
+        );
         preferences(&mut out, cfg, saved);
         seen.insert(key);
     }
@@ -415,6 +462,14 @@ pub fn listing(
                 s.driver
             )
             .unwrap();
+            if s.driver == RemoteDriver::ID || s.driver == RemoteDriver::BLUETOOTH_ID {
+                writeln!(
+                    out,
+                    "  Configured remote controls · {} · disconnected; runtime controls unavailable",
+                    crate::devices::remote_controls(s.remote_mode)
+                )
+                .unwrap();
+            }
             preferences(&mut out, cfg, Some(s));
         }
     }

@@ -78,8 +78,11 @@ pub struct DeviceRulePlan {
 #[derive(Debug)]
 pub struct Selectable {
     pub plan: DeviceRulePlan,
+    pub remote_mode: Option<afsun::devices::RemoteMode>,
     pub input_readable: bool,
     pub hid_readable: bool,
+    pub hid_writable: bool,
+    pub hid_write_required: bool,
     pub capabilities: String,
 }
 
@@ -731,10 +734,16 @@ pub fn selectable() -> io::Result<Vec<Selectable>> {
                 saved.remote_mode
             });
         if let Ok(plan) = target_for_device(device, mode) {
+            let remote_mode = matches!(
+                plan.driver.as_str(),
+                RemoteDriver::ID | RemoteDriver::BLUETOOTH_ID
+            )
+            .then_some(mode);
             let input_readable = plan
                 .input
                 .iter()
                 .all(|target| access(&target.node, libc::R_OK));
+            let hid_needs_write = hid_write_required(&plan);
             let hid_readable = plan.hid.is_none()
                 || plan
                     .trigger_paths
@@ -747,6 +756,20 @@ pub fn selectable() -> io::Result<Vec<Selectable>> {
                         access(
                             &Path::new("/dev").join(path.file_name().unwrap()),
                             libc::R_OK,
+                        )
+                    });
+            let hid_writable = !hid_needs_write
+                || plan
+                    .trigger_paths
+                    .iter()
+                    .filter(|path| {
+                        path.file_name()
+                            .is_some_and(|name| name.to_string_lossy().starts_with("hidraw"))
+                    })
+                    .all(|path| {
+                        access(
+                            &Path::new("/dev").join(path.file_name().unwrap()),
+                            libc::W_OK,
                         )
                     });
             let caps = device
@@ -771,15 +794,18 @@ pub fn selectable() -> io::Result<Vec<Selectable>> {
                 })
                 .collect::<Vec<_>>()
                 .join("; ");
-            let caps = if plan.hid.is_some() {
-                format!("remote buttons K1–K10 and dial turns; {caps}")
+            let caps = if let Some(remote_mode) = remote_mode {
+                format!("{}; {caps}", afsun::devices::remote_controls(remote_mode))
             } else {
                 caps
             };
             result.push(Selectable {
                 plan,
+                remote_mode,
                 input_readable,
                 hid_readable,
+                hid_writable,
+                hid_write_required: hid_needs_write,
                 capabilities: caps,
             });
         }
@@ -791,6 +817,12 @@ pub fn selectable() -> io::Result<Vec<Selectable>> {
             .then(a.plan.id.cmp(&b.plan.id))
     });
     Ok(result)
+}
+
+fn hid_write_required(plan: &DeviceRulePlan) -> bool {
+    plan.hid
+        .as_ref()
+        .is_some_and(|hid| hid.interface_number.is_some())
 }
 
 fn access(path: &Path, mode: i32) -> bool {
@@ -905,16 +937,21 @@ fn display_plan(selectables: &[Selectable], enrolled: &BTreeSet<String>) {
             "receiver-mouse" => "receiver mouse",
             _ => "input function",
         };
-        let mode = item
-            .plan
-            .hid
-            .as_ref()
-            .and_then(|hid| hid.interface_number.as_deref())
-            .map_or_else(String::new, |number| {
-                format!(" · Vendor Mode USB interface {number}")
-            });
+        let mode = match item.remote_mode {
+            Some(afsun::devices::RemoteMode::StandardHid) => " · Standard HID".to_owned(),
+            Some(afsun::devices::RemoteMode::Vendor) => item
+                .plan
+                .hid
+                .as_ref()
+                .and_then(|hid| hid.interface_number.as_deref())
+                .map_or_else(
+                    || " · Vendor Mode".to_owned(),
+                    |number| format!(" · Vendor Mode USB interface {number}"),
+                ),
+            None => String::new(),
+        };
         println!(
-            "  {}. {} · {} {role}{mode} · connected · {} · input {} · HID {} · {}",
+            "  {}. {} · {} {role}{mode} · connected · {} · input {} · HID {}{} · {}",
             index + 1,
             item.plan.name,
             transport,
@@ -930,6 +967,15 @@ fn display_plan(selectables: &[Selectable], enrolled: &BTreeSet<String>) {
                 "readable"
             } else {
                 "read unavailable"
+            },
+            if item.plan.hid.is_some() && item.hid_write_required {
+                if item.hid_writable {
+                    "/ writable"
+                } else {
+                    "/ write unavailable"
+                }
+            } else {
+                ""
             },
             if enrolled.contains(&item.plan.id) {
                 "already enrolled"
@@ -1108,11 +1154,27 @@ fn report_effective_access(ids: &BTreeSet<String>) -> io::Result<()> {
                 let input = effective_access_label(Some(item.input_readable));
                 let hid = if item.plan.hid.is_none() {
                     "HID not required".to_owned()
+                } else if item.hid_write_required {
+                    format!(
+                        "HID {}read, {}write",
+                        if item.hid_readable {
+                            ""
+                        } else {
+                            "unavailable "
+                        },
+                        if item.hid_writable {
+                            ""
+                        } else {
+                            "unavailable "
+                        }
+                    )
                 } else {
                     format!("HID {}", effective_access_label(Some(item.hid_readable)))
                 };
                 println!("  · {}: input {input}; {hid}", item.plan.name);
-                if item.input_readable || (item.plan.hid.is_some() && item.hid_readable) {
+                if item.input_readable
+                    || (item.plan.hid.is_some() && (item.hid_readable || item.hid_writable))
+                {
                     println!(
                         "    Rule removal did not revoke all access. Another rule, ACL, active group membership, or the current node permissions may still grant it; inspect `afsun permissions status` and administrator rules. Do not chmod device nodes manually."
                     );
@@ -1231,7 +1293,9 @@ pub fn dashboard_access_warning(cfg: &afsun::config::Config) -> Option<String> {
     match selectable() {
         Ok(items) => items.into_iter().find_map(|item| {
             if enabled.contains(item.plan.id.as_str())
-                && (!item.input_readable || !item.hid_readable)
+                && (!item.input_readable
+                    || !item.hid_readable
+                    || (item.hid_write_required && !item.hid_writable))
             {
                 Some(format!("{} permission unavailable", item.plan.name))
             } else {
@@ -2101,6 +2165,29 @@ mod tests {
             hid: None,
             trigger_paths: vec![],
         }
+    }
+
+    #[test]
+    fn vendor_permission_plan_requires_hidraw_write_but_standard_hid_does_not() {
+        let mut standard = plan("remote", Role::Keyboard, "usb-path");
+        standard.driver = RemoteDriver::ID.into();
+        standard.hid = Some(HidRuleTarget {
+            bus: 3,
+            vendor: 0x28bd,
+            product: 0x0202,
+            hid_phys: None,
+            hid_uniq: None,
+            interface_number: None,
+        });
+        assert!(!hid_write_required(&standard));
+
+        let mut vendor = standard.clone();
+        vendor.hid.as_mut().unwrap().interface_number = Some("02".into());
+        assert!(hid_write_required(&vendor));
+
+        let mut bluetooth_vendor = vendor;
+        bluetooth_vendor.hid = None;
+        assert!(!hid_write_required(&bluetooth_vendor));
     }
 
     fn temp_dir(label: &str) -> PathBuf {

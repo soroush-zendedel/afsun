@@ -305,6 +305,19 @@ impl Drop for RawTerminal {
     }
 }
 
+fn selector_needs_redraw(
+    last_size: (u16, u16),
+    current_size: (u16, u16),
+    last_selection: Option<usize>,
+    selected: usize,
+) -> bool {
+    last_selection != Some(selected) || last_size != current_size
+}
+
+fn capture_eligible(device: &WizardDevice) -> bool {
+    device.state == "connected"
+}
+
 fn choose_device(devices: &[WizardDevice]) -> io::Result<Option<usize>> {
     if devices.is_empty() {
         println!(
@@ -313,21 +326,36 @@ fn choose_device(devices: &[WizardDevice]) -> io::Result<Option<usize>> {
         return Ok(None);
     }
     let _terminal = RawTerminal::enter()?;
-    let mut input = TerminalInput::new(io::stdin().as_raw_fd());
+    let fd = io::stdin().as_raw_fd();
+    let mut input = TerminalInput::new(fd);
     let mut selected = 0;
+    let mut last_size = terminal_size(fd)?;
+    let mut last_selection = None;
     loop {
-        print!(
-            "\x1b[2J\x1b[HAFSUN · select a saved device\n\n↑/↓ move · Enter select · Esc cancel\n\n"
-        );
-        for (index, device) in devices.iter().enumerate() {
-            let marker = if index == selected { "›" } else { " " };
-            println!(
-                "{marker} {}  · {} · {} · profile {} · {}",
-                device.name, device.transport, device.state, device.profile, device.capabilities
+        let current_size = terminal_size(fd)?;
+        if selector_needs_redraw(last_size, current_size, last_selection, selected) {
+            last_size = current_size;
+            last_selection = Some(selected);
+            print!(
+                "\x1b[2J\x1b[HAFSUN · select a saved device\n\n↑/↓ move · Enter select · Esc cancel\n\n"
             );
+            let visible = usize::from(last_size.0.max(1)).saturating_sub(6);
+            let start = selected.saturating_sub(visible.saturating_sub(1));
+            let end = (start + visible).min(devices.len());
+            for (index, device) in devices.iter().enumerate().take(end).skip(start) {
+                let marker = if index == selected { "›" } else { " " };
+                println!(
+                    "{marker} {}  · {} · {} · profile {} · {}",
+                    device.name,
+                    device.transport,
+                    device.state,
+                    device.profile,
+                    device.capabilities
+                );
+            }
+            io::stdout().flush()?;
         }
-        io::stdout().flush()?;
-        match input.next(Duration::from_millis(200))? {
+        match input.next(Duration::from_millis(250))? {
             Some(TerminalKey::CtrlC | TerminalKey::Escape) => return Ok(None),
             Some(TerminalKey::Enter) => return Ok(Some(selected)),
             Some(TerminalKey::Up) if selected > 0 => selected -= 1,
@@ -335,6 +363,17 @@ fn choose_device(devices: &[WizardDevice]) -> io::Result<Option<usize>> {
             Some(_) | None => {}
         }
     }
+}
+
+fn terminal_size(fd: libc::c_int) -> io::Result<(u16, u16)> {
+    let mut size = std::mem::MaybeUninit::<libc::winsize>::zeroed();
+    // SAFETY: TIOCGWINSZ writes a winsize to the provided valid pointer.
+    if unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, size.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: ioctl succeeded and initialized the winsize.
+    let size = unsafe { size.assume_init() };
+    Ok((size.ws_row, size.ws_col))
 }
 
 pub(crate) fn line(prompt: &str) -> io::Result<Option<String>> {
@@ -1186,42 +1225,49 @@ pub fn run(args: &[&str]) -> Result<()> {
 
 pub(crate) fn run_for_device(selected_id: Option<&str>) -> Result<()> {
     daemon::signals();
-    let devices = daemon::managed_device_states()?;
-    let index = if let Some(id) = selected_id {
-        Some(
-            devices
-                .iter()
-                .position(|device| device.id == id)
-                .ok_or("selected device is not saved or available in the daemon")?,
-        )
-    } else {
-        choose_device(&devices)?
-    };
-    let Some(index) = index else {
-        println!("Wizard cancelled.");
-        return Ok(());
-    };
-    if devices[index].state != "connected" {
-        return Err(format!(
-            "{} is not active and verified: {}",
-            devices[index].name, devices[index].state
-        )
-        .into());
-    }
     loop {
-        match configure_one(&devices[index]) {
-            Ok(true) => {}
-            Ok(false) => return Ok(()),
-            Err(error) => return Err(error),
-        }
-        let Some(again) = yes_no("Configure another control on this device? [y/N]: ")? else {
-            break;
+        let devices = daemon::managed_device_states()?;
+        let index = if let Some(id) = selected_id {
+            Some(
+                devices
+                    .iter()
+                    .position(|device| device.id == id)
+                    .ok_or("selected device is not saved or available in the daemon")?,
+            )
+        } else {
+            choose_device(&devices)?
         };
-        if !again {
-            break;
+        let Some(index) = index else {
+            println!("Wizard cancelled.");
+            return Ok(());
+        };
+        let device = &devices[index];
+        if !capture_eligible(device) {
+            let message = format!(
+                "{} is not active and verified ({}) · no capture started.",
+                device.name, device.state
+            );
+            if selected_id.is_some() {
+                return Err(message.into());
+            }
+            println!("{message} Returning to device selection.");
+            continue;
         }
+        loop {
+            match configure_one(device) {
+                Ok(true) => {}
+                Ok(false) => return Ok(()),
+                Err(error) => return Err(error),
+            }
+            let Some(again) = yes_no("Configure another control on this device? [y/N]: ")? else {
+                break;
+            };
+            if !again {
+                break;
+            }
+        }
+        return Ok(());
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1427,6 +1473,30 @@ mod tests {
         assert_eq!(devices[1].state, "disconnected");
         assert_eq!(devices[1].capabilities, "K1-K10, dial");
         assert!(daemon::parse_managed_device_states("id-3\tIncomplete\tUSB").is_err());
+    }
+
+    #[test]
+    fn idle_device_selector_does_not_redraw_but_navigation_and_resize_do() {
+        let size = (24, 80);
+        assert!(selector_needs_redraw(size, size, None, 0));
+        assert!(!selector_needs_redraw(size, size, Some(0), 0));
+        assert!(selector_needs_redraw(size, size, Some(0), 1));
+        assert!(selector_needs_redraw(size, (30, 100), Some(0), 0));
+    }
+
+    #[test]
+    fn inactive_saved_device_is_not_eligible_for_wizard_capture() {
+        let mut device = daemon::ManagedDeviceState {
+            id: "fixture".into(),
+            name: "Fixture remote".into(),
+            transport: "Bluetooth".into(),
+            state: "disconnected".into(),
+            profile: "personal".into(),
+            capabilities: "configured controls: K1–K11 (DIAL_PRESS) and dial turns".into(),
+        };
+        assert!(!capture_eligible(&device));
+        device.state = "connected".into();
+        assert!(capture_eligible(&device));
     }
 
     #[test]

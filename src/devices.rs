@@ -14,7 +14,7 @@ use crate::{
         receiver::{self, Function},
     },
 };
-pub use display::{discovery, listing};
+pub use display::{discovery, discovery_with_config, listing};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -63,6 +63,16 @@ pub enum RemoteMode {
 impl RemoteMode {
     fn is_standard(&self) -> bool {
         *self == Self::StandardHid
+    }
+}
+
+/// Human-readable controls exposed by the selected shortcut-remote driver.
+/// This describes configured driver capability; runtime availability still
+/// depends on the device being connected and verified.
+pub fn remote_controls(mode: RemoteMode) -> &'static str {
+    match mode {
+        RemoteMode::StandardHid => "K1–K10 and dial turns",
+        RemoteMode::Vendor => "K1–K11 (DIAL_PRESS) and dial turns",
     }
 }
 

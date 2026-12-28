@@ -35,11 +35,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let seconds = match args.as_slice() {
         [command] if command == "discover" => {
+            let config_path = cli::path()?;
+            let config = if config_path.exists() {
+                afsun::config::Config::load(&config_path)?
+            } else {
+                afsun::config::Config::initial()?
+            };
             print!(
                 "{}",
-                afsun::devices::discovery(
+                afsun::devices::discovery_with_config(
                     &afsun::hardware::inventory::scan()?,
-                    std::path::Path::new("/sys")
+                    std::path::Path::new("/sys"),
+                    Some(&config)
                 )
             );
             return Ok(());

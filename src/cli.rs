@@ -1,5 +1,5 @@
 use crate::daemon;
-use afsun::{Result, config::Config, engine::Engine, hardware::inventory::Driver};
+use afsun::{Result, config::Config, engine::Engine};
 use std::{
     env, fs, io,
     os::unix::fs::MetadataExt,
@@ -285,72 +285,71 @@ pub(crate) fn doctor() -> Result<()> {
         );
     }
 
-    match afsun::hardware::inventory::scan() {
-        Ok(inventory) => {
-            let mut candidates = 0usize;
-            for device in &inventory.devices {
-                let Ok(driver) = afsun::hardware::driver(device) else {
-                    continue;
-                };
-                let (event, hid) = if driver == afsun::hardware::RemoteDriver::ID
-                    || driver == afsun::hardware::RemoteDriver::BLUETOOTH_ID
-                {
-                    match afsun::hardware::RemoteDriver::managed_interface(device) {
-                        Ok(pair) => (Some(pair.0), Some(pair.1)),
-                        Err(_) => (None, None),
-                    }
-                } else if driver == afsun::hardware::keyboard::Keyboard::ID {
-                    (
-                        afsun::hardware::keyboard::interface(device)
-                            .ok()
-                            .flatten()
-                            .map(|i| i.node.clone()),
-                        None,
-                    )
-                } else {
-                    (
-                        afsun::hardware::mouse::interface(device)
-                            .ok()
-                            .flatten()
-                            .map(|i| i.node.clone()),
-                        None,
-                    )
-                };
-                if let Some(event) = event {
-                    candidates += 1;
-                    let readable = access(&event, libc::R_OK);
+    match crate::permissions::selectable() {
+        Ok(items) => {
+            for item in &items {
+                let mode_label = item.remote_mode.map(|mode| match mode {
+                    afsun::devices::RemoteMode::StandardHid => "Standard HID",
+                    afsun::devices::RemoteMode::Vendor => "Vendor Mode",
+                });
+                if let Some(mode) = mode_label {
                     println!(
-                        "Input candidate: {driver} · {} · {}",
-                        event.display(),
-                        if readable {
-                            "read available"
-                        } else {
-                            "read unavailable"
-                        }
+                        "Configured remote mode: {} · controls {}",
+                        mode,
+                        afsun::devices::remote_controls(item.remote_mode.unwrap())
                     );
-                    if !readable {
-                        ok = false;
-                    }
                 }
-                if let Some(hid) = hid {
-                    let readable = access(&hid, libc::R_OK);
+                for target in &item.plan.input {
                     println!(
-                        "HID interface: {} · {}",
-                        hid.display(),
-                        if readable {
+                        "Input candidate: {} · {} · {}",
+                        item.plan.driver,
+                        target.node.display(),
+                        if access(&target.node, libc::R_OK) {
                             "read available"
                         } else {
+                            ok = false;
                             "read unavailable"
                         }
                     );
-                    if !readable {
-                        ok = false;
+                }
+                if item.plan.hid.is_some() {
+                    let hid_nodes = item
+                        .plan
+                        .trigger_paths
+                        .iter()
+                        .filter(|path| {
+                            path.file_name()
+                                .is_some_and(|name| name.to_string_lossy().starts_with("hidraw"))
+                        })
+                        .map(|path| Path::new("/dev").join(path.file_name().unwrap()))
+                        .collect::<Vec<_>>();
+                    let write_required = item.hid_write_required;
+                    for hid in hid_nodes {
+                        let readable = access(&hid, libc::R_OK);
+                        let writable = !write_required || access(&hid, libc::W_OK);
+                        println!(
+                            "HID interface ({}): {} · read {}{}",
+                            mode_label.unwrap_or("required"),
+                            hid.display(),
+                            if readable { "available" } else { "unavailable" },
+                            if write_required {
+                                format!(
+                                    ", write {}",
+                                    if writable { "available" } else { "unavailable" }
+                                )
+                            } else {
+                                String::new()
+                            }
+                        );
+                        if !readable || !writable {
+                            ok = false;
+                        }
                     }
                 }
             }
             println!(
-                "Input inventory: {} supported interface candidate(s); metadata-only",
-                candidates
+                "Input inventory: {} supported configured interface candidate(s); metadata-only",
+                items.len()
             );
         }
         Err(error) => {

@@ -638,7 +638,10 @@ fn path_access(path: &std::path::Path, mode: libc::c_int) -> bool {
     unsafe { libc::access(path.as_ptr(), mode) == 0 }
 }
 
-fn record_from_device(device: &afsun::hardware::inventory::Device) -> Option<InventoryRecord> {
+fn record_from_device(
+    device: &afsun::hardware::inventory::Device,
+    remote_mode: afsun::devices::RemoteMode,
+) -> Option<InventoryRecord> {
     use afsun::hardware::inventory::Identification;
     let id = afsun::devices::id(device)?;
     let driver = afsun::hardware::driver(device).ok().map(str::to_owned);
@@ -668,7 +671,10 @@ fn record_from_device(device: &afsun::hardware::inventory::Device) -> Option<Inv
     };
     let capabilities = match driver.as_deref() {
         Some(afsun::hardware::RemoteDriver::ID | afsun::hardware::RemoteDriver::BLUETOOTH_ID) => {
-            "K1–K10 · dial".into()
+            format!(
+                "{} · Standard HID default",
+                afsun::devices::remote_controls(afsun::devices::RemoteMode::StandardHid)
+            )
         }
         Some(afsun::hardware::keyboard::Keyboard::ID) => {
             "keyboard keys · verified typing interface".into()
@@ -686,11 +692,26 @@ fn record_from_device(device: &afsun::hardware::inventory::Device) -> Option<Inv
     };
     let permission_available = match driver.as_deref() {
         Some(afsun::hardware::RemoteDriver::ID | afsun::hardware::RemoteDriver::BLUETOOTH_ID) => {
-            afsun::hardware::RemoteDriver::managed_interface(device).is_ok_and(|(event, hid)| {
-                path_access(&event, libc::R_OK)
-                    && path_access(&hid, libc::R_OK)
-                    && path_access(std::path::Path::new("/dev/uinput"), libc::R_OK | libc::W_OK)
-            })
+            let input_ok = afsun::hardware::RemoteDriver::managed_interface(device)
+                .is_ok_and(|(event, _)| path_access(&event, libc::R_OK));
+            let transport_ok = match remote_mode {
+                afsun::devices::RemoteMode::StandardHid => {
+                    afsun::hardware::RemoteDriver::managed_interface(device)
+                        .is_ok_and(|(_, hid)| path_access(&hid, libc::R_OK))
+                }
+                afsun::devices::RemoteMode::Vendor if device.identity.bus == Some(3) => {
+                    afsun::hardware::vendor::verified_usb_vendor_interface(device)
+                        .is_ok_and(|(hid, _)| path_access(&hid, libc::R_OK | libc::W_OK))
+                }
+                afsun::devices::RemoteMode::Vendor if device.identity.bus == Some(5) => {
+                    afsun::hardware::RemoteDriver::bluetooth_keyboard_node(device)
+                        .is_ok_and(|event| path_access(&event, libc::R_OK))
+                }
+                afsun::devices::RemoteMode::Vendor => false,
+            };
+            input_ok
+                && transport_ok
+                && path_access(std::path::Path::new("/dev/uinput"), libc::R_OK | libc::W_OK)
         }
         Some(afsun::hardware::keyboard::Keyboard::ID) => {
             afsun::hardware::keyboard::interface(device)
@@ -724,6 +745,7 @@ fn record_from_device(device: &afsun::hardware::inventory::Device) -> Option<Inv
 
 fn inventory_records(
     saved_ids: &std::collections::BTreeSet<String>,
+    remote_modes: &std::collections::BTreeMap<String, afsun::devices::RemoteMode>,
 ) -> Result<(Vec<InventoryRecord>, Vec<String>)> {
     let inventory = afsun::hardware::inventory::scan()?;
     let mut records = std::collections::BTreeMap::<String, InventoryRecord>::new();
@@ -764,7 +786,12 @@ fn inventory_records(
         if !supported && !(identity.is_some() && ambiguous) && !is_saved_identity {
             continue;
         }
-        let Some(record) = record_from_device(device) else {
+        let mode = identity
+            .as_ref()
+            .and_then(|id| remote_modes.get(id))
+            .copied()
+            .unwrap_or_default();
+        let Some(record) = record_from_device(device, mode) else {
             if let Some(id) = identity.filter(|_| ambiguous || is_saved_identity) {
                 records.entry(id.clone()).or_insert(InventoryRecord {
                     id,
@@ -889,7 +916,10 @@ fn reconcile_devices(
                     && (configured.driver == afsun::hardware::RemoteDriver::ID
                         || configured.driver == afsun::hardware::RemoteDriver::BLUETOOTH_ID)
                 {
-                    "K1–K11 center · dial · Vendor Mode".into()
+                    format!(
+                        "{} · Vendor Mode",
+                        afsun::devices::remote_controls(afsun::devices::RemoteMode::Vendor)
+                    )
                 } else {
                     device.capabilities.clone()
                 },
@@ -935,7 +965,16 @@ fn reconcile_devices(
                 kind: kind.into(),
                 transport: transport.into(),
                 state,
-                capabilities: "Saved · currently unavailable".into(),
+                capabilities: if configured.driver == afsun::hardware::RemoteDriver::ID
+                    || configured.driver == afsun::hardware::RemoteDriver::BLUETOOTH_ID
+                {
+                    format!(
+                        "Configured controls: {} · runtime availability unavailable",
+                        afsun::devices::remote_controls(configured.remote_mode)
+                    )
+                } else {
+                    "Saved · currently unavailable".into()
+                },
                 driver: Some(configured.driver.clone()),
                 saved: true,
             },
@@ -945,9 +984,12 @@ fn reconcile_devices(
 }
 
 fn status_summary() -> (String, usize, usize, usize, bool) {
-    let inventory = inventory_records(&std::collections::BTreeSet::new())
-        .map(|(records, _)| records)
-        .unwrap_or_default();
+    let inventory = inventory_records(
+        &std::collections::BTreeSet::new(),
+        &std::collections::BTreeMap::new(),
+    )
+    .map(|(records, _)| records)
+    .unwrap_or_default();
     let runtime = daemon::managed_device_states().unwrap_or_default();
     let running = daemon::status_readonly().is_ok();
     let active = runtime
@@ -989,7 +1031,13 @@ fn device_rows() -> Result<Vec<DeviceRow>> {
         .flatten()
         .map(|device| device.id.clone())
         .collect::<std::collections::BTreeSet<_>>();
-    let (inventory, _) = inventory_records(&saved_ids)?;
+    let remote_modes = cfg
+        .devices
+        .iter()
+        .flatten()
+        .map(|device| (device.id.clone(), device.remote_mode))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let (inventory, _) = inventory_records(&saved_ids, &remote_modes)?;
     let runtime = daemon::managed_device_states().unwrap_or_default();
     Ok(reconcile_devices(
         &inventory,
@@ -1022,7 +1070,10 @@ fn device_browser() -> Result<()> {
             return Ok(());
         };
         if index == rows.len() {
-            let (_, detail) = inventory_records(&std::collections::BTreeSet::new())?;
+            let (_, detail) = inventory_records(
+                &std::collections::BTreeSet::new(),
+                &std::collections::BTreeMap::new(),
+            )?;
             show("Detailed input inventory", detail.join("\n"));
             continue;
         }
@@ -1304,18 +1355,45 @@ fn hardware_screen(row: &DeviceRow) -> Result<()> {
             interface.capabilities
         ));
     }
+    let remote_mode = if row.capabilities.contains("Vendor Mode") {
+        afsun::devices::RemoteMode::Vendor
+    } else {
+        afsun::devices::RemoteMode::StandardHid
+    };
     if matches!(
         driver,
         Some(afsun::hardware::RemoteDriver::ID | afsun::hardware::RemoteDriver::BLUETOOTH_ID)
-    ) && let Ok((_, hidraw)) = afsun::hardware::RemoteDriver::managed_interface(device)
-    {
-        interfaces.push(format!(
-            "Required HID report interface: {}",
-            hidraw.display()
-        ));
+    ) {
+        match remote_mode {
+            afsun::devices::RemoteMode::StandardHid => {
+                if let Ok((_, hidraw)) = afsun::hardware::RemoteDriver::managed_interface(device) {
+                    interfaces.push(format!(
+                        "Required Standard HID report interface: {} · read access",
+                        hidraw.display()
+                    ));
+                }
+            }
+            afsun::devices::RemoteMode::Vendor if device.identity.bus == Some(3) => {
+                if let Ok((hidraw, interface)) =
+                    afsun::hardware::vendor::verified_usb_vendor_interface(device)
+                {
+                    interfaces.push(format!(
+                        "Required Vendor Mode interface {interface}: {} · read/write access",
+                        hidraw.display()
+                    ));
+                }
+            }
+            afsun::devices::RemoteMode::Vendor if device.identity.bus == Some(5) => {
+                interfaces.push(
+                    "Bluetooth Vendor Mode · verified BlueZ GATT session; no hidraw node required"
+                        .into(),
+                );
+            }
+            afsun::devices::RemoteMode::Vendor => {}
+        }
     }
     let permission_status =
-        record_from_device(device).is_some_and(|record| record.permission_available);
+        record_from_device(device, remote_mode).is_some_and(|record| record.permission_available);
     let (identity_policy, config_summary) = cli::path()
         .ok()
         .and_then(|path| Config::load(&path).ok())
@@ -1376,18 +1454,26 @@ fn hardware_screen(row: &DeviceRow) -> Result<()> {
     Ok(())
 }
 
-fn manageable_controls(row: &DeviceRow) -> &'static str {
+fn manageable_controls(row: &DeviceRow) -> String {
     match row.driver.as_deref() {
         Some(afsun::hardware::RemoteDriver::ID | afsun::hardware::RemoteDriver::BLUETOOTH_ID) => {
-            "Shortcut buttons K1–K10 and verified dial directions"
+            let mode = if row.capabilities.contains("Vendor Mode") {
+                afsun::devices::RemoteMode::Vendor
+            } else {
+                afsun::devices::RemoteMode::StandardHid
+            };
+            format!(
+                "Configured controls: {}",
+                afsun::devices::remote_controls(mode)
+            )
         }
         Some(afsun::hardware::keyboard::Keyboard::ID) => {
-            "Keyboard keys on the verified typing interface"
+            "Keyboard keys on the verified typing interface".into()
         }
         Some(afsun::hardware::mouse::Mouse::ID) => {
-            "Mouse buttons and advertised wheel axes; pointer motion passes through"
+            "Mouse buttons and advertised wheel axes; pointer motion passes through".into()
         }
-        _ => "No verified manageable controls",
+        _ => "No verified manageable controls".into(),
     }
 }
 
@@ -2958,6 +3044,13 @@ mod tests {
                 true,
             ),
         ];
+        let mut missing_remote = saved(
+            "missing",
+            "Disconnected remote",
+            afsun::hardware::RemoteDriver::ID,
+            true,
+        );
+        missing_remote.remote_mode = afsun::devices::RemoteMode::Vendor;
         let saved = vec![
             saved(
                 "disabled",
@@ -2977,12 +3070,7 @@ mod tests {
                 afsun::hardware::keyboard::Keyboard::ID,
                 true,
             ),
-            saved(
-                "missing",
-                "Disconnected remote",
-                afsun::hardware::RemoteDriver::ID,
-                true,
-            ),
+            missing_remote,
         ];
         let rows = reconcile_devices(&inventory, &saved, &[], true);
         assert_eq!(rows.len(), 4);
@@ -3001,6 +3089,13 @@ mod tests {
         assert_eq!(
             rows.iter().find(|row| row.id == "missing").unwrap().state,
             "disconnected"
+        );
+        let missing = rows.iter().find(|row| row.id == "missing").unwrap();
+        assert!(missing.capabilities.contains("K1–K11 (DIAL_PRESS)"));
+        assert!(
+            missing
+                .capabilities
+                .contains("runtime availability unavailable")
         );
     }
 
