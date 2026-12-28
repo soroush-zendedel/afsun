@@ -1,0 +1,21 @@
+#!/bin/sh
+set -eu
+
+if [ "$(id -u)" -eq 0 ]; then
+    echo "Do not run the Afsun user uninstaller as root or with sudo." >&2
+    exit 1
+fi
+if [ -z "${HOME:-}" ]; then
+    echo "HOME is not set; cannot choose the user-local install directory." >&2
+    exit 1
+fi
+prefix=${PREFIX:-"$HOME/.local"}
+case "$prefix" in
+    /*) ;;
+    *) echo "PREFIX must be an absolute path." >&2; exit 1 ;;
+esac
+
+rm -f "$prefix/bin/afsun" "$prefix/share/afsun/config.toml"
+rm -f "$prefix/share/doc/afsun/README.md" "$prefix/share/doc/afsun/usage.md" "$prefix/share/doc/afsun/LICENSE" "$prefix/share/doc/afsun/THIRD_PARTY_NOTICES.md"
+rmdir "$prefix/share/doc/afsun" "$prefix/share/afsun" 2>/dev/null || true
+echo "Removed Afsun user-local program files. User configuration, state, and permissions were not changed."

@@ -185,3 +185,153 @@ fn check_replays_saved_window_and_resets_each_phase_without_logging() {
     assert_eq!(output.matches("ACCEPTED").count(), 2);
     assert!(s.ok("--log").is_empty());
 }
+
+#[test]
+fn managed_ipc_retains_disconnected_entries_and_rejects_bad_reload_across_restarts() {
+    use afsun::{config::Config, devices::SavedDevice};
+    let dir = std::env::temp_dir().join(format!("afsun-managed-test-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let mut service = TestService { dir, child: None };
+    service.ok("init");
+    let file = service.dir.join("config.toml");
+    let mut cfg = Config::load(&file).unwrap();
+    assert!(cfg.devices.as_ref().unwrap().is_empty());
+    let id = "0003-28bd-0202-s74657374";
+    cfg.devices = Some(vec![SavedDevice {
+        identity_policy: Default::default(),
+        id: id.into(),
+        driver: "usb-28bd-0202".into(),
+        remote_mode: Default::default(),
+        name: "Fixture".into(),
+        enabled: true,
+        profile: "personal".into(),
+        group: None,
+        dial: None,
+        bindings: Default::default(),
+        repeat: Default::default(),
+        cycles: Default::default(),
+        disabled_cycles: Default::default(),
+        cycle_repeat: Default::default(),
+        reversal_ms: Some(19),
+    }]);
+    let location_id = "0003-28bd-0202-p7573622d31";
+    let entries = cfg.devices.as_mut().unwrap();
+    let mut location = entries[0].clone();
+    location.identity_policy = afsun::devices::IdentityPolicy::Location;
+    location.id = location_id.into();
+    entries.push(location);
+    cfg.save(&file).unwrap();
+    for round in 0..2 {
+        service.child = Some(service.command("daemon --simulate").spawn().unwrap());
+        for _ in 0..100 {
+            if service.dir.join("afsun/control.sock").exists() {
+                break;
+            }
+            sleep(Duration::from_millis(10));
+        }
+        let status = service.ok("status");
+        assert!(status.contains("simulation managed 0 active") && status.contains("bash=false"));
+        let shown = Config::parse(&service.ok("show")).unwrap();
+        let entry = &shown.devices.as_ref().unwrap()[0];
+        let location = &shown.devices.as_ref().unwrap()[1];
+        assert_eq!(location.id, location_id);
+        assert!(location.enabled);
+        assert_eq!(
+            location.identity_policy,
+            afsun::devices::IdentityPolicy::Location
+        );
+        assert_eq!(entry.enabled, round == 0);
+        assert_eq!(entry.reversal_ms, Some(if round == 0 { 19 } else { 200 }));
+        if round == 1 {
+            assert_eq!(entry.profile, "work");
+            assert_eq!(entry.group.as_deref(), Some("navigation"));
+            assert_eq!(entry.dial.as_deref(), Some("scroll"));
+            assert_eq!(entry.bindings.get("K1").map(String::as_str), Some("KEY_B"));
+        }
+        if round == 0 {
+            service.ok(&format!("devices disable {id}"));
+            service.ok("profile create work");
+            service.ok(&format!("devices profile {id} work"));
+            service.ok(&format!("devices group {id} navigation"));
+            service.ok(&format!("devices dial {id} scroll"));
+            service.ok(&format!("devices reversal-ms {id} 200"));
+            service.ok(&format!("devices bind {id} K1 KEY_B"));
+            let valid = service.ok("show");
+            assert!(service.ok("press K5").contains("KEY_LEFTCTRL, true"));
+            fs::write(&file, valid.replace("usb-28bd-0202", "unknown-driver")).unwrap();
+            assert!(!service.call("reload").status.success());
+            assert_eq!(service.ok("show"), valid);
+            assert!(service.ok("release K5").contains("KEY_LEFTCTRL, false"));
+            fs::write(&file, afsun::config::DEFAULT).unwrap();
+            assert!(!service.call("reload").status.success());
+            assert_eq!(service.ok("show"), valid);
+            fs::write(&file, valid).unwrap();
+        } else {
+            service.ok(&format!("devices disable-binding {id} K1"));
+            assert_eq!(
+                Config::load(&file).unwrap().devices.unwrap()[0]
+                    .bindings
+                    .get("K1")
+                    .map(String::as_str),
+                Some("disabled")
+            );
+            service.ok(&format!("devices unbind {id} K1"));
+            assert!(
+                Config::load(&file).unwrap().devices.unwrap()[0]
+                    .bindings
+                    .is_empty()
+            );
+            service.ok(&format!("devices forget {id}"));
+            service.ok(&format!("devices forget {location_id}"));
+            assert!(
+                Config::parse(&service.ok("show"))
+                    .unwrap()
+                    .devices
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        service.ok("stop");
+        assert!(service.child.take().unwrap().wait().unwrap().success());
+    }
+    assert!(Config::load(&file).unwrap().devices.unwrap().is_empty());
+}
+
+#[test]
+fn stop_waits_for_cleanup_and_allows_immediate_daemon_restart() {
+    let dir = std::env::temp_dir().join(format!("afsun-stop-race-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let mut service = TestService { dir, child: None };
+    service.ok("init");
+    service.child = Some(service.command("daemon --simulate").spawn().unwrap());
+    for _ in 0..100 {
+        if service.dir.join("afsun/control.sock").exists() {
+            break;
+        }
+        sleep(Duration::from_millis(10));
+    }
+    assert_eq!(service.ok("stop").trim(), "stopped");
+    assert!(service.child.as_mut().unwrap().wait().unwrap().success());
+    assert!(!service.dir.join("afsun/control.sock").exists());
+
+    service.child = Some(service.command("daemon --simulate").spawn().unwrap());
+    for _ in 0..100 {
+        if service.call("status").status.success() {
+            break;
+        }
+        sleep(Duration::from_millis(10));
+    }
+    assert!(service.ok("status").contains("simulation"));
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        fs::metadata(service.dir.join("afsun/control.lock"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert_eq!(service.ok("stop").trim(), "stopped");
+    assert!(service.child.as_mut().unwrap().wait().unwrap().success());
+    assert!(!service.dir.join("afsun/control.sock").exists());
+}

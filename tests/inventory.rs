@@ -1,0 +1,2979 @@
+use afsun::hardware::inventory::{Control, Evidence, Identification, Inventory, scan_sysfs};
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+struct Tree(PathBuf);
+
+impl Tree {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "afsun-inventory-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&root).unwrap();
+        fs::create_dir_all(root.join("class/input")).unwrap();
+        Self(root)
+    }
+    fn add(&self, parent: &str, event: &str, serial: &str, phys: &str) -> PathBuf {
+        let path = self
+            .0
+            .join(parent)
+            .join("input")
+            .join(format!("input{event}"));
+        fs::create_dir_all(path.join("id")).unwrap();
+        fs::create_dir(path.join("capabilities")).unwrap();
+        for (attr, value) in [
+            ("id/bustype", "0003"),
+            ("id/vendor", "28bd"),
+            ("id/product", "0202"),
+            ("name", "Test input\n"),
+            ("uniq", serial),
+            ("phys", phys),
+            ("capabilities/ev", "7"),
+            ("capabilities/key", "40000000"),
+            ("capabilities/rel", "19c3"),
+            ("capabilities/abs", "0"),
+        ] {
+            fs::write(path.join(attr), value).unwrap();
+        }
+        let entry = self.0.join("class/input").join(event);
+        fs::create_dir(&entry).unwrap();
+        symlink(&path, entry.join("device")).unwrap();
+        path
+    }
+    fn scan(&self) -> Inventory {
+        scan_sysfs(&self.0).unwrap()
+    }
+}
+impl Drop for Tree {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+#[test]
+fn enumerates_only_event_nodes_and_decodes_multiword_capabilities() {
+    let tree = Tree::new();
+    let dir = tree.add("a", "event1", "one", "");
+    let keys = format!(
+        "10000 {}40000000",
+        "0 ".repeat(272 / usize::BITS as usize - 1)
+    );
+    fs::write(dir.join("capabilities/key"), keys).unwrap();
+    for other in ["event", "eventX", "mouse0", "input1"] {
+        tree.add("b", other, "", "");
+    }
+    let scan = tree.scan();
+    assert!(scan.issues.is_empty());
+    assert_eq!(scan.devices.len(), 1);
+    let interface = &scan.devices[0].interfaces[0];
+    assert_eq!(interface.name.as_deref(), Some("Test input"));
+    let caps = &interface.capabilities;
+    assert_eq!(
+        caps.keys_and_buttons,
+        Some([Control::Button(272), Control::Key(30)].into())
+    );
+    assert_eq!(
+        caps.wheels(),
+        Some([Control::Wheel, Control::HorizontalWheel, Control::Dial].into())
+    );
+    assert_eq!(caps.absolute_axes, Some([].into()));
+    assert_eq!(caps.event_types, Some([0, 1, 2].into()));
+}
+
+#[test]
+fn serial_distinguishes_instances_and_survives_node_and_port_changes() {
+    let tree = Tree::new();
+    let dir = tree.add("a", "event9", "one", "port1");
+    tree.add("b", "event2", "two", "port2");
+    let before = tree.scan();
+    let first = &before.devices[0].identification;
+    assert_ne!(first, &before.devices[1].identification);
+    fs::rename(
+        tree.0.join("class/input/event9"),
+        tree.0.join("class/input/event42"),
+    )
+    .unwrap();
+    fs::write(dir.join("phys"), "port3").unwrap();
+    let after = tree.scan();
+    assert_eq!(first, &after.devices[0].identification);
+    assert!(after.devices[0].interfaces[0].node.ends_with("event42"));
+}
+
+#[test]
+fn same_model_on_two_ports_has_distinct_location_candidates() {
+    let tree = Tree::new();
+    tree.add("a", "event0", "", "usb-1/input0");
+    tree.add("b", "event1", "", "usb-2/input0");
+    let scan = tree.scan();
+    for (device, port) in scan.devices.iter().zip(["usb-1", "usb-2"]) {
+        let Identification::Candidate(id) = &device.identification else {
+            panic!()
+        };
+        assert_eq!(id.evidence, Evidence::Location(port.into()));
+    }
+    assert_eq!(scan.devices.len(), 2);
+}
+
+#[test]
+fn duplicate_or_missing_identifiers_never_pick_a_winner() {
+    let tree = Tree::new();
+    for (i, (serial, path)) in [
+        ("same", "a"),
+        ("same", "b"),
+        ("same", "c"),
+        ("", ""),
+        ("", "d"),
+        ("", "d"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        tree.add(&i.to_string(), &format!("event{i}"), serial, path);
+    }
+    let scan = tree.scan();
+    assert_eq!(scan.devices.len(), 6);
+    assert!(
+        scan.devices
+            .iter()
+            .all(|d| d.identification == Identification::Ambiguous)
+    );
+}
+
+#[test]
+fn usb_composite_retains_each_interface_and_parent_serial() {
+    let tree = Tree::new();
+    tree.add("usb/a", "event1", "", "usb-1/input1");
+    let dir = tree.add("usb/b", "event2", "", "usb-1/input0");
+    fs::write(dir.join("capabilities/rel"), "0").unwrap();
+    for (name, value) in [
+        ("uevent", "DEVTYPE=usb_device\n"),
+        ("serial", "unit"),
+        ("idVendor", "28bd"),
+        ("idProduct", "0202"),
+    ] {
+        fs::write(tree.0.join("usb").join(name), value).unwrap();
+    }
+    let scan = tree.scan();
+    assert_eq!(scan.devices.len(), 1);
+    let device = &scan.devices[0];
+    assert_eq!(device.interfaces.len(), 2);
+    assert_eq!(device.identity.serial.as_deref(), Some("unit"));
+    assert_eq!(device.identity.physical_path.as_deref(), Some("usb-1"));
+    assert_ne!(
+        device.interfaces[0].capabilities.wheels(),
+        device.interfaces[1].capabilities.wheels()
+    );
+}
+
+#[test]
+fn bluetooth_hid_siblings_do_not_merge_at_usb_adapter() {
+    let tree = Tree::new();
+    for (id, event) in [("a", "event0"), ("a", "event1"), ("b", "event2")] {
+        let dir = tree.add(&format!("usb/{id}"), event, id, "");
+        fs::write(dir.join("id/bustype"), "0005").unwrap();
+        fs::write(
+            tree.0.join("usb").join(id).join("uevent"),
+            "HID_ID=0005:000028BD:00000202",
+        )
+        .unwrap();
+    }
+    fs::write(tree.0.join("usb/uevent"), "DEVTYPE=usb_device").unwrap();
+    let scan = tree.scan();
+    assert_eq!(scan.devices.len(), 2);
+    assert_eq!(scan.devices[0].interfaces.len(), 2);
+}
+
+#[test]
+fn incomplete_and_malformed_attributes_do_not_hide_other_devices() {
+    let tree = Tree::new();
+    let dir = tree.add("a", "event0", "unit", "");
+    tree.add("b", "event1", "good", "");
+    fs::remove_file(dir.join("id/vendor")).unwrap();
+    fs::write(dir.join("id/product"), "10000").unwrap();
+    fs::write(dir.join("capabilities/rel"), "xyz 1").unwrap();
+    fs::write(dir.join("name"), [255]).unwrap();
+    let scan = tree.scan();
+    assert_eq!(scan.devices.len(), 2);
+    assert_eq!(scan.issues.len(), 4);
+    assert_eq!(scan.devices[0].identification, Identification::Ambiguous);
+    assert_eq!(scan.devices[0].interfaces[0].capabilities.wheels(), None);
+    assert!(matches!(
+        scan.devices[1].identification,
+        Identification::Candidate(_)
+    ));
+}
+
+#[test]
+fn vanished_interface_is_skipped_and_unreadable_metadata_is_reported() {
+    let tree = Tree::new();
+    let dir = tree.add("a", "event0", "unit", "");
+    fs::remove_dir_all(dir).unwrap();
+    let dir = tree.add("b", "event1", "good", "");
+    fs::set_permissions(dir.join("name"), fs::Permissions::from_mode(0o000)).unwrap();
+    let scan = tree.scan();
+    assert_eq!(scan.devices.len(), 1);
+    assert!(
+        scan.issues
+            .iter()
+            .any(|(_, kind)| *kind == io::ErrorKind::NotFound)
+    );
+    if fs::read(dir.join("name")).is_err() {
+        assert!(
+            scan.issues
+                .iter()
+                .any(|(_, kind)| *kind == io::ErrorKind::PermissionDenied)
+        );
+    }
+    assert_eq!(
+        scan_sysfs(&tree.0.join("missing")).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+}
+
+#[test]
+fn incomplete_usb_records_do_not_merge_devices_at_a_hub() {
+    let tree = Tree::new();
+    for (port, event) in [("a", "event0"), ("b", "event1")] {
+        let interface = format!("hub/{port}/interface");
+        tree.add(&interface, event, "", port);
+        fs::write(
+            tree.0.join(interface).join("uevent"),
+            "DEVTYPE=usb_interface",
+        )
+        .unwrap();
+    }
+    fs::write(tree.0.join("hub/uevent"), "DEVTYPE=usb_device").unwrap();
+    let scan = tree.scan();
+    assert_eq!(scan.devices.len(), 2);
+    assert!(
+        scan.devices
+            .iter()
+            .all(|d| d.identification == Identification::Ambiguous)
+    );
+}
+
+fn remote_fixture(tree: &Tree, hid: &str, event: &str, serial: &str) -> PathBuf {
+    let dir = tree.add(hid, event, serial, "");
+    let parent = tree.0.join(hid);
+    fs::write(parent.join("uevent"), "HID_ID=0003:000028BD:00000202\n").unwrap();
+    let bytes: Vec<_> = include_str!("../docs/hardware/descriptors/usb-0.hex")
+        .split_whitespace()
+        .map(|x| u8::from_str_radix(x, 16).unwrap())
+        .collect();
+    fs::write(parent.join("report_descriptor"), bytes).unwrap();
+    let z = if usize::BITS == 64 {
+        "100000000000"
+    } else {
+        "1000 0"
+    };
+    fs::write(dir.join("capabilities/key"), z).unwrap();
+    dir
+}
+
+#[test]
+fn remote_verifies_descriptor_and_key_after_event_renumbering() {
+    use afsun::hardware::{RemoteDriver, inventory::Driver};
+    let tree = Tree::new();
+    let dir = remote_fixture(&tree, "hid", "event3", "unit");
+    let before = tree.scan();
+    let (device, _) = RemoteDriver::select(&before).unwrap().unwrap();
+    assert!(RemoteDriver::supports(device));
+    fs::rename(
+        tree.0.join("class/input/event3"),
+        tree.0.join("class/input/event77"),
+    )
+    .unwrap();
+    let after = tree.scan();
+    let (current, (node, hid)) = RemoteDriver::select(&after).unwrap().unwrap();
+    assert_eq!(current.identification, device.identification);
+    assert!(node.ends_with("event77"));
+    assert_eq!(RemoteDriver::resolve(device, &after).unwrap().0.node, node);
+    fs::write(dir.join("uniq"), "replacement").unwrap();
+    assert!(RemoteDriver::resolve(device, &tree.scan()).is_err());
+    fs::write(dir.join("capabilities/key"), "0").unwrap();
+    assert!(RemoteDriver::select(&tree.scan()).unwrap().is_none());
+    fs::write(hid.join("report_descriptor"), [0]).unwrap();
+    assert!(!RemoteDriver::supports(current));
+}
+
+#[test]
+fn remote_rejects_missing_identity_duplicate_interfaces_and_multiple_candidates() {
+    use afsun::hardware::RemoteDriver;
+    let tree = Tree::new();
+    let dir = remote_fixture(&tree, "a", "event1", "");
+    assert!(RemoteDriver::select(&tree.scan()).is_err());
+    fs::write(dir.join("uniq"), "first").unwrap();
+    remote_fixture(&tree, "b", "event2", "second");
+    assert!(RemoteDriver::select(&tree.scan()).is_err());
+    fs::write(tree.0.join("b/report_descriptor"), [0]).unwrap();
+    remote_fixture(&tree, "a", "event3", "first");
+    assert!(RemoteDriver::select(&tree.scan()).is_err());
+}
+
+use afsun::{
+    config::{Config, DEFAULT},
+    devices::{self, runtime::Fleet},
+    engine::Event,
+};
+use evdev::KeyCode;
+
+fn managed_remote(tree: &Tree, hid: &str, event: &str, raw: &str, serial: &str) -> PathBuf {
+    let dir = remote_fixture(tree, hid, event, serial);
+    let parent = tree.0.join(hid);
+    let link = tree.0.join("class/hidraw").join(raw);
+    fs::create_dir_all(parent.join("hidraw").join(raw)).unwrap();
+    fs::create_dir_all(&link).unwrap();
+    symlink(parent, link.join("device")).unwrap();
+    dir
+}
+
+#[test]
+fn discovery_groups_verified_siblings_preserves_unknown_roles_and_reports_access() {
+    let tree = Tree::new();
+    managed_remote(&tree, "hid", "event999991", "hidraw999991", "unit");
+    tree.add("hid", "event999992", "unit", "");
+    tree.add("other", "event999993", "other", "");
+    let scan = tree.scan();
+    assert_eq!(
+        afsun::hardware::discover_at(&tree.0).unwrap(),
+        [
+            PathBuf::from("/dev/hidraw999991"),
+            PathBuf::from("/dev/input/event999991"),
+            PathBuf::from("/dev/input/event999992")
+        ]
+    );
+    let text = devices::discovery(&scan, &tree.0);
+    assert_eq!(text.matches("driver=usb-28bd-0202").count(), 1);
+    let (remote, other) = text.split_once("unsupported").unwrap();
+    for field in [
+        "Test input",
+        "USB",
+        "Keyboard (live grab target)",
+        "hidraw999991",
+        "Remote reports",
+        "event999992  evdev · Unknown",
+        "read=unavailable",
+    ] {
+        assert!(remote.contains(field), "{field}: {text}");
+    }
+    assert!(other.contains("event999993"));
+    assert!(!other.contains("Remote reports"));
+    fs::write(tree.0.join("hid/report_descriptor"), [1]).unwrap();
+    let text = devices::discovery(&tree.scan(), &tree.0);
+    assert!(!text.contains("Keyboard (live grab target)"));
+    assert!(text.contains("hidraw999991  hidraw · Unknown"));
+}
+
+#[test]
+fn commands_are_read_only_until_selection_and_keep_preferences_across_restarts() {
+    let tree = Tree::new();
+    let path = tree.0.join("config.toml");
+    let cfg = Config::parse(
+        &DEFAULT
+            .replace("wheel_reversal_ms = 10", "wheel_reversal_ms = 23")
+            .replace("dial_reversal_ms = 10", "dial_reversal_ms = 18"),
+    )
+    .unwrap();
+    assert!(cfg.devices.is_none());
+    cfg.save(&path).unwrap();
+    let before = fs::read(&path).unwrap();
+    managed_remote(&tree, "hid", "event3", "hidraw7", "unit");
+    let key = devices::id(&tree.scan().devices[0]).unwrap();
+    let command =
+        |args: &[&str]| devices::command_at(&Config::load(&path).unwrap(), args, &path, &tree.0);
+    assert!(command(&[]).unwrap().0.contains("disabled"));
+    assert!(command(&["inspect", &key]).unwrap().0.contains("connected"));
+    assert_eq!(fs::read(&path).unwrap(), before);
+    command(&["enable", &key]).unwrap();
+    let mut saved = Config::load(&path).unwrap();
+    assert!(saved.devices.as_ref().unwrap()[0].enabled);
+    saved.devices.as_mut().unwrap()[0].reversal_ms = Some(27);
+    saved.save(&path).unwrap();
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("event3") && !text.contains("hidraw7"));
+    command(&["disable", &key]).unwrap();
+    command(&["enable", &key]).unwrap();
+    fs::remove_dir_all(tree.0.join("class/input/event3")).unwrap();
+    let info = command(&["inspect", &key]).unwrap().0;
+    assert!(
+        info.contains("disconnected")
+            && info.contains("enabled")
+            && info.contains("reversal_ms=27")
+    );
+    command(&["disable", &key]).unwrap();
+    let saved = Config::load(&path).unwrap();
+    let entry = &saved.devices.as_ref().unwrap()[0];
+    assert!(!entry.enabled);
+    assert_eq!(entry.configuration(&saved).profiles[0].dial_reversal_ms, 27);
+    assert_eq!(saved.profiles[0].dial_reversal_ms, 18);
+    assert_eq!(saved.wheel_reversal_ms, 23);
+    command(&["forget", &key]).unwrap();
+    let mut after = Config::load(&path).unwrap();
+    assert!(after.devices.take().unwrap().is_empty());
+    assert!(after == cfg);
+}
+
+#[test]
+fn invalid_preferences_and_failed_atomic_writes_preserve_previous_file() {
+    let tree = Tree::new();
+    let path = tree.0.join("config.toml");
+    managed_remote(&tree, "hid", "event3", "hidraw7", "unit");
+    let snapshot = tree.scan();
+    let id = devices::id(&snapshot.devices[0]).unwrap();
+    let cfg = devices::edit(&Config::initial().unwrap(), &snapshot, "enable", &id).unwrap();
+    cfg.create(&path).unwrap();
+    let before = fs::read(&path).unwrap();
+    assert!(Config::initial().unwrap().create(&path).is_err());
+    for bad in [
+        "event3",
+        "hidraw1",
+        "0003-28bd-0202-p31",
+        "0003-28bd-0202-s00",
+        "0003-28bd-0202-szz",
+    ] {
+        let mut next = cfg.clone();
+        next.devices.as_mut().unwrap()[0].id = bad.into();
+        assert!(next.save(&path).is_err());
+    }
+    let mut next = cfg.clone();
+    let entries = next.devices.as_mut().unwrap();
+    entries.push(entries[0].clone());
+    assert!(next.save(&path).is_err());
+    let mut next = cfg.clone();
+    next.devices.as_mut().unwrap()[0].profile = "missing".into();
+    assert!(next.save(&path).is_err());
+    fs::write(
+        path.with_extension(format!("tmp-{}", std::process::id())),
+        "busy",
+    )
+    .unwrap();
+    assert!(Config::initial().unwrap().save(&path).is_err());
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert!(Config::load(&path).unwrap() == cfg);
+}
+
+#[test]
+fn managed_reconnect_follows_identity_not_event_or_model_and_pauses_duplicates() {
+    let tree = Tree::new();
+    let dir = managed_remote(&tree, "a", "event1", "hidraw5", "first");
+    let scan = tree.scan();
+    let id = devices::id(&scan.devices[0]).unwrap();
+    let cfg = devices::edit(&Config::initial().unwrap(), &scan, "enable", &id).unwrap();
+    let mut fleet = Fleet::new();
+    let open = |d: &afsun::hardware::inventory::Device| Ok(d.interfaces[0].node.clone());
+    fleet.reconcile(&cfg, &scan, open);
+    let events = fleet
+        .active
+        .get_mut(&id)
+        .unwrap()
+        .engine
+        .press("K5", 1)
+        .unwrap();
+    assert_eq!(
+        fleet.owners.merge(&id, events),
+        [Event::Key(KeyCode::KEY_LEFTCTRL, true)]
+    );
+    assert_eq!(
+        fleet.reconcile(&cfg, &Inventory::default(), open),
+        [Event::Key(KeyCode::KEY_LEFTCTRL, false)]
+    );
+    fs::rename(
+        tree.0.join("class/input/event1"),
+        tree.0.join("class/input/event88"),
+    )
+    .unwrap();
+    fs::write(dir.join("uniq"), "second").unwrap();
+    fleet.reconcile(&cfg, &tree.scan(), |_| panic!("replacement opened"));
+    assert!(fleet.active.is_empty());
+    fs::write(dir.join("uniq"), "first").unwrap();
+    fleet.reconcile(&cfg, &tree.scan(), open);
+    assert!(fleet.active[&id].source.ends_with("event88"));
+    managed_remote(&tree, "b", "event2", "hidraw6", "first");
+    let duplicate = tree.scan();
+    fleet.reconcile(&cfg, &duplicate, |_| panic!("ambiguous open"));
+    assert!(fleet.active.is_empty());
+    assert!(fleet.waiting[&id].contains("ambiguous"));
+    assert!(devices::edit(&cfg, &duplicate, "enable", &id).is_err());
+}
+
+#[test]
+fn unreliable_identities_never_open_and_permission_errors_are_per_device() {
+    let tree = Tree::new();
+    let dir = managed_remote(&tree, "a", "event1", "hidraw5", "");
+    fs::write(dir.join("phys"), "usb-1/input0").unwrap();
+    let cfg = Config::initial().unwrap();
+    for serial in ["", "000000", "unknown"] {
+        fs::write(dir.join("uniq"), serial).unwrap();
+        let snapshot = tree.scan();
+        let id = devices::id(&snapshot.devices[0]).unwrap_or_default();
+        assert!(devices::edit(&cfg, &snapshot, "enable", &id).is_err());
+    }
+    fs::write(dir.join("uniq"), "first").unwrap();
+    managed_remote(&tree, "b", "event2", "hidraw6", "second");
+    let snapshot = tree.scan();
+    let key = devices::id(&snapshot.devices[0]).unwrap();
+    let cfg = devices::edit(&cfg, &snapshot, "enable", &key).unwrap();
+    let mut fleet = Fleet::<()>::new();
+    fleet.reconcile(&cfg, &snapshot, |d| {
+        assert_eq!(devices::id(d).unwrap(), key);
+        Err(io::ErrorKind::PermissionDenied.into())
+    });
+    assert!(fleet.waiting[&key].to_lowercase().contains("permission"));
+    assert!(fleet.active.is_empty());
+}
+
+#[test]
+fn device_disable_and_reconfigure_do_not_release_another_owners_outputs() {
+    let tree = Tree::new();
+    managed_remote(&tree, "a", "event1", "hidraw5", "first");
+    managed_remote(&tree, "b", "event2", "hidraw6", "second");
+    let snapshot = tree.scan();
+    let a = devices::id(&snapshot.devices[0]).unwrap();
+    let b = devices::id(&snapshot.devices[1]).unwrap();
+    let mut cfg = Config::initial().unwrap();
+    cfg.profiles[0].groups[0]
+        .buttons
+        .insert("K4".into(), "Mouse.LeftClick".into());
+    let mut cfg = devices::edit(&cfg, &snapshot, "enable", &a).unwrap();
+    let mut fleet = Fleet::new();
+    fleet.reconcile(&cfg, &snapshot, |_| Ok(1));
+    let hold = |fleet: &mut Fleet<i32>, id: &str, key: &str| {
+        let events = fleet
+            .active
+            .get_mut(id)
+            .unwrap()
+            .engine
+            .press(key, 0)
+            .unwrap();
+        fleet.owners.merge(id, events)
+    };
+    assert_eq!(
+        hold(&mut fleet, &a, "K5"),
+        [Event::Key(KeyCode::KEY_LEFTCTRL, true)]
+    );
+    cfg = devices::edit(&cfg, &snapshot, "enable", &b).unwrap();
+    assert!(fleet.configure(&cfg).is_empty());
+    fleet.reconcile(&cfg, &snapshot, |_| Ok(2));
+    assert_eq!(fleet.active[&a].source, 1);
+    assert!(hold(&mut fleet, &b, "K5").is_empty());
+    assert_eq!(
+        hold(&mut fleet, &a, "K4"),
+        [Event::Key(KeyCode::BTN_LEFT, true)]
+    );
+    cfg = devices::edit(&cfg, &snapshot, "disable", &a).unwrap();
+    assert_eq!(
+        fleet.configure(&cfg),
+        [Event::Key(KeyCode::BTN_LEFT, false)]
+    );
+    assert_eq!(fleet.active[&b].source, 2);
+    cfg.devices.as_mut().unwrap()[1].reversal_ms = Some(15);
+    assert!(fleet.configure(&cfg).is_empty());
+    assert_eq!(fleet.stop(), [Event::Key(KeyCode::KEY_LEFTCTRL, false)]);
+}
+
+#[test]
+fn separate_profiles_and_windows_survive_unrelated_profile_edits() {
+    let tree = Tree::new();
+    managed_remote(&tree, "a", "event1", "hidraw5", "first");
+    managed_remote(&tree, "b", "event2", "hidraw6", "second");
+    let snapshot = tree.scan();
+    let a = devices::id(&snapshot.devices[0]).unwrap();
+    let b = devices::id(&snapshot.devices[1]).unwrap();
+    let cfg = devices::edit(&Config::initial().unwrap(), &snapshot, "enable", &a).unwrap();
+    let mut cfg = devices::edit(&cfg, &snapshot, "enable", &b).unwrap();
+    let mut work = cfg.profiles[0].clone();
+    work.name = "work".into();
+    cfg.profiles.push(work);
+    let prefs = cfg.devices.as_mut().unwrap();
+    prefs[1].profile = "work".into();
+    prefs[1].reversal_ms = Some(20);
+    cfg.validate().unwrap();
+    let mut fleet = Fleet::new();
+    fleet.reconcile(&cfg, &snapshot, |_| Ok(41));
+    let source_a = fleet.active[&a].source;
+    for (id, accepted) in [(&a, true), (&b, false)] {
+        let engine = &mut fleet.active.get_mut(id).unwrap().engine;
+        assert!(engine.activate("+", 1).unwrap().is_some());
+        assert_eq!(engine.activate("-", 15001).unwrap().is_some(), accepted);
+    }
+    let engine = &mut fleet.active.get_mut(&b).unwrap().engine;
+    engine.select("group", "navigation").unwrap();
+    let events = engine.press("K1", 16000).unwrap();
+    assert_eq!(
+        fleet.owners.merge(&b, events),
+        [Event::Key(KeyCode::KEY_HOME, true)]
+    );
+    cfg.profiles[0].groups[0]
+        .buttons
+        .insert("K1".into(), "Enter".into());
+    assert!(fleet.configure(&cfg).is_empty());
+    assert_eq!(fleet.active[&a].source, source_a);
+    assert_eq!(
+        fleet.active[&a].engine.cfg.profiles[0].groups[0].buttons["K1"],
+        "Enter"
+    );
+    assert_eq!(
+        fleet.active[&b].engine.cfg.profiles[1].groups[0].buttons["K1"],
+        "F13"
+    );
+    assert!(
+        fleet.active[&b]
+            .engine
+            .status()
+            .contains("profile=work group=navigation")
+    );
+    assert_eq!(fleet.stop(), [Event::Key(KeyCode::KEY_HOME, false)]);
+}
+
+#[test]
+fn device_binding_overrides_are_independent_and_unbind_restores_profile() {
+    let tree = Tree::new();
+    managed_remote(&tree, "a", "event1", "hidraw5", "first");
+    managed_remote(&tree, "b", "event2", "hidraw6", "second");
+    let snapshot = tree.scan();
+    let a = devices::id(&snapshot.devices[0]).unwrap();
+    let b = devices::id(&snapshot.devices[1]).unwrap();
+    let cfg = devices::edit(&Config::initial().unwrap(), &snapshot, "enable", &a).unwrap();
+    let mut cfg = devices::edit(&cfg, &snapshot, "enable", &b).unwrap();
+    let entry = cfg
+        .devices
+        .as_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|d| d.id == a)
+        .unwrap();
+    entry.bindings.insert("K1".into(), "KEY_B".into());
+    cfg.validate().unwrap();
+
+    let mut fleet = Fleet::new();
+    fleet.reconcile(&cfg, &snapshot, |_| Ok(()));
+    let events = fleet
+        .active
+        .get_mut(&a)
+        .unwrap()
+        .engine
+        .press("K1", 1)
+        .unwrap();
+    assert_eq!(
+        fleet.owners.merge(&a, events),
+        [Event::Key(KeyCode::KEY_B, true)]
+    );
+    let events = fleet
+        .active
+        .get_mut(&b)
+        .unwrap()
+        .engine
+        .press("K1", 1)
+        .unwrap();
+    assert_eq!(
+        fleet.owners.merge(&b, events),
+        [Event::Key(KeyCode::KEY_F13, true)]
+    );
+    let events = fleet.active.get_mut(&b).unwrap().engine.up("K1");
+    assert_eq!(
+        fleet.owners.merge(&b, events),
+        [Event::Key(KeyCode::KEY_F13, false)]
+    );
+
+    let updated = devices::target_binding_edit(&cfg, &a, "K1", Some("KEY_C")).unwrap();
+    assert!(fleet.configure(&updated).is_empty());
+    let events = fleet.active.get_mut(&a).unwrap().engine.up("K1");
+    assert_eq!(
+        fleet.owners.merge(&a, events),
+        [Event::Key(KeyCode::KEY_B, false)]
+    );
+    let mut cfg = updated;
+    cfg.profiles[0].groups[0]
+        .buttons
+        .insert("K1".into(), "Enter".into());
+    assert!(fleet.configure(&cfg).is_empty());
+    let events = fleet
+        .active
+        .get_mut(&a)
+        .unwrap()
+        .engine
+        .press("K1", 2)
+        .unwrap();
+    assert_eq!(
+        fleet.owners.merge(&a, events),
+        [Event::Key(KeyCode::KEY_C, true)]
+    );
+    let events = fleet.active.get_mut(&a).unwrap().engine.up("K1");
+    assert_eq!(
+        fleet.owners.merge(&a, events),
+        [Event::Key(KeyCode::KEY_C, false)]
+    );
+    let events = fleet
+        .active
+        .get_mut(&b)
+        .unwrap()
+        .engine
+        .press("K1", 2)
+        .unwrap();
+    assert_eq!(
+        fleet.owners.merge(&b, events),
+        [Event::Key(KeyCode::KEY_ENTER, true)]
+    );
+    let events = fleet.active.get_mut(&b).unwrap().engine.up("K1");
+    assert_eq!(
+        fleet.owners.merge(&b, events),
+        [Event::Key(KeyCode::KEY_ENTER, false)]
+    );
+
+    let cfg = devices::target_binding_edit(&cfg, &a, "K1", Some("disabled")).unwrap();
+    assert!(fleet.configure(&cfg).is_empty());
+    let events = fleet.active.get_mut(&a).unwrap().engine.up("K1");
+    assert!(fleet.owners.merge(&a, events).is_empty());
+    assert!(
+        fleet
+            .active
+            .get_mut(&a)
+            .unwrap()
+            .engine
+            .press("K1", 2)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(fleet.active.get_mut(&a).unwrap().engine.up("K1").is_empty());
+    let cfg = devices::target_binding_edit(&cfg, &a, "K1", None).unwrap();
+    assert!(fleet.configure(&cfg).is_empty());
+    let events = fleet
+        .active
+        .get_mut(&a)
+        .unwrap()
+        .engine
+        .press("K1", 3)
+        .unwrap();
+    assert_eq!(
+        fleet.owners.merge(&a, events),
+        [Event::Key(KeyCode::KEY_ENTER, true)]
+    );
+    assert_eq!(
+        fleet.active[&b].engine.cfg.profiles[0].groups[0].buttons["K1"],
+        "Enter"
+    );
+}
+
+#[test]
+fn wheel_click_output_respects_shared_mouse_button_ownership() {
+    use afsun::engine::Event;
+    use evdev::KeyCode;
+
+    let mut owners = Fleet::<()>::new().owners;
+    assert_eq!(
+        owners.merge("device-a", vec![Event::Key(KeyCode::BTN_LEFT, true)]),
+        [Event::Key(KeyCode::BTN_LEFT, true)]
+    );
+
+    // A wheel click from another managed device cannot steal or prematurely
+    // release BTN_LEFT while device A still owns a physical hold.
+    assert_eq!(
+        owners.merge(
+            "device-b",
+            vec![
+                Event::Key(KeyCode::BTN_LEFT, true),
+                Event::FrameEnd,
+                Event::Key(KeyCode::BTN_LEFT, false),
+                Event::FrameEnd,
+            ]
+        ),
+        [Event::FrameEnd, Event::FrameEnd]
+    );
+    assert_eq!(
+        owners.merge("device-c", vec![Event::Key(KeyCode::BTN_RIGHT, true)]),
+        [Event::Key(KeyCode::BTN_RIGHT, true)]
+    );
+    assert_eq!(
+        owners.merge("device-a", vec![Event::Key(KeyCode::BTN_LEFT, false)]),
+        [Event::Key(KeyCode::BTN_LEFT, false)]
+    );
+}
+
+#[test]
+fn managed_device_repeat_is_scoped_to_its_saved_device_override() {
+    let tree = Tree::new();
+    managed_remote(&tree, "a", "event1", "hidraw5", "first");
+    managed_remote(&tree, "b", "event2", "hidraw6", "second");
+    let snapshot = tree.scan();
+    let mut ids = snapshot
+        .devices
+        .iter()
+        .map(|device| devices::id(device).unwrap())
+        .collect::<Vec<_>>();
+    ids.sort();
+    let mut cfg = Config::initial().unwrap();
+    cfg.profiles[0].groups[0]
+        .buttons
+        .insert("K1".into(), "Mouse.ScrollUp".into());
+    for id in &ids {
+        cfg = devices::edit(&cfg, &snapshot, "enable", id).unwrap();
+    }
+    let path =
+        std::env::temp_dir().join(format!("afsun-repeat-command-{}.toml", std::process::id()));
+    let _ = fs::remove_file(&path);
+    cfg.create(&path).unwrap();
+    let (_, updated) = devices::command_at(
+        &cfg,
+        &["repeat", ids[0].as_str(), "K1", "300", "100"],
+        &path,
+        &tree.0,
+    )
+    .unwrap();
+    fs::remove_file(path).unwrap();
+    let cfg = updated.unwrap();
+    cfg.validate().unwrap();
+
+    let serialized = toml::to_string(&cfg).unwrap();
+    let reloaded = Config::parse(&serialized).unwrap();
+    assert_eq!(
+        reloaded
+            .devices
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|device| device.id == ids[0])
+            .unwrap()
+            .repeat["K1"]
+            .repeat_interval_ms,
+        100
+    );
+
+    let mut fleet = Fleet::new();
+    fleet.reconcile(&cfg, &snapshot, |_| Ok("mock session"));
+    for id in &ids {
+        let engine = &mut fleet.active.get_mut(id).unwrap().engine;
+        assert_eq!(engine.press("K1", 0).unwrap(), [Event::Scroll(0, 1)]);
+    }
+    assert_eq!(fleet.advance_time(299_999).unwrap(), []);
+    assert_eq!(fleet.advance_time(300_000).unwrap(), [Event::Scroll(0, 1)]);
+    assert_eq!(fleet.advance_time(400_000).unwrap(), [Event::Scroll(0, 1)]);
+    for id in &ids {
+        fleet.active.get_mut(id).unwrap().engine.up("K1");
+    }
+    assert!(fleet.advance_time(500_000).unwrap().is_empty());
+}
+
+#[test]
+fn device_repeat_disable_and_inherit_override_shared_profile_policy() {
+    let tree = Tree::new();
+    managed_remote(&tree, "a", "event1", "hidraw5", "first");
+    let snapshot = tree.scan();
+    let id = devices::id(&snapshot.devices[0]).unwrap();
+    let mut cfg = devices::edit(&Config::initial().unwrap(), &snapshot, "enable", &id).unwrap();
+    cfg.profiles[0].groups[0]
+        .buttons
+        .insert("K1".into(), "Mouse.ScrollUp".into());
+    cfg.profiles[0].groups[0]
+        .repeat
+        .insert("K1".into(), afsun::config::RepeatPolicy::enabled(300, 100));
+    let inherited = cfg.devices.as_ref().unwrap()[0].configuration(&cfg);
+    assert!(inherited.profiles[0].groups[0].repeat["K1"].repeat_enabled);
+
+    let disabled = devices::target_repeat_edit(
+        &cfg,
+        &id,
+        "K1",
+        Some(afsun::config::RepeatPolicy {
+            repeat_enabled: false,
+            repeat_delay_ms: 300,
+            repeat_interval_ms: 100,
+        }),
+    )
+    .unwrap();
+    let effective = disabled.devices.as_ref().unwrap()[0].configuration(&disabled);
+    assert!(!effective.profiles[0].groups[0].repeat["K1"].repeat_enabled);
+
+    let inherited = devices::target_repeat_edit(&disabled, &id, "K1", None).unwrap();
+    let effective = inherited.devices.as_ref().unwrap()[0].configuration(&inherited);
+    assert!(effective.profiles[0].groups[0].repeat["K1"].repeat_enabled);
+}
+
+#[test]
+fn binding_and_repeat_policy_are_committed_together_and_match_wizard_operation() {
+    let tree = Tree::new();
+    managed_remote(&tree, "a", "event1", "hidraw5", "first");
+    managed_remote(&tree, "b", "event2", "hidraw6", "second");
+    let snapshot = tree.scan();
+    let id = devices::id(&snapshot.devices[0]).unwrap();
+    let other_id = devices::id(&snapshot.devices[1]).unwrap();
+    let mut cfg = devices::edit(&Config::initial().unwrap(), &snapshot, "enable", &id).unwrap();
+    cfg = devices::edit(&cfg, &snapshot, "enable", &other_id).unwrap();
+    cfg.profiles[0].groups[0]
+        .buttons
+        .insert("K1".into(), "Mouse.ScrollUp".into());
+
+    let mut fleet = Fleet::new();
+    let mut opened = 0;
+    fleet.reconcile(&cfg, &snapshot, |_| {
+        opened += 1;
+        Ok(opened)
+    });
+    let source_before = fleet.active[&id].source;
+    let unrelated_source_before = fleet.active[&other_id].source;
+
+    let expected = devices::target_binding_repeat_edit(
+        &cfg,
+        &id,
+        "K1",
+        "Mouse.ScrollUp",
+        Some(Some(afsun::config::RepeatPolicy::enabled(300, 100))),
+    )
+    .unwrap();
+    let path =
+        std::env::temp_dir().join(format!("afsun-wizard-repeat-{}.toml", std::process::id()));
+    cfg.save(&path).unwrap();
+    let (_, cli_update) = devices::command_at(
+        &cfg,
+        &[
+            "bind",
+            &id,
+            "K1",
+            "Mouse.ScrollUp",
+            "repeat",
+            "enable",
+            "300",
+            "100",
+        ],
+        &path,
+        Path::new("/sys"),
+    )
+    .unwrap();
+    assert_eq!(
+        toml::to_string(&cli_update.unwrap()).unwrap(),
+        toml::to_string(&expected).unwrap()
+    );
+    let effective = expected.devices.as_ref().unwrap()[0].configuration(&expected);
+    assert_eq!(
+        effective.profiles[0].groups[0].buttons["K1"],
+        "Mouse.ScrollUp"
+    );
+    assert_eq!(
+        effective.profiles[0].groups[0].repeat["K1"],
+        afsun::config::RepeatPolicy::enabled(300, 100)
+    );
+
+    assert!(fleet.configure(&expected).is_empty());
+    assert_eq!(
+        opened, 2,
+        "configuration must not reopen an existing device session"
+    );
+    assert_eq!(fleet.active[&id].source, source_before);
+    assert_eq!(fleet.active[&other_id].source, unrelated_source_before);
+    assert_eq!(
+        fleet
+            .active
+            .get_mut(&id)
+            .unwrap()
+            .engine
+            .press("K1", 0)
+            .unwrap(),
+        [afsun::engine::Event::Scroll(0, 1)]
+    );
+    assert_eq!(
+        fleet
+            .active
+            .get_mut(&other_id)
+            .unwrap()
+            .engine
+            .press("K1", 0)
+            .unwrap(),
+        [afsun::engine::Event::Scroll(0, 1)]
+    );
+    assert_eq!(fleet.advance_time(299_999).unwrap(), []);
+    assert_eq!(
+        fleet.advance_time(300_000).unwrap(),
+        [afsun::engine::Event::Scroll(0, 1)]
+    );
+    assert_eq!(
+        fleet.advance_time(400_000).unwrap(),
+        [afsun::engine::Event::Scroll(0, 1)]
+    );
+
+    let before_invalid = fs::read(&path).unwrap();
+    assert!(
+        devices::command_at(
+            &cfg,
+            &[
+                "bind",
+                &id,
+                "K1",
+                "profile.next",
+                "repeat",
+                "enable",
+                "300",
+                "100"
+            ],
+            &path,
+            Path::new("/sys"),
+        )
+        .is_err()
+    );
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        before_invalid,
+        "failed combined validation must not persist a partial binding"
+    );
+
+    let inherited =
+        devices::target_binding_repeat_edit(&expected, &id, "K1", "inherit", Some(None)).unwrap();
+    assert!(
+        !inherited.devices.as_ref().unwrap()[0]
+            .repeat
+            .contains_key("K1")
+    );
+    let disabled = devices::target_binding_repeat_edit(
+        &inherited,
+        &id,
+        "K1",
+        "Mouse.ScrollUp",
+        Some(Some(afsun::config::RepeatPolicy {
+            repeat_enabled: false,
+            repeat_delay_ms: 300,
+            repeat_interval_ms: 100,
+        })),
+    )
+    .unwrap();
+    assert!(
+        !disabled.devices.as_ref().unwrap()[0]
+            .configuration(&disabled)
+            .profiles[0]
+            .groups[0]
+            .repeat["K1"]
+            .repeat_enabled
+    );
+    let _ = fs::remove_file(path);
+}
+
+#[test]
+fn device_cycles_are_independent_editable_persistent_and_inherit_profile_definitions() {
+    let tree = Tree::new();
+    managed_remote(&tree, "cycle-a", "event1", "hidraw5", "first");
+    managed_remote(&tree, "cycle-b", "event2", "hidraw6", "second");
+    let snapshot = tree.scan();
+    let ids = snapshot
+        .devices
+        .iter()
+        .map(|device| devices::id(device).unwrap())
+        .collect::<Vec<_>>();
+    let mut cfg = Config::initial().unwrap();
+    for id in &ids {
+        cfg = devices::edit(&cfg, &snapshot, "enable", id).unwrap();
+    }
+    let control = "K1";
+    let profile = cfg.active_profile.clone();
+    let group = cfg.profiles[0].group.clone();
+    let (shared, _) =
+        devices::profile_cycle_edit(&cfg, &profile, &group, control, &["add", "KEY_A"]).unwrap();
+    let shared = devices::profile_cycle_edit(&shared, &profile, &group, control, &["add", "KEY_B"])
+        .unwrap()
+        .0;
+    assert_eq!(
+        shared.profiles[0].groups[0].cycles[control],
+        ["F13", "KEY_A", "KEY_B"]
+    );
+
+    let (device_override, _) =
+        devices::target_cycle_edit(&shared, &ids[0], control, &["add", "KEY_C"]).unwrap();
+    assert_eq!(
+        device_override.devices.as_ref().unwrap()[0].cycles[control],
+        ["F13", "KEY_A", "KEY_B", "KEY_C"]
+    );
+    assert_eq!(
+        device_override.devices.as_ref().unwrap()[1]
+            .cycles
+            .get(control),
+        None
+    );
+    let effective_a = device_override.devices.as_ref().unwrap()[0].configuration(&device_override);
+    let effective_b = device_override.devices.as_ref().unwrap()[1].configuration(&device_override);
+    assert_eq!(effective_a.profiles[0].groups[0].cycles[control].len(), 4);
+    assert_eq!(effective_b.profiles[0].groups[0].cycles[control].len(), 3);
+    let mut engine_a = afsun::engine::Engine::new(effective_a);
+    let mut engine_b = afsun::engine::Engine::new(effective_b);
+    assert_eq!(
+        engine_a.press(control, 0).unwrap(),
+        [afsun::engine::Event::Key(evdev::KeyCode::KEY_F13, true)]
+    );
+    engine_a.up(control);
+    assert_eq!(
+        engine_a.press(control, 1).unwrap(),
+        [afsun::engine::Event::Key(evdev::KeyCode::KEY_A, true)]
+    );
+    assert_eq!(
+        engine_b.press(control, 2).unwrap(),
+        [afsun::engine::Event::Key(evdev::KeyCode::KEY_F13, true)]
+    );
+
+    let path = std::env::temp_dir().join(format!("afsun-cycle-{}.toml", std::process::id()));
+    device_override.save(&path).unwrap();
+    let serialized = Config::load(&path).unwrap();
+    let (moved, _) =
+        devices::target_cycle_edit(&serialized, &ids[0], control, &["move", "4", "2"]).unwrap();
+    assert_eq!(
+        moved.devices.as_ref().unwrap()[0].cycles[control],
+        ["F13", "KEY_C", "KEY_A", "KEY_B"]
+    );
+    let (_, command_update) = devices::command_at(
+        &serialized,
+        &[
+            "cycle", &ids[0], control, "replace", "F13", "KEY_C", "KEY_A", "KEY_B",
+        ],
+        &path,
+        &tree.0,
+    )
+    .unwrap();
+    assert_eq!(
+        toml::to_string(&command_update.unwrap()).unwrap(),
+        toml::to_string(&moved).unwrap()
+    );
+    let collapsed = devices::target_cycle_edit(&moved, &ids[0], control, &["remove", "4"])
+        .unwrap()
+        .0;
+    let collapsed = devices::target_cycle_edit(&collapsed, &ids[0], control, &["remove", "3"])
+        .unwrap()
+        .0;
+    let before_invalid_remove = toml::to_string(&collapsed).unwrap();
+    let error = match devices::target_cycle_edit(&collapsed, &ids[0], control, &["remove", "2"]) {
+        Ok(_) => panic!("a one-action cycle must not be persisted"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("fewer than two cycle actions"));
+    assert_eq!(toml::to_string(&collapsed).unwrap(), before_invalid_remove);
+    let disabled = devices::target_cycle_edit(&shared, &ids[0], control, &["disable"])
+        .unwrap()
+        .0;
+    let disabled_entry = &disabled.devices.as_ref().unwrap()[0];
+    assert!(!disabled_entry.cycles.contains_key(control));
+    assert!(disabled_entry.disabled_cycles.contains(control));
+    let disabled_round_trip: Config = toml::from_str(&toml::to_string(&disabled).unwrap()).unwrap();
+    assert!(
+        disabled_round_trip.devices.as_ref().unwrap()[0]
+            .disabled_cycles
+            .contains(control)
+    );
+    let effective_disabled = disabled_entry.configuration(&disabled);
+    assert!(
+        !effective_disabled.profiles[0].groups[0]
+            .cycles
+            .contains_key(control)
+    );
+    assert_eq!(
+        effective_disabled.profiles[0].groups[0].buttons[control],
+        "F13"
+    );
+    let inherited_again = devices::target_cycle_edit(&disabled, &ids[0], control, &["inherit"])
+        .unwrap()
+        .0;
+    let inherited_entry = &inherited_again.devices.as_ref().unwrap()[0];
+    assert!(!inherited_entry.disabled_cycles.contains(control));
+    assert_eq!(
+        inherited_entry.configuration(&inherited_again).profiles[0].groups[0].cycles[control].len(),
+        3
+    );
+    let inherited = devices::target_cycle_edit(&moved, &ids[0], control, &["inherit"])
+        .unwrap()
+        .0;
+    assert!(
+        !inherited.devices.as_ref().unwrap()[0]
+            .cycles
+            .contains_key(control)
+    );
+    assert_eq!(
+        inherited.devices.as_ref().unwrap()[0]
+            .configuration(&inherited)
+            .profiles[0]
+            .groups[0]
+            .cycles[control]
+            .len(),
+        3
+    );
+    let _ = fs::remove_file(path);
+}
+
+#[test]
+fn cycles_reject_hold_to_repeat_and_invalid_action_lists() {
+    let mut cfg = Config::parse(afsun::config::DEFAULT).unwrap();
+    cfg.profiles[0].groups[0]
+        .buttons
+        .insert("K1".into(), "KEY_A".into());
+    cfg.profiles[0].groups[0]
+        .repeat
+        .insert("K1".into(), afsun::config::RepeatPolicy::enabled(300, 100));
+    cfg.validate().unwrap();
+    cfg.profiles[0].groups[0]
+        .cycles
+        .insert("K1".into(), vec!["KEY_A".into(), "KEY_B".into()]);
+    assert!(
+        cfg.validate()
+            .unwrap_err()
+            .to_string()
+            .contains("cannot combine")
+    );
+    assert!(afsun::config::validate_cycle(&["KEY_A".into()]).is_err());
+    assert!(afsun::config::validate_cycle(&["KEY_A".into(), "not-an-action".into()]).is_err());
+}
+
+#[test]
+fn cycle_repeat_modes_inherit_override_and_persist_per_device() {
+    let tree = Tree::new();
+    managed_remote(
+        &tree,
+        "cycle-repeat-a",
+        "event1",
+        "hidraw1",
+        "serial-cycle-a",
+    );
+    managed_remote(
+        &tree,
+        "cycle-repeat-b",
+        "event2",
+        "hidraw2",
+        "serial-cycle-b",
+    );
+    let inventory = tree.scan();
+    let device_id = devices::id(&inventory.devices[0]).unwrap();
+    let other_id = devices::id(&inventory.devices[1]).unwrap();
+    let mut cfg = Config::initial().unwrap();
+    cfg = devices::edit(&cfg, &inventory, "enable", &device_id).unwrap();
+    cfg = devices::edit(&cfg, &inventory, "enable", &other_id).unwrap();
+    let group = &mut cfg.profiles[0].groups[0];
+    group
+        .cycles
+        .insert("K1".into(), vec!["KEY_A".into(), "KEY_B".into()]);
+    group.cycle_repeat.insert(
+        "K1".into(),
+        afsun::config::CycleRepeatPolicy::cycle(450, 125),
+    );
+    cfg.validate().unwrap();
+    let inherited = cfg.devices.as_ref().unwrap()[0].configuration(&cfg);
+    assert_eq!(
+        inherited.profiles[0].groups[0].cycle_repeat["K1"].mode,
+        afsun::config::CycleRepeatMode::Cycle
+    );
+    let other_effective = cfg.devices.as_ref().unwrap()[1].configuration(&cfg);
+    assert_eq!(
+        other_effective.profiles[0].groups[0].cycle_repeat["K1"].mode,
+        afsun::config::CycleRepeatMode::Cycle
+    );
+
+    let overridden = devices::target_cycle_repeat_edit(
+        &cfg,
+        &device_id,
+        "K1",
+        Some(afsun::config::CycleRepeatPolicy {
+            mode: afsun::config::CycleRepeatMode::None,
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    let path = std::env::temp_dir().join(format!("afsun-cycle-repeat-{}.toml", std::process::id()));
+    overridden.save(&path).unwrap();
+    let reloaded = Config::load(&path).unwrap();
+    let effective = reloaded.devices.as_ref().unwrap()[0].configuration(&reloaded);
+    assert_eq!(
+        effective.profiles[0].groups[0].cycle_repeat["K1"].mode,
+        afsun::config::CycleRepeatMode::None
+    );
+    assert_eq!(
+        reloaded.devices.as_ref().unwrap()[1]
+            .configuration(&reloaded)
+            .profiles[0]
+            .groups[0]
+            .cycle_repeat["K1"]
+            .mode,
+        afsun::config::CycleRepeatMode::Cycle
+    );
+    let inherited_again =
+        devices::target_cycle_repeat_edit(&reloaded, &device_id, "K1", None).unwrap();
+    assert_eq!(
+        inherited_again.devices.as_ref().unwrap()[0]
+            .configuration(&inherited_again)
+            .profiles[0]
+            .groups[0]
+            .cycle_repeat["K1"]
+            .mode,
+        afsun::config::CycleRepeatMode::Cycle
+    );
+    let (_, wizard_update) = devices::command_at(
+        &inherited_again,
+        &[
+            "cycle-config",
+            &device_id,
+            "K1",
+            "cycle",
+            "500",
+            "90",
+            "replace",
+            "KEY_C",
+            "KEY_D",
+        ],
+        &path,
+        &tree.0,
+    )
+    .unwrap();
+    let wizard_update = wizard_update.unwrap();
+    let entry = &wizard_update.devices.as_ref().unwrap()[0];
+    assert_eq!(entry.cycles["K1"], ["KEY_C", "KEY_D"]);
+    assert_eq!(entry.cycle_repeat["K1"].repeat_delay_ms, 500);
+    assert_eq!(entry.cycle_repeat["K1"].repeat_interval_ms, 90);
+    let (_, command_config) = devices::command_at(
+        &wizard_update,
+        &["cycle-repeat", &device_id, "K1", "none"],
+        &path,
+        &tree.0,
+    )
+    .unwrap();
+    let command_config = command_config.unwrap();
+    assert_eq!(
+        command_config.devices.as_ref().unwrap()[0].cycle_repeat["K1"].mode,
+        afsun::config::CycleRepeatMode::None
+    );
+    let (_, default_cycle) = devices::command_at(
+        &command_config,
+        &["cycle-repeat", &device_id, "K1", "cycle"],
+        &path,
+        &tree.0,
+    )
+    .unwrap();
+    let default_cycle = default_cycle.unwrap();
+    let policy = default_cycle.devices.as_ref().unwrap()[0].cycle_repeat["K1"];
+    assert_eq!(policy.mode, afsun::config::CycleRepeatMode::Cycle);
+    assert_eq!(
+        (policy.repeat_delay_ms, policy.repeat_interval_ms),
+        (300, 100)
+    );
+    let _ = fs::remove_file(path);
+}
+
+#[test]
+fn device_dial_and_filter_overrides_are_immediate_and_isolated() {
+    let tree = Tree::new();
+    managed_remote(&tree, "a", "event1", "hidraw5", "first");
+    managed_remote(&tree, "b", "event2", "hidraw6", "second");
+    let snapshot = tree.scan();
+    let a = devices::id(&snapshot.devices[0]).unwrap();
+    let b = devices::id(&snapshot.devices[1]).unwrap();
+    let cfg = devices::edit(&Config::initial().unwrap(), &snapshot, "enable", &a).unwrap();
+    let mut cfg = devices::edit(&cfg, &snapshot, "enable", &b).unwrap();
+    let first = cfg
+        .devices
+        .as_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|d| d.id == a)
+        .unwrap();
+    first.dial = Some("scroll".into());
+    first.reversal_ms = Some(200);
+    cfg.validate().unwrap();
+
+    let mut fleet = Fleet::new();
+    fleet.reconcile(&cfg, &snapshot, |_| Ok(1));
+    assert!(fleet.active[&a].engine.status().contains("dial=scroll"));
+    assert!(fleet.active[&a].engine.status().contains("dial_ms=200"));
+    assert!(fleet.active[&b].engine.status().contains("dial=zoom"));
+    assert!(fleet.active[&b].engine.status().contains("dial_ms=10"));
+    let source_a = fleet.active[&a].source;
+
+    let mut changed = devices::target_edit(&cfg, &a, "dial", "inherit").unwrap();
+    changed = devices::target_edit(&changed, &a, "reversal-ms", "50").unwrap();
+    assert!(fleet.configure(&changed).is_empty());
+    assert_eq!(fleet.active[&a].source, source_a);
+    assert!(fleet.active[&a].engine.status().contains("dial=zoom"));
+    assert!(fleet.active[&a].engine.status().contains("dial_ms=50"));
+    assert!(fleet.active[&b].engine.status().contains("dial_ms=10"));
+
+    let same_as_inherited = devices::target_edit(&changed, &a, "dial", "zoom").unwrap();
+    assert!(fleet.configure(&same_as_inherited).is_empty());
+    fleet.select(&a, "dial", "scroll").unwrap();
+    let inherited = devices::target_edit(&same_as_inherited, &a, "dial", "inherit").unwrap();
+    assert!(fleet.configure(&inherited).is_empty());
+    assert!(fleet.active[&a].engine.status().contains("dial=zoom"));
+
+    assert_eq!(
+        fleet
+            .active
+            .get_mut(&a)
+            .unwrap()
+            .engine
+            .press("+", 100_000)
+            .unwrap(),
+        [
+            Event::Key(KeyCode::KEY_LEFTCTRL, true),
+            Event::Key(KeyCode::KEY_KPPLUS, true),
+            Event::Key(KeyCode::KEY_KPPLUS, false),
+            Event::Key(KeyCode::KEY_LEFTCTRL, false)
+        ]
+    );
+    assert!(
+        fleet
+            .active
+            .get_mut(&a)
+            .unwrap()
+            .engine
+            .press("-", 149_999)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !fleet
+            .active
+            .get_mut(&a)
+            .unwrap()
+            .engine
+            .press("-", 150_000)
+            .unwrap()
+            .is_empty()
+    );
+
+    assert!(
+        fleet
+            .reconcile(&inherited, &Inventory::default(), |_| Ok(2))
+            .is_empty()
+    );
+    assert!(!fleet.active.contains_key(&a));
+    let disconnected = devices::target_edit(&inherited, &a, "dial", "scroll").unwrap();
+    let disconnected = devices::target_edit(&disconnected, &a, "reversal-ms", "75").unwrap();
+    assert!(fleet.configure(&disconnected).is_empty());
+    assert!(
+        fleet
+            .reconcile(&disconnected, &snapshot, |_| Ok(3))
+            .is_empty()
+    );
+    assert!(fleet.active[&a].engine.status().contains("dial=scroll"));
+    assert!(fleet.active[&a].engine.status().contains("dial_ms=75"));
+    assert_eq!(fleet.active[&a].source, 3);
+}
+
+#[test]
+fn device_profile_override_updates_only_its_active_session() {
+    let tree = Tree::new();
+    managed_remote(&tree, "a", "event1", "hidraw5", "first");
+    managed_remote(&tree, "b", "event2", "hidraw6", "second");
+    let snapshot = tree.scan();
+    let a = devices::id(&snapshot.devices[0]).unwrap();
+    let b = devices::id(&snapshot.devices[1]).unwrap();
+    let cfg = devices::edit(&Config::initial().unwrap(), &snapshot, "enable", &a).unwrap();
+    let mut cfg = devices::edit(&cfg, &snapshot, "enable", &b).unwrap();
+    let mut work = cfg.profiles[0].clone();
+    work.name = "work".into();
+    work.mode = "scroll".into();
+    cfg.profiles.push(work);
+    let mut fleet = Fleet::new();
+    fleet.reconcile(&cfg, &snapshot, |_| Ok(1));
+    let source_a = fleet.active[&a].source;
+    let source_b = fleet.active[&b].source;
+    let changed = devices::target_edit(&cfg, &a, "profile", "work").unwrap();
+    assert!(fleet.configure(&changed).is_empty());
+    assert_eq!(fleet.active[&a].source, source_a);
+    assert_eq!(fleet.active[&b].source, source_b);
+    assert!(fleet.active[&a].engine.status().contains("profile=work"));
+    assert!(fleet.active[&a].engine.status().contains("dial=scroll"));
+    assert!(
+        fleet.active[&b]
+            .engine
+            .status()
+            .contains("profile=personal")
+    );
+    assert!(fleet.active[&b].engine.status().contains("dial=zoom"));
+}
+
+#[test]
+fn version_one_managed_entries_without_stage_seven_fields_keep_inherited_defaults() {
+    let mut cfg = Config::initial().unwrap();
+    cfg.devices = Some(vec![devices::SavedDevice {
+        id: "0003-28bd-0202-s74657374".into(),
+        identity_policy: Default::default(),
+        driver: "usb-28bd-0202".into(),
+        remote_mode: Default::default(),
+        name: "legacy managed remote".into(),
+        enabled: false,
+        profile: "personal".into(),
+        group: None,
+        dial: None,
+        bindings: Default::default(),
+        repeat: Default::default(),
+        cycles: Default::default(),
+        disabled_cycles: Default::default(),
+        cycle_repeat: Default::default(),
+        reversal_ms: None,
+    }]);
+    let old_text = toml::to_string(&cfg)
+        .unwrap()
+        .replace("wheel_reversal_ms = 10\n", "")
+        .replace("dial_reversal_ms = 10\n", "");
+    assert!(!old_text.contains("bindings ="));
+    assert!(!old_text.contains("repeat ="));
+    let loaded = Config::parse(&old_text).unwrap();
+    let saved = &loaded.devices.as_ref().unwrap()[0];
+    assert!(!saved.enabled);
+    assert_eq!(saved.group, None);
+    assert_eq!(saved.dial, None);
+    assert!(saved.bindings.is_empty());
+    assert!(saved.repeat.is_empty());
+    assert!(saved.cycles.is_empty());
+    assert_eq!(saved.reversal_ms, None);
+    assert!(loaded.wheel_reversal_is_default);
+    assert!(loaded.profiles[0].dial_reversal_is_default);
+    let explicit = Config::parse(&toml::to_string(&cfg).unwrap()).unwrap();
+    assert!(!explicit.wheel_reversal_is_default);
+    assert!(!explicit.profiles[0].dial_reversal_is_default);
+}
+
+#[test]
+fn disconnected_inspection_lists_saved_overrides_without_claiming_runtime() {
+    let mut cfg = Config::initial().unwrap();
+    cfg.devices = Some(vec![devices::SavedDevice {
+        id: "0003-28bd-0202-s74657374".into(),
+        identity_policy: Default::default(),
+        driver: "usb-28bd-0202".into(),
+        remote_mode: Default::default(),
+        name: "saved remote".into(),
+        enabled: true,
+        profile: "personal".into(),
+        group: Some("navigation".into()),
+        dial: Some("scroll".into()),
+        bindings: Default::default(),
+        repeat: Default::default(),
+        cycles: Default::default(),
+        disabled_cycles: Default::default(),
+        cycle_repeat: Default::default(),
+        reversal_ms: Some(200),
+    }]);
+    let root = std::env::temp_dir().join(format!("afsun-empty-inventory-{}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    let text = devices::listing(&cfg, &Inventory::default(), None, &root).unwrap();
+    assert!(text.contains("disconnected"));
+    assert!(text.contains("profile=personal  group=navigation (device override)"));
+    assert!(text.contains("dial=scroll (device override)"));
+    assert!(text.contains("reversal_ms=200 ms source=device override"));
+    assert!(!text.contains("Runtime active"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn location_consent_is_required_and_persistent_only_for_matching_model_and_port() {
+    let tree = Tree::new();
+    let dir = managed_remote(&tree, "a", "event1", "hidraw5", "0000000000");
+    fs::write(dir.join("phys"), "usb-1/input0").unwrap();
+    let path = tree.0.join("config.toml");
+    let cfg = Config::initial().unwrap();
+    cfg.create(&path).unwrap();
+    let snapshot = tree.scan();
+    let key = devices::id(&snapshot.devices[0]).unwrap();
+    let listing = devices::listing(&cfg, &snapshot, Some(&key), &tree.0).unwrap();
+    assert!(listing.contains("--allow-location-identity") && listing.contains("usb-1"));
+    let error = devices::command_at(&cfg, &["enable", &key], &path, &tree.0)
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("replacement"));
+    assert!(Config::load(&path).unwrap() == cfg);
+    devices::command_at(
+        &cfg,
+        &["enable", &key, "--allow-location-identity"],
+        &path,
+        &tree.0,
+    )
+    .unwrap();
+    let saved = Config::load(&path).unwrap();
+    assert_eq!(
+        saved.devices.as_ref().unwrap()[0].identity_policy,
+        devices::IdentityPolicy::Location
+    );
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(Config::parse(&text.replace("identity_policy = \"location\"", "")).is_err());
+    let mut fleet = Fleet::new();
+    fleet.reconcile(&saved, &snapshot, |_| Ok(()));
+    assert!(fleet.active.contains_key(&key));
+    fleet.reconcile(&saved, &Inventory::default(), |_| panic!());
+    fs::rename(
+        tree.0.join("class/input/event1"),
+        tree.0.join("class/input/event77"),
+    )
+    .unwrap();
+    fs::remove_file(dir.join("uniq")).unwrap();
+    fs::write(dir.join("phys"), "usb-2/input0").unwrap();
+    fleet.reconcile(&saved, &tree.scan(), |_| panic!("followed a port move"));
+    fs::write(dir.join("phys"), "usb-1/input2").unwrap();
+    fs::write(dir.join("id/product"), "0203").unwrap();
+    fleet.reconcile(&saved, &tree.scan(), |_| panic!("wrong model"));
+    fs::write(dir.join("id/product"), "0202").unwrap();
+    fleet.reconcile(&saved, &tree.scan(), |d| {
+        assert!(d.interfaces[0].node.ends_with("event77"));
+        Ok(())
+    });
+    assert!(fleet.active.contains_key(&key));
+    fs::write(tree.0.join("a/report_descriptor"), [0]).unwrap();
+    fleet.reconcile(&saved, &tree.scan(), |_| panic!("invalid descriptor"));
+    assert!(fleet.active.is_empty());
+}
+
+#[test]
+fn identical_placeholder_serials_use_separate_ports_and_collisions_release_outputs() {
+    let tree = Tree::new();
+    let a = managed_remote(&tree, "a", "event1", "hidraw1", "0000");
+    let b = managed_remote(&tree, "b", "event2", "hidraw2", "0000");
+    fs::write(a.join("phys"), "usb-1/input0").unwrap();
+    fs::write(b.join("phys"), "usb-2/input0").unwrap();
+    let scan = tree.scan();
+    let key = devices::id(&scan.devices[0]).unwrap();
+    assert_ne!(Some(key.clone()), devices::id(&scan.devices[1]));
+    let (_, Some(cfg)) = devices::command_at(
+        &Config::initial().unwrap(),
+        &["enable", &key, "--allow-location-identity"],
+        &tree.0.join("config.toml"),
+        &tree.0,
+    )
+    .unwrap() else {
+        panic!()
+    };
+    let mut fleet = Fleet::new();
+    fleet.reconcile(&cfg, &scan, |d| {
+        assert_eq!(devices::id(d).unwrap(), key);
+        Ok(())
+    });
+    let events = fleet
+        .active
+        .get_mut(&key)
+        .unwrap()
+        .engine
+        .press("K5", 1)
+        .unwrap();
+    fleet.owners.merge(&key, events);
+    fs::write(b.join("phys"), "usb-1/input0").unwrap();
+    let duplicate = tree.scan();
+    assert_eq!(
+        fleet.reconcile(&cfg, &duplicate, |_| panic!()),
+        [Event::Key(KeyCode::KEY_LEFTCTRL, false)]
+    );
+    assert!(fleet.waiting[&key].contains("ambiguous"));
+    assert!(devices::discovery(&duplicate, &tree.0).contains("Ambiguous identity"));
+}
+
+#[test]
+fn prior_serial_records_follow_ports_but_never_switch_policy() {
+    let tree = Tree::new();
+    let dir = managed_remote(&tree, "a", "event1", "hidraw1", "abc");
+    fs::write(dir.join("phys"), "usb-1").unwrap();
+    let scan = tree.scan();
+    let key = devices::id(&scan.devices[0]).unwrap();
+    let cfg = devices::edit(&Config::initial().unwrap(), &scan, "enable", &key).unwrap();
+    let old = toml::to_string(&cfg)
+        .unwrap()
+        .replace("identity_policy = \"serial\"", "");
+    assert!(Config::parse(&old).unwrap() == cfg);
+    assert!(
+        devices::command_at(
+            &cfg,
+            &["enable", &key, "--allow-location-identity"],
+            &tree.0.join("unused"),
+            &tree.0
+        )
+        .is_err()
+    );
+    fs::write(dir.join("phys"), "usb-2").unwrap();
+    assert!(devices::resolve(&tree.scan(), &key).is_ok());
+    fs::write(dir.join("uniq"), "000").unwrap();
+    assert!(devices::resolve(&tree.scan(), &key).is_err());
+    fs::remove_file(dir.join("phys")).unwrap();
+    assert!(devices::discovery(&tree.scan(), &tree.0).contains("Insufficient identity"));
+}
+
+fn keyboard(tree: &Tree, port: &str, event: &str, serial: &str) -> PathBuf {
+    let dir = tree.add(
+        &format!("{port}/usb-interface/hid"),
+        event,
+        serial,
+        &format!("{port}/input0"),
+    );
+    for (attr, value) in [
+        ("id/vendor", "abcd"),
+        ("id/product", "1234"),
+        ("capabilities/rel", "0"),
+        ("capabilities/ev", "120013"),
+        ("capabilities/key", "3fffffffffffffe"),
+    ] {
+        fs::write(dir.join(attr), value).unwrap();
+    }
+    let usb = tree.0.join(port);
+    for (attr, value) in [
+        ("uevent", "DEVTYPE=usb_device"),
+        ("idVendor", "abcd"),
+        ("idProduct", "1234"),
+        ("usb-interface/bInterfaceClass", "03"),
+        ("usb-interface/bInterfaceSubClass", "01"),
+        ("usb-interface/bInterfaceProtocol", "01"),
+    ] {
+        fs::write(usb.join(attr), value).unwrap();
+    }
+    dir
+}
+
+#[test]
+fn keyboard_selects_only_typing_interface_and_rejects_mixed_and_ambiguous_layouts() {
+    use afsun::hardware::keyboard::interface;
+    let t = Tree::new();
+    let dir = keyboard(&t, "usb-1", "event1", "alpha");
+    let sibling = t.add("usb-1/mouse", "event2", "alpha", "usb-1/input1");
+    assert!(
+        interface(&t.scan().devices[0])
+            .unwrap()
+            .unwrap()
+            .node
+            .ends_with("event1")
+    );
+    fs::write(dir.join("capabilities/rel"), "3").unwrap();
+    assert!(interface(&t.scan().devices[0]).is_err());
+    fs::write(dir.join("capabilities/rel"), "0").unwrap();
+    fs::write(dir.join("capabilities/key"), "40000000").unwrap();
+    assert!(interface(&t.scan().devices[0]).unwrap().is_none());
+    fs::write(dir.join("capabilities/key"), "3fffffffffffffe").unwrap();
+    fs::write(sibling.join("capabilities/key"), "3fffffffffffffe").unwrap();
+    assert!(interface(&t.scan().devices[0]).is_err());
+    let remote = Tree::new();
+    let r = remote_fixture(&remote, "remote", "event3", "special");
+    fs::write(r.join("capabilities/key"), "3fffffffffffffe").unwrap();
+    assert!(interface(&remote.scan().devices[0]).unwrap().is_none());
+    assert_eq!(
+        afsun::hardware::verified(&remote.scan().devices[0])
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn keyboard_selection_preview_and_location_recovery_are_isolated() {
+    let t = Tree::new();
+    keyboard(&t, "usb-1", "event1", "alpha");
+    keyboard(&t, "usb-2", "event2", "0000");
+    let scan = t.scan();
+    let a = devices::id(&scan.devices[0]).unwrap();
+    let b = devices::id(&scan.devices[1]).unwrap();
+    let mut cfg = Config::initial().unwrap();
+    cfg.profiles[0].groups[0]
+        .buttons
+        .insert("KEY_A".into(), "Ctrl+KEY_B".into());
+    let path = t.0.join("config.toml");
+    let preview = devices::command_at(&cfg, &["preview", &a], &path, &t.0)
+        .unwrap()
+        .0;
+    assert!(preview.contains("KEY_A -> Ctrl+KEY_B") && !path.exists());
+    let cfg = devices::edit(&cfg, &scan, "enable", &a).unwrap();
+    assert!(devices::edit(&cfg, &scan, "enable", &b).is_err());
+    devices::command_at(
+        &cfg,
+        &["enable", &b, "--allow-location-identity"],
+        &path,
+        &t.0,
+    )
+    .unwrap();
+    let cfg = Config::load(&path).unwrap();
+    assert!(
+        cfg.devices
+            .iter()
+            .flatten()
+            .all(|d| d.driver == "usb-keyboard")
+    );
+    let mut fleet = Fleet::new();
+    fleet.reconcile(&cfg, &scan, |d| {
+        if devices::id(d).unwrap() == a {
+            Ok(())
+        } else {
+            Err(io::ErrorKind::PermissionDenied.into())
+        }
+    });
+    assert_eq!(fleet.active.len(), 1);
+    fs::rename(
+        t.0.join("class/input/event2"),
+        t.0.join("class/input/event88"),
+    )
+    .unwrap();
+    fleet.reconcile(&cfg, &t.scan(), |d| {
+        assert!(d.interfaces[0].node.ends_with("event88"));
+        Ok(())
+    });
+    assert_eq!(fleet.active.len(), 2);
+    use afsun::hardware::inventory::{Control, Input};
+    for id in [&a, &b] {
+        let (_, events) = fleet
+            .active
+            .get_mut(id)
+            .unwrap()
+            .engine
+            .keyboard(Input::Press(Control::Key(29)), 0)
+            .unwrap();
+        assert_eq!(fleet.owners.merge(id, events).len(), usize::from(id == &a));
+    }
+    let cfg = devices::edit(&cfg, &scan, "disable", &a).unwrap();
+    assert!(fleet.configure(&cfg).is_empty());
+    assert_eq!(
+        fleet.reconcile(&cfg, &Inventory::default(), |_| panic!()),
+        [Event::Key(KeyCode::KEY_LEFTCTRL, false)]
+    );
+    fleet.reconcile(&cfg, &t.scan(), |_| Ok(()));
+    let cfg = devices::edit(&cfg, &scan, "forget", &b).unwrap();
+    fleet.configure(&cfg);
+    assert!(fleet.active.is_empty());
+}
+
+#[test]
+fn keyboard_reconfiguration_and_termination_release_keys_and_preserve_other_profiles() {
+    use afsun::hardware::inventory::{Control, Input};
+    let t = Tree::new();
+    keyboard(&t, "usb-1", "event1", "first");
+    keyboard(&t, "usb-2", "event2", "second");
+    let snapshot = t.scan();
+    let a = devices::id(&snapshot.devices[0]).unwrap();
+    let b = devices::id(&snapshot.devices[1]).unwrap();
+    let cfg = devices::edit(&Config::initial().unwrap(), &snapshot, "enable", &a).unwrap();
+    let mut cfg = devices::edit(&cfg, &snapshot, "enable", &b).unwrap();
+    let mut work = cfg.profiles[0].clone();
+    work.name = "work".into();
+    work.groups[0].buttons.insert("KEY_A".into(), "B".into());
+    cfg.profiles.push(work);
+    cfg.devices.as_mut().unwrap()[1].profile = "work".into();
+    let mut fleet = Fleet::new();
+    fleet.reconcile(&cfg, &snapshot, |_| Ok(()));
+    for (id, key) in [(&a, KeyCode::KEY_A), (&b, KeyCode::KEY_B)] {
+        let (_, events) = fleet
+            .active
+            .get_mut(id)
+            .unwrap()
+            .engine
+            .keyboard(Input::Press(Control::Key(30)), 0)
+            .unwrap();
+        assert_eq!(fleet.owners.merge(id, events), [Event::Key(key, true)]);
+    }
+    cfg.profiles[1].groups[0].buttons.remove("KEY_A");
+    assert!(fleet.configure(&cfg).is_empty());
+    assert!(fleet.active.contains_key(&a));
+    assert!(fleet.active.contains_key(&b));
+    let (_, released) = fleet
+        .active
+        .get_mut(&b)
+        .unwrap()
+        .engine
+        .keyboard(Input::Release(Control::Key(30)), 1)
+        .unwrap();
+    assert_eq!(
+        fleet.owners.merge(&b, released),
+        [Event::Key(KeyCode::KEY_B, false)]
+    );
+    assert_eq!(fleet.stop(), [Event::Key(KeyCode::KEY_A, false)]);
+    assert!(fleet.stop().is_empty());
+}
+
+#[test]
+fn one_keyboard_binding_override_does_not_change_shared_keyboard_profile() {
+    use afsun::hardware::inventory::{Control, Input};
+    let t = Tree::new();
+    keyboard(&t, "usb-1", "event1", "first");
+    keyboard(&t, "usb-2", "event2", "second");
+    let snapshot = t.scan();
+    let a = devices::id(&snapshot.devices[0]).unwrap();
+    let b = devices::id(&snapshot.devices[1]).unwrap();
+    let cfg = devices::edit(&Config::initial().unwrap(), &snapshot, "enable", &a).unwrap();
+    let mut cfg = devices::edit(&cfg, &snapshot, "enable", &b).unwrap();
+    cfg.devices
+        .as_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|d| d.id == a)
+        .unwrap()
+        .bindings
+        .insert("KEY_A".into(), "B".into());
+    cfg.validate().unwrap();
+    let mut fleet = Fleet::new();
+    fleet.reconcile(&cfg, &snapshot, |_| Ok(()));
+
+    let (_, a_down) = fleet
+        .active
+        .get_mut(&a)
+        .unwrap()
+        .engine
+        .keyboard(Input::Press(Control::Key(30)), 0)
+        .unwrap();
+    assert_eq!(
+        fleet.owners.merge(&a, a_down),
+        [Event::Key(KeyCode::KEY_B, true)]
+    );
+    let (_, b_down) = fleet
+        .active
+        .get_mut(&b)
+        .unwrap()
+        .engine
+        .keyboard(Input::Press(Control::Key(30)), 0)
+        .unwrap();
+    assert_eq!(
+        fleet.owners.merge(&b, b_down),
+        [Event::Key(KeyCode::KEY_A, true)]
+    );
+
+    cfg.profiles[0].groups[0]
+        .buttons
+        .insert("KEY_A".into(), "C".into());
+    assert!(fleet.configure(&cfg).is_empty());
+    let (_, a_up) = fleet
+        .active
+        .get_mut(&a)
+        .unwrap()
+        .engine
+        .keyboard(Input::Release(Control::Key(30)), 1)
+        .unwrap();
+    assert_eq!(
+        fleet.owners.merge(&a, a_up),
+        [Event::Key(KeyCode::KEY_B, false)]
+    );
+    let (_, b_up) = fleet
+        .active
+        .get_mut(&b)
+        .unwrap()
+        .engine
+        .keyboard(Input::Release(Control::Key(30)), 1)
+        .unwrap();
+    assert_eq!(
+        fleet.owners.merge(&b, b_up),
+        [Event::Key(KeyCode::KEY_A, false)]
+    );
+    let (_, a_new) = fleet
+        .active
+        .get_mut(&a)
+        .unwrap()
+        .engine
+        .keyboard(Input::Press(Control::Key(30)), 2)
+        .unwrap();
+    assert_eq!(
+        fleet.owners.merge(&a, a_new),
+        [Event::Key(KeyCode::KEY_B, true)]
+    );
+    let (_, b_new) = fleet
+        .active
+        .get_mut(&b)
+        .unwrap()
+        .engine
+        .keyboard(Input::Press(Control::Key(30)), 2)
+        .unwrap();
+    assert_eq!(
+        fleet.owners.merge(&b, b_new),
+        [Event::Key(KeyCode::KEY_C, true)]
+    );
+}
+
+#[test]
+fn one_mouse_button_override_keeps_other_mouse_on_shared_binding() {
+    let t = Tree::new();
+    mouse(&t, "usb-1", "event1", "first");
+    mouse(&t, "usb-2", "event2", "second");
+    let snapshot = t.scan();
+    let a = devices::id(&snapshot.devices[0]).unwrap();
+    let b = devices::id(&snapshot.devices[1]).unwrap();
+    let cfg = devices::edit(&Config::initial().unwrap(), &snapshot, "enable", &a).unwrap();
+    let mut cfg = devices::edit(&cfg, &snapshot, "enable", &b).unwrap();
+    cfg.devices
+        .as_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|d| d.id == a)
+        .unwrap()
+        .bindings
+        .insert("BTN_SIDE".into(), "Ctrl+Z".into());
+    cfg.validate().unwrap();
+    let mut fleet = Fleet::new();
+    fleet.reconcile(&cfg, &snapshot, |_| Ok(()));
+    let (_, a_events) = fleet
+        .active
+        .get_mut(&a)
+        .unwrap()
+        .engine
+        .pointer_frame(vec![afsun::hardware::inventory::Pointer::Button {
+            code: 275,
+            down: true,
+        }])
+        .unwrap();
+    assert_eq!(
+        fleet.owners.merge(&a, a_events),
+        [
+            Event::Key(KeyCode::KEY_LEFTCTRL, true),
+            Event::Key(KeyCode::KEY_Z, true),
+            Event::FrameEnd,
+        ]
+    );
+    let (_, b_events) = fleet
+        .active
+        .get_mut(&b)
+        .unwrap()
+        .engine
+        .pointer_frame(vec![afsun::hardware::inventory::Pointer::Button {
+            code: 275,
+            down: true,
+        }])
+        .unwrap();
+    assert_eq!(
+        fleet.owners.merge(&b, b_events),
+        [Event::Key(KeyCode::BTN_SIDE, true), Event::FrameEnd,]
+    );
+}
+
+#[test]
+fn usb_and_bluetooth_remote_overrides_share_profile_without_leaking() {
+    let t = Tree::new();
+    managed_remote(&t, "usb", "event1", "hidraw1", "usb-unit");
+    bluetooth_remote(&t, "bt", "event2", "aa:11:22:33:44:55");
+    let snapshot = t.scan();
+    let usb_device = snapshot
+        .devices
+        .iter()
+        .find(|d| d.identity.bus == Some(3))
+        .unwrap();
+    let bt_device = snapshot
+        .devices
+        .iter()
+        .find(|d| d.identity.bus == Some(5))
+        .unwrap();
+    let usb = devices::id(usb_device).unwrap();
+    let bt = devices::id(bt_device).unwrap();
+    let cfg = devices::edit(&Config::initial().unwrap(), &snapshot, "enable", &usb).unwrap();
+    let mut cfg = devices::edit(&cfg, &snapshot, "enable", &bt).unwrap();
+    let bt_saved = cfg
+        .devices
+        .as_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|d| d.id == bt)
+        .unwrap();
+    bt_saved.reversal_ms = Some(200);
+    bt_saved.bindings.insert("K1".into(), "KEY_C".into());
+    cfg.validate().unwrap();
+    let vendor_cfg = devices::target_remote_mode_edit(&cfg, &bt, "vendor").unwrap();
+    let saved_modes = vendor_cfg.devices.as_ref().unwrap();
+    assert_eq!(
+        saved_modes
+            .iter()
+            .find(|saved| saved.id == usb)
+            .unwrap()
+            .remote_mode,
+        devices::RemoteMode::StandardHid
+    );
+    assert_eq!(
+        saved_modes
+            .iter()
+            .find(|saved| saved.id == bt)
+            .unwrap()
+            .remote_mode,
+        devices::RemoteMode::Vendor
+    );
+    assert_eq!(
+        saved_modes
+            .iter()
+            .find(|saved| saved.id == usb)
+            .unwrap()
+            .profile,
+        saved_modes
+            .iter()
+            .find(|saved| saved.id == bt)
+            .unwrap()
+            .profile
+    );
+    let mut fleet = Fleet::new();
+    fleet.reconcile(&cfg, &snapshot, |d| Ok(afsun::hardware::driver(d).unwrap()));
+    assert_eq!(
+        fleet.active[&usb].engine.cfg.profiles[0].dial_reversal_ms,
+        10
+    );
+    assert_eq!(
+        fleet.active[&bt].engine.cfg.profiles[0].dial_reversal_ms,
+        200
+    );
+    assert_eq!(fleet.active[&usb].engine.cfg.profiles[0].name, "personal");
+    assert_eq!(fleet.active[&bt].engine.cfg.profiles[0].name, "personal");
+    let usb_events = fleet
+        .active
+        .get_mut(&usb)
+        .unwrap()
+        .engine
+        .press("K1", 1)
+        .unwrap();
+    assert_eq!(
+        fleet.owners.merge(&usb, usb_events),
+        [Event::Key(KeyCode::KEY_F13, true)]
+    );
+    let bt_events = fleet
+        .active
+        .get_mut(&bt)
+        .unwrap()
+        .engine
+        .press("K1", 1)
+        .unwrap();
+    assert_eq!(
+        fleet.owners.merge(&bt, bt_events),
+        [Event::Key(KeyCode::KEY_C, true)]
+    );
+}
+
+fn mouse(t: &Tree, port: &str, event: &str, serial: &str) -> PathBuf {
+    let dir = t.add(
+        &format!("{port}/pointer/hid"),
+        event,
+        serial,
+        &format!("{port}/input0"),
+    );
+    let keys = format!("ff0000{}", " 0".repeat(272 / usize::BITS as usize));
+    for (attr, value) in [
+        ("id/vendor", "ab12"),
+        ("id/product", "1234"),
+        ("capabilities/rel", "1943"),
+        ("capabilities/ev", "17"),
+        ("capabilities/key", keys.as_str()),
+    ] {
+        fs::write(dir.join(attr), value).unwrap();
+    }
+    let usb = t.0.join(port);
+    for (attr, value) in [
+        ("uevent", "DEVTYPE=usb_device"),
+        ("idVendor", "ab12"),
+        ("idProduct", "1234"),
+        ("pointer/bInterfaceClass", "03"),
+        ("pointer/bInterfaceSubClass", "01"),
+        ("pointer/bInterfaceProtocol", "02"),
+    ] {
+        fs::write(usb.join(attr), value).unwrap();
+    }
+    dir
+}
+
+#[test]
+fn mouse_discovery_and_preview_require_isolated_relative_buttons() {
+    use afsun::hardware::{driver, mouse::interface};
+    let t = Tree::new();
+    let dir = mouse(&t, "usb-1", "event1", "alpha");
+    let sibling = t.add("usb-1/consumer", "event2", "alpha", "usb-1/input1");
+    let scan = t.scan();
+    let d = &scan.devices[0];
+    assert_eq!(driver(d).unwrap(), "usb-mouse");
+    assert!(interface(d).unwrap().unwrap().node.ends_with("event1"));
+    let key = devices::id(d).unwrap();
+    let mut cfg = Config::initial().unwrap();
+    cfg.profiles[0].groups[0]
+        .buttons
+        .insert("BTN_SIDE".into(), "Ctrl+Z".into());
+    let path = t.0.join("config.toml");
+    let preview = devices::command_at(&cfg, &["preview", &key], &path, &t.0)
+        .unwrap()
+        .0;
+    for text in [
+        "event1",
+        "X/Y",
+        "10 ms",
+        "BTN_SIDE -> Ctrl+Z",
+        "BTN_LEFT -> pass through",
+        "WHEEL_RIGHT",
+        "/dev/uinput",
+    ] {
+        assert!(preview.contains(text), "{preview}");
+    }
+    assert!(!path.exists());
+    fs::write(
+        sibling.join("capabilities/key"),
+        fs::read(dir.join("capabilities/key")).unwrap(),
+    )
+    .unwrap();
+    assert!(interface(&t.scan().devices[0]).is_err());
+    fs::write(sibling.join("capabilities/key"), "0").unwrap();
+    fs::write(dir.join("capabilities/abs"), "3").unwrap();
+    assert!(interface(&t.scan().devices[0]).is_err());
+    fs::write(dir.join("capabilities/abs"), "0").unwrap();
+    for name in [
+        "Afsun pointer",
+        "Tablet stylus",
+        "MOSART Semi. 2.4G Keyboard Mouse",
+    ] {
+        fs::write(dir.join("name"), name).unwrap();
+        assert!(driver(&t.scan().devices[0]).is_err());
+    }
+    fs::write(dir.join("name"), "Mouse").unwrap();
+    fs::write(t.0.join("usb-1/idVendor"), "28bd").unwrap();
+    fs::write(t.0.join("usb-1/idProduct"), "0202").unwrap();
+    assert!(interface(&t.scan().devices[0]).unwrap().is_none());
+}
+
+#[test]
+fn managed_mice_reconnect_and_release_only_owned_outputs() {
+    use afsun::hardware::inventory::Pointer;
+    let t = Tree::new();
+    mouse(&t, "usb-1", "event1", "first");
+    mouse(&t, "usb-2", "event2", "0000");
+    let snapshot = t.scan();
+    let a = devices::id(&snapshot.devices[0]).unwrap();
+    let b = devices::id(&snapshot.devices[1]).unwrap();
+    let mut cfg = Config::initial().unwrap();
+    cfg.profiles[0].groups[0]
+        .buttons
+        .insert("BTN_SIDE".into(), "Ctrl".into());
+    let cfg = devices::edit(&cfg, &snapshot, "enable", &a).unwrap();
+    assert!(devices::edit(&cfg, &snapshot, "enable", &b).is_err());
+    let (_, Some(mut cfg)) = devices::command_at(
+        &cfg,
+        &["enable", &b, "--allow-location-identity"],
+        &t.0.join("config.toml"),
+        &t.0,
+    )
+    .unwrap() else {
+        panic!()
+    };
+    cfg.devices.as_mut().unwrap()[1].reversal_ms = Some(27);
+    let mut fleet = Fleet::new();
+    fleet.reconcile(&cfg, &snapshot, |d| {
+        if devices::id(d).unwrap() == a {
+            Ok(())
+        } else {
+            Err(io::ErrorKind::ResourceBusy.into())
+        }
+    });
+    assert_eq!(fleet.active.len(), 1);
+    fleet.reconcile(&cfg, &snapshot, |_| Ok(()));
+    assert_eq!(fleet.active[&b].engine.cfg.wheel_reversal_ms, 27);
+    assert_eq!(fleet.active[&a].engine.cfg.wheel_reversal_ms, 10);
+    for id in [&a, &b] {
+        let (_, events) = fleet
+            .active
+            .get_mut(id)
+            .unwrap()
+            .engine
+            .pointer_frame(vec![Pointer::Wheel {
+                code: 8,
+                value: 1,
+                us: 0,
+                fine_axis: false,
+            }])
+            .unwrap();
+        assert!(events.contains(&Event::Relative(8, 1)));
+    }
+    let (_, a_reverse) = fleet
+        .active
+        .get_mut(&a)
+        .unwrap()
+        .engine
+        .pointer_frame(vec![Pointer::Wheel {
+            code: 8,
+            value: -1,
+            us: 20_000,
+            fine_axis: false,
+        }])
+        .unwrap();
+    assert!(a_reverse.contains(&Event::Relative(8, -1)));
+    let (_, b_reverse) = fleet
+        .active
+        .get_mut(&b)
+        .unwrap()
+        .engine
+        .pointer_frame(vec![Pointer::Wheel {
+            code: 8,
+            value: -1,
+            us: 20_000,
+            fine_axis: false,
+        }])
+        .unwrap();
+    assert!(!b_reverse.contains(&Event::Relative(8, -1)));
+    for id in [&a, &b] {
+        let (_, batch) = fleet
+            .active
+            .get_mut(id)
+            .unwrap()
+            .engine
+            .pointer_frame(vec![
+                Pointer::Button {
+                    code: 272,
+                    down: true,
+                },
+                Pointer::Button {
+                    code: 275,
+                    down: true,
+                },
+            ])
+            .unwrap();
+        fleet.owners.merge(id, batch);
+    }
+    let cfg = devices::edit(&cfg, &snapshot, "disable", &a).unwrap();
+    assert!(fleet.configure(&cfg).is_empty());
+    assert_eq!(
+        fleet.reconcile(&cfg, &Inventory::default(), |_| panic!()),
+        [
+            Event::Key(KeyCode::KEY_LEFTCTRL, false),
+            Event::Key(KeyCode::BTN_LEFT, false)
+        ]
+    );
+    fs::rename(
+        t.0.join("class/input/event2"),
+        t.0.join("class/input/event66"),
+    )
+    .unwrap();
+    fleet.reconcile(&cfg, &t.scan(), |d| {
+        assert!(d.interfaces[0].node.ends_with("event66"));
+        Ok(())
+    });
+    let cfg = devices::edit(&cfg, &snapshot, "forget", &b).unwrap();
+    fleet.configure(&cfg);
+    assert!(fleet.active.is_empty());
+}
+
+#[test]
+fn active_remote_reversal_override_changes_filter_and_clearing_restores_inheritance() {
+    let t = Tree::new();
+    managed_remote(&t, "remote", "event41", "hidraw41", "remote-unit");
+    let snapshot = t.scan();
+    let id = devices::id(&snapshot.devices[0]).unwrap();
+    let cfg = devices::edit(&Config::initial().unwrap(), &snapshot, "enable", &id).unwrap();
+    let mut fleet = Fleet::new();
+    fleet.reconcile(&cfg, &snapshot, |_| {
+        Ok("original hardware session".to_string())
+    });
+    assert!(fleet.active.contains_key(&id));
+    let session_ptr = &fleet.active[&id].source as *const String;
+    {
+        let engine = &mut fleet.active.get_mut(&id).unwrap().engine;
+        assert!(engine.activate("+", 0).unwrap().is_some());
+        assert!(engine.activate("-", 6_000).unwrap().is_none());
+        assert!(engine.activate("-", 50_000).unwrap().is_some());
+    }
+    let mut changed = cfg.clone();
+    changed.devices.as_mut().unwrap()[0].reversal_ms = Some(200);
+    assert!(fleet.configure(&changed).is_empty());
+    assert_eq!(&fleet.active[&id].source as *const String, session_ptr);
+    {
+        let engine = &mut fleet.active.get_mut(&id).unwrap().engine;
+        assert_eq!(engine.cfg.profiles[0].dial_reversal_ms, 200);
+        assert!(engine.activate("+", 100_000).unwrap().is_some());
+        assert!(engine.activate("-", 150_000).unwrap().is_none());
+        assert!(engine.activate("-", 300_000).unwrap().is_some());
+    }
+    let mut shared = changed.clone();
+    shared.profiles[0].dial_reversal_ms = 10;
+    shared.devices.as_mut().unwrap()[0].reversal_ms = None;
+    assert!(fleet.configure(&shared).is_empty());
+    let engine = &mut fleet.active.get_mut(&id).unwrap().engine;
+    assert_eq!(engine.cfg.profiles[0].dial_reversal_ms, 10);
+    assert!(engine.activate("+", 310_000).unwrap().is_some());
+    assert!(engine.activate("-", 319_999).unwrap().is_none());
+    assert!(engine.activate("-", 320_000).unwrap().is_some());
+    assert_eq!(&fleet.active[&id].source as *const String, session_ptr);
+}
+
+#[test]
+fn concurrent_keyboard_mouse_and_remote_hold_one_modifier() {
+    use afsun::hardware::inventory::{Control, Input, Pointer};
+    let t = Tree::new();
+    mouse(&t, "usb-1", "event1", "first");
+    keyboard(&t, "usb-2", "event2", "second");
+    managed_remote(&t, "remote", "event3", "hidraw3", "third");
+    let snapshot = t.scan();
+    let mut cfg = Config::initial().unwrap();
+    cfg.profiles[0].groups[0]
+        .buttons
+        .insert("BTN_EXTRA".into(), "Ctrl".into());
+    for d in &snapshot.devices {
+        cfg = devices::edit(&cfg, &snapshot, "enable", &devices::id(d).unwrap()).unwrap();
+    }
+    let mut fleet = Fleet::new();
+    fleet.reconcile(&cfg, &snapshot, |d| Ok(afsun::hardware::driver(d).unwrap()));
+    assert_eq!(fleet.active.len(), 3);
+    let mut presses = vec![];
+    for (id, slot) in &mut fleet.active {
+        let events = match slot.source {
+            "usb-keyboard" => {
+                slot.engine
+                    .keyboard(Input::Press(Control::Key(29)), 0)
+                    .unwrap()
+                    .1
+            }
+            "usb-mouse" => {
+                slot.engine
+                    .pointer_frame(vec![Pointer::Button {
+                        code: 276,
+                        down: true,
+                    }])
+                    .unwrap()
+                    .1
+            }
+            "usb-28bd-0202" => slot.engine.press("K5", 0).unwrap(),
+            _ => panic!(),
+        };
+        presses.extend(fleet.owners.merge(id, events));
+    }
+    presses.retain(|e| *e != Event::FrameEnd);
+    assert_eq!(presses, [Event::Key(KeyCode::KEY_LEFTCTRL, true)]);
+    assert_eq!(fleet.stop(), [Event::Key(KeyCode::KEY_LEFTCTRL, false)]);
+}
+
+fn descriptor(hex: &str) -> Vec<u8> {
+    hex.split_whitespace()
+        .map(|b| u8::from_str_radix(b, 16).unwrap())
+        .collect()
+}
+
+fn receiver(t: &Tree) -> (String, String) {
+    let k = keyboard(t, "usb-12", "event4", "");
+    let m = mouse(t, "usb-12", "event5", "");
+    let p = t.0.join("usb-12");
+    fs::write(p.join("idVendor"), "062a").unwrap();
+    fs::write(p.join("idProduct"), "4101").unwrap();
+    for (dir, n, hex) in [
+        (
+            &k,
+            "00",
+            include_str!("../docs/hardware/descriptors/mosart-00.hex"),
+        ),
+        (
+            &m,
+            "01",
+            include_str!("../docs/hardware/descriptors/mosart-01.hex"),
+        ),
+    ] {
+        let hid = dir.ancestors().nth(2).unwrap();
+        fs::write(hid.join("../bInterfaceNumber"), n).unwrap();
+        fs::write(hid.join("uevent"), "HID_ID=0003:0000062A:00004101").unwrap();
+        fs::write(hid.join("report_descriptor"), descriptor(hex)).unwrap();
+        fs::write(dir.join("name"), "MOSART Semi. 2.4G Keyboard Mouse").unwrap();
+        fs::write(dir.join("id/vendor"), "062a").unwrap();
+        fs::write(dir.join("id/product"), "4101").unwrap();
+    }
+    fs::write(m.join("phys"), "usb-12/input1").unwrap();
+    for event in ["event6", "event7", "event8"] {
+        let dir = t.add("usb-12/pointer/hid", event, "", "usb-12/input1");
+        fs::write(dir.join("id/vendor"), "062a").unwrap();
+        fs::write(dir.join("id/product"), "4101").unwrap();
+        fs::write(dir.join("capabilities/abs"), "3").unwrap();
+    }
+    let scan = t.scan();
+    assert_eq!(scan.devices.len(), 3);
+    assert_eq!(scan.devices[2].interfaces.len(), 3);
+    assert!(afsun::hardware::driver(&scan.devices[2]).is_err());
+    (
+        devices::id(&scan.devices[0]).unwrap(),
+        devices::id(&scan.devices[1]).unwrap(),
+    )
+}
+
+#[test]
+fn receiver_roles_verify_descriptor_protocol_and_isolation() {
+    let t = Tree::new();
+    let (k, m) = receiver(&t);
+    let scan = t.scan();
+    assert!(k.ends_with("-00-keyboard") && m.ends_with("-01-mouse"));
+    let out = devices::discovery(&scan, &t.0);
+    assert_eq!(out.matches("receiver-bound streams only").count(), 1);
+    for id in [&k, &m] {
+        assert!(devices::resolve(&scan, id).is_ok());
+        let cfg = Config::initial().unwrap();
+        assert!(devices::edit(&cfg, &scan, "enable", id).is_err());
+        assert!(
+            devices::command_at(&cfg, &["preview", id], &t.0.join("config"), &t.0)
+                .unwrap()
+                .0
+                .contains("Receiver-bound")
+        );
+    }
+    let dir = &scan.devices[0].interfaces[0].sysfs;
+    fs::write(dir.join("capabilities/rel"), "3").unwrap();
+    assert!(devices::resolve(&t.scan(), &k).is_err());
+    fs::write(dir.join("capabilities/rel"), "0").unwrap();
+    let duplicate = t.0.join("class/input/event99");
+    fs::create_dir(&duplicate).unwrap();
+    symlink(dir, duplicate.join("device")).unwrap();
+    assert!(devices::resolve(&t.scan(), &k).is_err());
+    assert!(devices::resolve(&t.scan(), &m).is_ok());
+    fs::write(t.0.join("usb-12/pointer/hid/report_descriptor"), [0]).unwrap();
+    assert!(devices::resolve(&t.scan(), &m).is_err());
+}
+
+#[test]
+fn receiver_functions_have_independent_profiles_grabs_and_cleanup() {
+    use afsun::hardware::inventory::{Input, Pointer};
+    let t = Tree::new();
+    let (k, m) = receiver(&t);
+    let path = t.0.join("config.toml");
+    let mut cfg = Config::initial().unwrap();
+    let scan = t.scan();
+    for id in [&k, &m] {
+        devices::command_at(
+            &cfg,
+            &["enable", id, "--allow-location-identity"],
+            &path,
+            &t.0,
+        )
+        .unwrap();
+        cfg = Config::load(&path).unwrap();
+    }
+    let mut work = cfg.profiles[0].clone();
+    work.name = "pointer".into();
+    work.groups[0]
+        .buttons
+        .insert("BTN_SIDE".into(), "Ctrl".into());
+    cfg.profiles.push(work);
+    let mouse = &mut cfg.devices.as_mut().unwrap()[1];
+    mouse.profile = "pointer".into();
+    mouse.reversal_ms = Some(27);
+    cfg.save(&path).unwrap();
+    let cfg = Config::load(&path).unwrap();
+    let mut fleet = Fleet::new();
+    fleet.reconcile(&cfg, &scan, |d| {
+        if devices::id(d).unwrap() == m {
+            Err(io::ErrorKind::ResourceBusy.into())
+        } else {
+            Ok(())
+        }
+    });
+    assert!(fleet.active.contains_key(&k) && fleet.waiting.contains_key(&m));
+    fleet.reconcile(&cfg, &scan, |_| Ok(()));
+    let keyboard = &mut fleet.active.get_mut(&k).unwrap().engine;
+    assert_ne!(keyboard.cfg.active_profile, "pointer");
+    for (input, expected) in [
+        (
+            Input::Press(Control::Key(30)),
+            Event::Key(KeyCode::KEY_A, true),
+        ),
+        (
+            Input::Repeat(Control::Key(30)),
+            Event::Repeat(KeyCode::KEY_A),
+        ),
+    ] {
+        assert_eq!(
+            fleet
+                .owners
+                .merge(&k, keyboard.keyboard(input, 0).unwrap().1),
+            [expected]
+        );
+    }
+    let mouse = &mut fleet.active.get_mut(&m).unwrap().engine;
+    assert_eq!(mouse.cfg.wheel_reversal_ms, 27);
+    let wheel = |value, us| Pointer::Wheel {
+        code: 8,
+        value,
+        us,
+        fine_axis: true,
+    };
+    let events = mouse
+        .pointer_frame(vec![
+            Pointer::Button {
+                code: 272,
+                down: true,
+            },
+            Pointer::Motion { axis: 0, delta: 8 },
+            Pointer::Button {
+                code: 275,
+                down: true,
+            },
+            wheel(1, 1000),
+            wheel(-1, 18000),
+        ])
+        .unwrap()
+        .1;
+    assert_eq!(
+        fleet.owners.merge(&m, events),
+        [
+            Event::Key(KeyCode::BTN_LEFT, true),
+            Event::Relative(0, 8),
+            Event::Key(KeyCode::KEY_LEFTCTRL, true),
+            Event::Relative(8, 1),
+            Event::FrameEnd
+        ]
+    );
+    let off = devices::edit(&cfg, &scan, "disable", &k).unwrap();
+    assert_eq!(fleet.configure(&off), [Event::Key(KeyCode::KEY_A, false)]);
+    assert!(fleet.active.contains_key(&m));
+    assert_eq!(
+        fleet.reconcile(&off, &Inventory::default(), |_| panic!()),
+        [
+            Event::Key(KeyCode::KEY_LEFTCTRL, false),
+            Event::Key(KeyCode::BTN_LEFT, false)
+        ]
+    );
+    fs::rename(
+        t.0.join("class/input/event5"),
+        t.0.join("class/input/event91"),
+    )
+    .unwrap();
+    fleet.reconcile(&cfg, &t.scan(), |_| Ok(()));
+    assert!(fleet.active.contains_key(&k) && fleet.active.contains_key(&m));
+    let off = devices::edit(&cfg, &scan, "disable", &m).unwrap();
+    fleet.configure(&off);
+    assert!(fleet.active.contains_key(&k) && !fleet.active.contains_key(&m));
+}
+
+fn bluetooth_remote(t: &Tree, parent: &str, event: &str, addr: &str) -> PathBuf {
+    let dir = t.add(parent, event, addr, "adapter");
+    fs::write(dir.join("id/bustype"), "0005").unwrap();
+    fs::write(dir.join("capabilities/ev"), "100013").unwrap();
+    fs::write(
+        dir.join("capabilities/key"),
+        "1000000000007 ff9f207ac14057ff febeffdfffefffff fffffffffffffffe",
+    )
+    .unwrap();
+    fs::write(dir.join("capabilities/rel"), "0").unwrap();
+    let hid = t.0.join(parent);
+    fs::create_dir_all(hid.join("hidraw/hidraw77")).unwrap();
+    fs::write(
+        hid.join("uevent"),
+        format!("HID_ID=0005:000028BD:00000202\nHID_UNIQ={addr}"),
+    )
+    .unwrap();
+    fs::write(
+        hid.join("report_descriptor"),
+        descriptor(include_str!("../docs/hardware/descriptors/bt-remote.hex")),
+    )
+    .unwrap();
+    dir
+}
+
+#[test]
+fn bluetooth_identity_is_scan_evidence_never_adapter_location() {
+    use afsun::hardware::bluetooth::probe;
+    for addr in ["", "00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff", "01:22"] {
+        let t = Tree::new();
+        bluetooth_remote(&t, "bt", "event9", addr);
+        assert!(devices::id(&t.scan().devices[0]).is_none());
+    }
+    let t = Tree::new();
+    let dir = bluetooth_remote(&t, "bt", "event9", "aa:11:22:33:44:55");
+    let before = devices::id(&t.scan().devices[0]).unwrap();
+    fs::rename(
+        t.0.join("class/input/event9"),
+        t.0.join("class/input/event19"),
+    )
+    .unwrap();
+    assert_eq!(devices::id(&t.scan().devices[0]).unwrap(), before);
+    fs::write(dir.join("uniq"), "aa:11:22:33:44:56").unwrap();
+    assert!(devices::id(&t.scan().devices[0]).is_none());
+    fs::write(
+        t.0.join("bt/uevent"),
+        "HID_ID=0005:000028BD:00000202\nHID_UNIQ=aa:11:22:33:44:56",
+    )
+    .unwrap();
+    assert_ne!(devices::id(&t.scan().devices[0]).unwrap(), before);
+    bluetooth_remote(&t, "bt2", "event3", "AA:11:22:33:44:56");
+    assert!(
+        t.scan()
+            .devices
+            .iter()
+            .all(|d| d.identification == Identification::Ambiguous && probe(d).is_err())
+    );
+}
+
+#[test]
+fn bluetooth_descriptor_and_usb_enrollment_do_not_cross_transports() {
+    use afsun::hardware::bluetooth::probe;
+    let t = Tree::new();
+    let addr = "aa:11:22:33:44:55";
+    managed_remote(&t, "usb", "event1", "hidraw1", addr);
+    bluetooth_remote(&t, "bt", "event9", addr);
+    for event in ["event3", "event10"] {
+        let s = t.add("bt", event, addr, "adapter");
+        fs::write(s.join("id/bustype"), "0005").unwrap();
+        fs::write(s.join("capabilities/abs"), "7").unwrap();
+    }
+    let scan = t.scan();
+    let bt = &scan.devices[0];
+    assert!(probe(bt).unwrap().ends_with("hidraw77"));
+    let id = devices::id(bt).unwrap();
+    let usb = devices::id(&scan.devices[1]).unwrap();
+    assert_ne!(id, usb);
+    let cfg = devices::edit(&Config::initial().unwrap(), &scan, "enable", &usb).unwrap();
+    let both = devices::edit(&cfg, &scan, "enable", &id).unwrap();
+    let entries = both.devices.as_ref().unwrap();
+    assert_eq!(entries[0].profile, entries[1].profile);
+    assert_eq!(entries[1].driver, "bluetooth-28bd-0202");
+    assert_eq!(
+        entries[1].identity_policy,
+        devices::IdentityPolicy::Bluetooth
+    );
+    assert_eq!(cfg.devices.as_ref().unwrap().len(), 1);
+    let preview = devices::command_at(&cfg, &["preview", &id], &t.0.join("config"), &t.0)
+        .unwrap()
+        .0;
+    assert!(
+        preview.contains("address may change")
+            && preview.contains("descriptor verified")
+            && preview.matches("grab target").count() == 1
+            && preview.contains("K10 ->")
+    );
+    fs::write(
+        t.0.join("bt/report_descriptor"),
+        descriptor(include_str!("../docs/hardware/descriptors/usb-0.hex")),
+    )
+    .unwrap();
+    assert!(probe(bt).is_err());
+    let mut fleet = Fleet::new();
+    fleet.reconcile(&cfg, &scan, |d| {
+        assert_eq!(d.identity.bus, Some(3));
+        Ok(())
+    });
+    assert_eq!(fleet.active.len(), 1);
+}
+
+#[test]
+fn bluetooth_framing_compares_synthetic_snapshots_to_usb_without_using_sibling_reports() {
+    use afsun::hardware::{Decoder, bluetooth::keyboard_frame};
+    let mut decoder = Decoder::default();
+    for (usage, expected) in [(0x1d, "K1"), (0x57, "+"), (0x56, "-")] {
+        let frame = [6, 1, usage, 0, 0, 0, 0, 0];
+        assert!(keyboard_frame(&frame).unwrap());
+        assert_eq!(decoder.decode(&frame).unwrap(), [(expected, true)]);
+        let up = decoder.decode(&[6, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+        assert_eq!(up.len(), usize::from(expected == "K1"));
+    }
+    for id in [1, 9] {
+        assert!(!keyboard_frame(&[id, 0, 0, 0, 0, 0, 0, 0]).unwrap());
+    }
+    assert!(!keyboard_frame(&[7; 10]).unwrap());
+    assert!(keyboard_frame(&[6; 7]).is_err());
+    assert!(keyboard_frame(&[2; 32]).is_err());
+}
+
+#[test]
+fn receiver_serial_collisions_and_invalid_role_bindings_fail_closed() {
+    let t = Tree::new();
+    receiver(&t);
+    let p = t.0.join("usb-12");
+    fs::write(p.join("serial"), "receiver-unit").unwrap();
+    let scan = t.scan();
+    let mut cfg = Config::initial().unwrap();
+    for d in &scan.devices[..2] {
+        cfg = devices::edit(&cfg, &scan, "enable", &devices::id(d).unwrap()).unwrap();
+    }
+    let entries = cfg.devices.as_mut().unwrap();
+    assert_eq!(entries[0].profile, entries[1].profile);
+    entries[0].driver = "usb-mouse".into();
+    assert!(cfg.validate().is_err());
+    let other = keyboard(&t, "usb-13", "event98", "");
+    fs::write(other.join("id/vendor"), "062a").unwrap();
+    fs::write(other.join("id/product"), "4101").unwrap();
+    for (attr, value) in [
+        ("serial", "receiver-unit"),
+        ("idVendor", "062a"),
+        ("idProduct", "4101"),
+    ] {
+        fs::write(t.0.join("usb-13").join(attr), value).unwrap();
+    }
+    let both = t.scan();
+    assert_eq!(
+        both.devices
+            .iter()
+            .filter(|d| d.identification == Identification::Ambiguous)
+            .count(),
+        4
+    );
+    assert!(devices::resolve(&both, &devices::id(&scan.devices[0]).unwrap()).is_err());
+    fs::remove_file(p.join("serial")).unwrap();
+    for i in scan.devices.iter().flat_map(|d| &d.interfaces) {
+        fs::write(i.sysfs.join("phys"), "").unwrap();
+    }
+    assert!(
+        t.scan()
+            .devices
+            .iter()
+            .filter(|d| d.parent == p)
+            .all(|d| devices::id(d).is_none())
+    );
+}
+
+#[test]
+fn bluetooth_capture_rejects_duplicate_keyboard_or_changed_relationship() {
+    use afsun::hardware::bluetooth::probe;
+    let t = Tree::new();
+    let dir = bluetooth_remote(&t, "remote", "event3", "aa:11:22:33:44:55");
+    let duplicate = t.0.join("class/input/event4");
+    fs::create_dir(&duplicate).unwrap();
+    symlink(&dir, duplicate.join("device")).unwrap();
+    assert!(probe(&t.scan().devices[0]).is_err());
+    fs::remove_dir_all(duplicate).unwrap();
+    let mut snapshot = t.scan();
+    let d = &mut snapshot.devices[0];
+    assert!(probe(d).is_ok());
+    d.interfaces[0].sysfs = t.0.join("unrelated/input/input4");
+    assert!(probe(d).is_err());
+    fs::write(dir.join("capabilities/ev"), "100017").unwrap();
+    assert!(probe(&t.scan().devices[0]).is_err());
+}
+
+#[test]
+fn managed_bluetooth_reconnects_with_new_nodes_fresh_filters_and_no_stuck_modifier() {
+    use afsun::hardware::{RemoteDriver, inventory::Driver};
+    let t = Tree::new();
+    let addr = "aa:11:22:33:44:55";
+    bluetooth_remote(&t, "bt", "event9", addr);
+    keyboard(&t, "usb-1", "event4", "wired");
+    let path = t.0.join("config.toml");
+    let scan = t.scan();
+    let bt = &scan.devices[0];
+    assert!(RemoteDriver::supports(bt));
+    assert!(RemoteDriver::select(&scan).unwrap().is_none());
+    let id = devices::id(bt).unwrap();
+    let wired = devices::id(&scan.devices[1]).unwrap();
+    let cfg = devices::edit(&Config::initial().unwrap(), &scan, "enable", &wired).unwrap();
+    assert!(
+        devices::command_at(
+            &cfg,
+            &["enable", &id, "--allow-location-identity"],
+            &path,
+            &t.0
+        )
+        .is_err()
+    );
+    devices::command_at(&cfg, &["enable", &id], &path, &t.0).unwrap();
+    let cfg = Config::load(&path).unwrap();
+    let mut invalid = cfg.clone();
+    invalid.devices.as_mut().unwrap()[1].identity_policy = devices::IdentityPolicy::Serial;
+    assert!(invalid.save(&path).is_err());
+    assert!(Config::load(&path).unwrap() == cfg);
+
+    let mut fleet = Fleet::new();
+    fleet.reconcile(&cfg, &scan, |d| {
+        if d.identity.bus == Some(5) {
+            Err(io::ErrorKind::ResourceBusy.into())
+        } else {
+            Ok(())
+        }
+    });
+    assert!(fleet.active.contains_key(&wired) && fleet.waiting.contains_key(&id));
+    fleet.reconcile(&cfg, &scan, |_| Ok(()));
+    let engine = &mut fleet.active.get_mut(&id).unwrap().engine;
+    assert!(engine.activate("+", 1).unwrap().is_some());
+    let held = engine.press("K5", 2).unwrap();
+    assert_eq!(
+        fleet.owners.merge(&id, held),
+        [Event::Key(KeyCode::KEY_LEFTCTRL, true)]
+    );
+    fs::remove_dir_all(t.0.join("class/input/event9")).unwrap();
+    assert_eq!(
+        fleet.reconcile(&cfg, &t.scan(), |_| panic!()),
+        [Event::Key(KeyCode::KEY_LEFTCTRL, false)]
+    );
+    assert!(fleet.active.contains_key(&wired));
+    bluetooth_remote(&t, "new", "event22", "aa:11:22:33:44:56");
+    fleet.reconcile(&cfg, &t.scan(), |_| panic!("different Bluetooth address"));
+    fs::remove_dir_all(t.0.join("class/input/event22")).unwrap();
+    bluetooth_remote(&t, "again", "event31", addr);
+    let raw = t.0.join("again/hidraw");
+    fs::rename(raw.join("hidraw77"), raw.join("hidraw3")).unwrap();
+    let fresh = t.scan();
+    fleet.reconcile(&cfg, &fresh, |d| {
+        assert_eq!(devices::id(d).unwrap(), id);
+        let (event, raw) = RemoteDriver::managed_interface(d)?;
+        assert!(event.ends_with("event31") && raw.ends_with("hidraw3"));
+        assert_eq!(RemoteDriver::resolve(bt, &fresh)?.0.node, event);
+        Ok(())
+    });
+    let engine = &mut fleet.active.get_mut(&id).unwrap().engine;
+    assert!(engine.activate("-", 3).unwrap().is_some());
+    let held = engine.press("K5", 4).unwrap();
+    fleet.owners.merge(&id, held);
+    let disabled = devices::edit(&cfg, &fresh, "disable", &id).unwrap();
+    assert_eq!(
+        fleet.configure(&disabled),
+        [Event::Key(KeyCode::KEY_LEFTCTRL, false)]
+    );
+    let forgotten = devices::edit(&disabled, &fresh, "forget", &id).unwrap();
+    assert_eq!(forgotten.devices.unwrap().len(), 1);
+    assert!(fleet.active.contains_key(&wired));
+}
+
+#[test]
+fn vendor_mode_transition_reopens_only_selected_remote_and_preserves_other_sessions() {
+    let tree = Tree::new();
+    managed_remote(&tree, "a", "event1", "hidraw5", "first");
+    managed_remote(&tree, "b", "event2", "hidraw6", "second");
+    let snapshot = tree.scan();
+    let first = devices::id(&snapshot.devices[0]).unwrap();
+    let second = devices::id(&snapshot.devices[1]).unwrap();
+    let cfg = devices::edit(&Config::initial().unwrap(), &snapshot, "enable", &first).unwrap();
+    let cfg = devices::edit(&cfg, &snapshot, "enable", &second).unwrap();
+    let mut fleet = Fleet::new();
+    let mut opened = Vec::new();
+    fleet.reconcile_selected(&cfg, &snapshot, |device, mode| {
+        opened.push((devices::id(device).unwrap(), mode));
+        Ok(opened.len())
+    });
+    assert_eq!(opened.len(), 2);
+    let unrelated_source = fleet.active[&second].source;
+
+    let path = tree.0.join("remote-mode.toml");
+    cfg.save(&path).unwrap();
+    let (_, selected) =
+        devices::command_at(&cfg, &["driver-mode", &first, "vendor"], &path, &tree.0).unwrap();
+    let selected = selected.unwrap();
+    assert_eq!(
+        Config::load(&path).unwrap().devices.as_ref().unwrap()[0].remote_mode,
+        devices::RemoteMode::Vendor
+    );
+    assert!(fleet.configure(&selected).is_empty());
+    assert!(!fleet.active.contains_key(&first));
+    assert_eq!(fleet.active[&second].source, unrelated_source);
+    let failed_mode = fleet.reconcile_selected(&selected, &snapshot, |_, mode| {
+        assert_eq!(mode, devices::RemoteMode::Vendor);
+        Err(io::Error::other("simulated vendor activation failure"))
+    });
+    assert!(failed_mode.is_empty());
+    assert!(!fleet.active.contains_key(&first));
+    assert!(fleet.waiting[&first].contains("simulated vendor activation failure"));
+    assert_eq!(fleet.active[&second].source, unrelated_source);
+    fleet.reconcile_selected(&selected, &snapshot, |device, mode| {
+        opened.push((devices::id(device).unwrap(), mode));
+        Ok(opened.len())
+    });
+    assert_eq!(fleet.active[&first].source, 3);
+    assert_eq!(fleet.active[&second].source, unrelated_source);
+    assert_eq!(opened[2], (first.clone(), devices::RemoteMode::Vendor));
+    assert!(fleet.status(Some(&first)).contains("driver_mode=vendor"));
+
+    let standard = devices::target_remote_mode_edit(&selected, &first, "standard-hid").unwrap();
+    fleet.configure(&standard);
+    assert!(!fleet.active.contains_key(&first));
+    assert_eq!(fleet.active[&second].source, unrelated_source);
+}
+
+#[test]
+fn atomic_save_preserves_owner_group_and_private_access() {
+    use std::os::unix::fs::MetadataExt;
+    let t = Tree::new();
+    let path = t.0.join("config.toml");
+    let mut cfg = Config::initial().unwrap();
+    cfg.create(&path).unwrap();
+    for mode in [0o600, 0o400, 0o644] {
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        let before = fs::metadata(&path).unwrap();
+        cfg.log_limit += 1;
+        cfg.save(&path).unwrap();
+        let after = fs::metadata(&path).unwrap();
+        assert_ne!(before.ino(), after.ino());
+        assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
+        assert_eq!(after.mode() & 0o777, mode & 0o600);
+        assert!(Config::load(&path).unwrap() == cfg);
+    }
+}
+
+#[test]
+fn unsafe_atomic_targets_are_rejected_without_changing_original() {
+    let t = Tree::new();
+    let path = t.0.join("config.toml");
+    let mut cfg = Config::initial().unwrap();
+    cfg.create(&path).unwrap();
+    let original = fs::read(&path).unwrap();
+    cfg.log_limit += 1;
+    let link = t.0.join("alias");
+    symlink(&path, &link).unwrap();
+    assert!(cfg.save(&link).is_err());
+    fs::remove_file(&link).unwrap();
+    symlink(&t.0, &link).unwrap();
+    assert!(cfg.save(&link.join("config.toml")).is_err());
+    assert!(cfg.save(&t.0.join("class")).is_err());
+    fs::remove_file(&link).unwrap();
+    fs::hard_link(&path, &link).unwrap();
+    assert!(cfg.save(&path).is_err());
+    assert_eq!(fs::read(&path).unwrap(), original);
+}

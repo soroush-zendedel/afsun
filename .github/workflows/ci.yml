@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - "**"
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Validate (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            arch: x86_64
+            deb_arch: amd64
+          - runner: ubuntu-22.04-arm
+            arch: aarch64
+            deb_arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Install stable Rust, rustfmt, and Clippy
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - name: Verify formatting
+        run: cargo fmt --check
+
+      - name: Check compilation with the lockfile
+        run: cargo check --locked
+
+      - name: Run Rust regression tests
+        run: cargo test --locked
+
+      - name: Run strict Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Run Python regression tests
+        run: python3 -B -m unittest discover -s tests
+
+      - name: Run complete project check
+        run: make check
+
+      - name: Build locked release binary
+        run: cargo build --release --locked
+
+      - name: Build Linux archive and Debian package
+        run: |
+          make package
+          make deb
+          tools/validate-packages.sh "$(cargo pkgid --locked | sed 's/.*@//')" "$(uname -m)" "$(dpkg --print-architecture)"

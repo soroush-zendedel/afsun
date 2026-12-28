@@ -1,5 +1,5 @@
 use crate::daemon;
-use afsun::{Result, engine::Filter};
+use afsun::Result;
 use evdev::{
     EventType, InputEvent, KeyCode, RelativeAxisCode as R, raw_stream::RawDevice,
     uinput::VirtualDevice,
@@ -62,13 +62,7 @@ pub(crate) fn open(model: &str) -> Result<RawDevice> {
     Ok(d)
 }
 
-#[derive(Default)]
-pub(crate) struct WheelFilters([Filter; 2]);
-impl WheelFilters {
-    pub fn accept(&mut self, code: u16, value: i32, us: u64, window: u32) -> bool {
-        !matches!(code, 8 | 11) || self.0[usize::from(code == 11)].accept(us, value > 0, window)
-    }
-}
+pub(crate) use afsun::engine::mouse::WheelFilters;
 
 pub fn run(model: &str, ms: u32) -> Result<()> {
     let mut d = open(model)?;
@@ -79,7 +73,7 @@ pub fn run(model: &str, ms: u32) -> Result<()> {
         .build()?;
     daemon::signals();
     std::thread::sleep(Duration::from_millis(500));
-    d.grab()?;
+    afsun::hardware::evdev_io::exclusive(&mut d)?;
     let start = SystemTime::now();
     if d.get_key_state()?.iter().next().is_some() {
         return Err("release mouse buttons before startup".into());

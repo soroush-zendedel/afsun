@@ -1,8 +1,12 @@
 use afsun::{
     Result,
     config::{Config, button},
+    devices::{self, runtime::Fleet},
     engine::{Engine, Event},
-    hardware::{Decoder, Remote},
+    hardware::{
+        Decoder, Managed, Remote, binding,
+        inventory::{self, Control, Driver as _, Input, Session as _},
+    },
     output::uinput::Output,
 };
 use std::{
@@ -10,7 +14,7 @@ use std::{
     io::{self, Read, Write},
     os::fd::AsRawFd,
     os::unix::{
-        fs::{DirBuilderExt, MetadataExt},
+        fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
         net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
@@ -33,15 +37,19 @@ pub fn signals() {
 pub fn stopping() -> bool {
     STOP.load(Ordering::Relaxed)
 }
-fn socket() -> Result<PathBuf> {
+fn socket_path(create: bool) -> Result<PathBuf> {
     let root = env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .unwrap_or(crate::cli::home()?.join(".cache"));
     let dir = root.join("afsun");
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&dir)?;
+    if create {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)?;
+    } else if !dir.try_exists()? {
+        return Ok(dir.join("control.sock"));
+    }
     let m = fs::symlink_metadata(&dir)?;
     // SAFETY: geteuid has no preconditions.
     if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 {
@@ -50,8 +58,109 @@ fn socket() -> Result<PathBuf> {
     Ok(dir.join("control.sock"))
 }
 pub fn client(request: &str) -> Result<String> {
-    let mut stream = UnixStream::connect(socket()?)
+    let stream = UnixStream::connect(socket_path(true)?)
         .map_err(|e| format!("cannot connect to afsun daemon: {e}"))?;
+    exchange(stream, request)
+}
+
+pub(crate) fn socket_location() -> Result<PathBuf> {
+    socket_path(false)
+}
+
+pub(crate) fn status_readonly() -> Result<String> {
+    read_only_request("status")
+}
+
+fn read_only_request(request: &str) -> Result<String> {
+    let socket = socket_path(false)?;
+    let stream = UnixStream::connect(&socket)
+        .map_err(|e| format!("daemon is not reachable at {}: {e}", socket.display()))?;
+    exchange(stream, request)
+}
+
+/// Structured fields from the daemon's private device-state IPC response.
+/// Unlike `status`, this response is a fixed tabular protocol for clients.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ManagedDeviceState {
+    pub id: String,
+    pub name: String,
+    pub transport: String,
+    pub state: String,
+    pub profile: String,
+    pub capabilities: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RuntimeDeviceSettings {
+    pub id: String,
+    pub profile: String,
+    pub group: String,
+    pub dial: String,
+    pub reversal_ms: Option<u32>,
+}
+
+pub(crate) fn parse_managed_device_states(response: &str) -> Result<Vec<ManagedDeviceState>> {
+    if response.trim() == "none" || response.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    response
+        .lines()
+        .map(|line| {
+            let fields = line.split('\t').collect::<Vec<_>>();
+            if fields.len() != 6 {
+                return Err("malformed managed-device state response".into());
+            }
+            Ok(ManagedDeviceState {
+                id: fields[0].into(),
+                name: fields[1].into(),
+                transport: fields[2].into(),
+                state: fields[3].into(),
+                profile: fields[4].into(),
+                capabilities: fields[5].into(),
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn managed_device_states() -> Result<Vec<ManagedDeviceState>> {
+    let response = read_only_request("wizard list")?;
+    parse_managed_device_states(&response)
+}
+
+pub(crate) fn active_device_settings(id: &str) -> Result<Option<RuntimeDeviceSettings>> {
+    let response = read_only_request(&format!("wizard runtime {id}"))?;
+    parse_runtime_device_settings(&response, id)
+}
+
+fn parse_runtime_device_settings(
+    response: &str,
+    expected_id: &str,
+) -> Result<Option<RuntimeDeviceSettings>> {
+    if response.trim() == "unavailable" {
+        return Ok(None);
+    }
+    let fields = response.trim_end().split('\t').collect::<Vec<_>>();
+    if fields.len() != 5 {
+        return Err("malformed active-device settings response".into());
+    }
+    let settings = RuntimeDeviceSettings {
+        id: fields[0].into(),
+        profile: fields[1].into(),
+        group: fields[2].into(),
+        dial: fields[3].into(),
+        reversal_ms: if fields[4].is_empty() {
+            None
+        } else {
+            Some(fields[4].parse()?)
+        },
+    };
+    if settings.id != expected_id {
+        return Err("active-device settings identity did not match request".into());
+    }
+    Ok(Some(settings))
+}
+
+fn exchange(mut stream: UnixStream, request: &str) -> Result<String> {
     stream.set_read_timeout(Some(Duration::from_secs(3)))?;
     stream.write_all(request.as_bytes())?;
     stream.shutdown(std::net::Shutdown::Write)?;
@@ -66,7 +175,77 @@ pub fn client(request: &str) -> Result<String> {
     Ok(reply)
 }
 
+fn lock_socket(sock: &Path) -> Result<fs::File> {
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(sock.with_extension("lock"))?;
+    let metadata = lock.metadata()?;
+    // SAFETY: geteuid has no preconditions. Refuse a substituted or foreign lock.
+    if !metadata.is_file() || metadata.uid() != unsafe { libc::geteuid() } || metadata.nlink() != 1
+    {
+        return Err("refusing unsafe daemon lock file".into());
+    }
+    if metadata.mode() & 0o7777 != 0o600 {
+        lock.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    lock.try_lock()
+        .map_err(|_| "daemon already running or device update in progress")?;
+    Ok(lock)
+}
+
+fn remove_stale_socket(sock: &Path) -> Result<()> {
+    let metadata = match fs::symlink_metadata(sock) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    // SAFETY: geteuid has no preconditions. Only an owned socket in the private
+    // runtime directory can be removed after the caller has acquired the lock.
+    if !metadata.file_type().is_socket() || metadata.uid() != unsafe { libc::geteuid() } {
+        return Err("refusing to replace a non-socket or foreign daemon path".into());
+    }
+    fs::remove_file(sock)?;
+    Ok(())
+}
+
+pub fn device_command(path: &Path, args: &[&str]) -> Result<String> {
+    if args
+        .iter()
+        .any(|s| s.is_empty() || s.chars().any(char::is_whitespace))
+    {
+        return Err("invalid device argument".into());
+    }
+    let read_only = matches!(args, [] | ["inspect" | "preview", _]);
+    let socket = socket_path(!read_only)?;
+    match UnixStream::connect(&socket) {
+        Ok(stream) => return exchange(stream, &format!("devices {}", args.join(" "))),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) => {}
+        Err(e) => return Err(e.into()),
+    }
+    let _guard = if read_only {
+        None
+    } else {
+        Some(lock_socket(&socket)?)
+    };
+    let cfg = if read_only && !path.try_exists()? {
+        Config::initial()?
+    } else {
+        Config::load(path)?
+    };
+    Ok(devices::command(&cfg, args, path)?.0)
+}
+
 struct Session {
+    persisted: Config,
+    fleet: Fleet<Managed>,
     commands: crate::activity::Commands,
     engine: Engine,
     decoder: Decoder,
@@ -74,19 +253,39 @@ struct Session {
     remote: Option<Remote>,
     since: Instant,
     detail: String,
+    wizard_capture: Option<WizardCapture>,
+    wizard_serial: u64,
+}
+
+struct WizardCapture {
+    token: String,
+    device: String,
+    started: Instant,
+    last_poll: Instant,
+    active: bool,
+    result: Option<String>,
+}
+impl WizardCapture {
+    fn lease_expired(&self) -> bool {
+        self.last_poll.elapsed() > Duration::from_secs(3)
+    }
 }
 impl Session {
-    fn press(&mut self, key: &str) -> Result<Vec<Event>> {
-        let p = &self.engine.cfg.profiles[self.engine.indices().0];
+    fn press(
+        engine: &mut Engine,
+        commands: &mut crate::activity::Commands,
+        since: Instant,
+        simulate: bool,
+        key: &str,
+    ) -> Result<Vec<Event>> {
+        let p = &engine.cfg.profiles[engine.indices().0];
         let context = format!("{}/{}/{}", p.name, p.group, p.mode);
-        let Some((binding, events)) = self
-            .engine
-            .activate(key, self.since.elapsed().as_micros() as u64)?
+        let Some((binding, events)) = engine.activate(key, since.elapsed().as_micros() as u64)?
         else {
             return Ok(vec![]);
         };
-        let status = self.commands.dispatch(&binding, self.output.is_none());
-        if self.engine.cfg.log_limit != 0
+        let status = commands.dispatch(&binding, simulate);
+        if engine.cfg.log_limit != 0
             && let Err(e) = crate::activity::record(&context, key, &binding, status)
         {
             eprintln!("history unavailable: {e}");
@@ -95,17 +294,333 @@ impl Session {
     }
 
     fn emit(&mut self, events: Vec<Event>) -> Result<String> {
-        if let Some(output) = &mut self.output {
-            output.send(&events)?;
+        if let Some(output) = &mut self.output
+            && let Err(error) = output.send(&events)
+        {
+            // A failed release must not leave the virtual devices alive.
+            STOP.store(true, Ordering::Relaxed);
+            return Err(error);
         }
         Ok(format!("{events:?}"))
     }
-    fn release(&mut self) -> Result<()> {
+    fn release(&mut self) -> Result<String> {
+        if let Some(remote) = &mut self.remote {
+            remote.reset();
+        }
         self.decoder = Decoder::default();
         let events = self.engine.release_all();
-        self.emit(events)?;
-        Ok(())
+        self.emit(events)
     }
+
+    fn wizard_devices(&self, cfg: &Config) -> String {
+        let lines = cfg
+            .devices
+            .iter()
+            .flatten()
+            .map(|saved| {
+                let state = if !saved.enabled {
+                    "disabled".to_owned()
+                } else if self.fleet.active.contains_key(&saved.id) {
+                    "connected".to_owned()
+                } else if let Some(reason) = self.fleet.waiting.get(&saved.id) {
+                    format!("paused: {}", reason.replace(['\t', '\n', '\r'], " "))
+                } else {
+                    "disconnected".to_owned()
+                };
+                let profile = self
+                    .fleet
+                    .active
+                    .get(&saved.id)
+                    .map(|active| {
+                        let (pi, _, _) = active.engine.indices();
+                        active.engine.cfg.profiles[pi].name.as_str()
+                    })
+                    .unwrap_or(saved.profile.as_str());
+                let capabilities = match saved.driver.as_str() {
+                    afsun::hardware::RemoteDriver::ID
+                    | afsun::hardware::RemoteDriver::BLUETOOTH_ID => "K1–K10, dial",
+                    afsun::hardware::keyboard::Keyboard::ID => "keyboard keys",
+                    afsun::hardware::mouse::Mouse::ID => "mouse buttons, wheels",
+                    _ => "unsupported",
+                };
+                format!(
+                    "{}\t{}\t{}\t{}\t{}\t{}",
+                    saved.id,
+                    saved.name.replace(['\t', '\n', '\r'], " "),
+                    if saved.driver == afsun::hardware::RemoteDriver::BLUETOOTH_ID {
+                        "Bluetooth"
+                    } else if saved.driver == afsun::hardware::RemoteDriver::ID {
+                        "USB"
+                    } else if saved.id.starts_with("0003-062a-4101") {
+                        "USB wireless receiver"
+                    } else {
+                        "USB"
+                    },
+                    state,
+                    profile,
+                    capabilities
+                )
+            })
+            .collect::<Vec<_>>();
+        if lines.is_empty() {
+            "none".into()
+        } else {
+            lines.join("\n")
+        }
+    }
+
+    fn wizard_runtime(&self, id: &str, cfg: &Config) -> String {
+        let Some(active) = self.fleet.active.get(id) else {
+            return "unavailable".into();
+        };
+        let (profile_index, group_index, mode_index) = active.engine.indices();
+        let profile = &active.engine.cfg.profiles[profile_index];
+        let saved = cfg.devices.iter().flatten().find(|device| device.id == id);
+        let reversal = saved.and_then(|device| {
+            if device.driver == afsun::hardware::mouse::Mouse::ID {
+                Some(active.engine.cfg.wheel_reversal_ms)
+            } else if device.driver == afsun::hardware::RemoteDriver::ID
+                || device.driver == afsun::hardware::RemoteDriver::BLUETOOTH_ID
+            {
+                Some(profile.dial_reversal_ms)
+            } else {
+                None
+            }
+        });
+        format!(
+            "{}\t{}\t{}\t{}\t{}",
+            id,
+            profile.name.replace(['\t', '\n', '\r'], " "),
+            profile.groups[group_index]
+                .name
+                .replace(['\t', '\n', '\r'], " "),
+            profile.modes[mode_index]
+                .name
+                .replace(['\t', '\n', '\r'], " "),
+            reversal.map_or_else(String::new, |value| value.to_string())
+        )
+    }
+
+    fn wizard_binding(&self, id: &str, control: &str, cfg: &Config) -> Result<String> {
+        let active = self.fleet.active.get(id).ok_or("device is not active")?;
+        let (pi, gi, mi) = active.engine.indices();
+        let profile = &active.engine.cfg.profiles[pi];
+        let saved = cfg
+            .devices
+            .iter()
+            .flatten()
+            .find(|device| device.id == id)
+            .ok_or("device is not saved")?;
+        let action = match control {
+            "+" => Some(profile.modes[mi].clockwise.as_str()),
+            "-" => Some(profile.modes[mi].counterclockwise.as_str()),
+            "DIAL_PRESS" => Some(profile.center.as_str()),
+            _ => profile.groups[gi].buttons.get(control).map(String::as_str),
+        };
+        let (action, source) = if saved.bindings.contains_key(control) {
+            (action.unwrap_or("disabled"), "device override")
+        } else if let Some(action) = action {
+            (action, "inherited from profile")
+        } else if matches!(
+            saved.driver.as_str(),
+            afsun::hardware::keyboard::Keyboard::ID | afsun::hardware::mouse::Mouse::ID
+        ) {
+            ("Native passthrough", "unmapped control")
+        } else {
+            ("Unbound", "no profile binding")
+        };
+        let profile_repeat = profile.groups[gi].repeat.get(control).copied();
+        let (repeat, repeat_source) = if let Some(policy) = saved.repeat.get(control).copied() {
+            (Some(policy), "device override")
+        } else if let Some(policy) = profile_repeat {
+            (Some(policy), "inherited from profile")
+        } else {
+            (None, "application default")
+        };
+        let (enabled, delay, interval) = repeat.map_or((false, 300, 100), |policy| {
+            (
+                policy.repeat_enabled,
+                policy.repeat_delay_ms,
+                policy.repeat_interval_ms,
+            )
+        });
+        let cycle = profile.groups[gi].cycles.get(control);
+        let cycle_repeat = profile.groups[gi]
+            .cycle_repeat
+            .get(control)
+            .copied()
+            .unwrap_or_default();
+        let cycle_repeat_source = if saved.cycle_repeat.contains_key(control) {
+            "device override"
+        } else if profile.groups[gi].cycle_repeat.contains_key(control) {
+            "inherited from profile"
+        } else {
+            "application default"
+        };
+        let cycle_repeat_name = match cycle_repeat.mode {
+            afsun::config::CycleRepeatMode::Native => "native",
+            afsun::config::CycleRepeatMode::None => "none",
+            afsun::config::CycleRepeatMode::Cycle => "cycle",
+        };
+        let fallback = if cycle.is_some() {
+            let base_profile = cfg
+                .profiles
+                .iter()
+                .find(|candidate| candidate.name == saved.profile);
+            let base_group = base_profile.and_then(|candidate| {
+                candidate.groups.iter().find(|group| {
+                    saved
+                        .group
+                        .as_ref()
+                        .map_or(group.name == candidate.group, |name| &group.name == name)
+                })
+            });
+            let base_dial = base_profile.and_then(|candidate| {
+                candidate.modes.iter().find(|mode| {
+                    saved
+                        .dial
+                        .as_ref()
+                        .map_or(mode.name == candidate.mode, |name| &mode.name == name)
+                })
+            });
+            saved
+                .bindings
+                .get(control)
+                .map(String::as_str)
+                .or_else(|| match control {
+                    "+" => base_dial.map(|mode| mode.clockwise.as_str()),
+                    "-" => base_dial.map(|mode| mode.counterclockwise.as_str()),
+                    _ => {
+                        base_group.and_then(|group| group.buttons.get(control).map(String::as_str))
+                    }
+                })
+                .unwrap_or({
+                    if matches!(
+                        saved.driver.as_str(),
+                        afsun::hardware::keyboard::Keyboard::ID | afsun::hardware::mouse::Mouse::ID
+                    ) {
+                        "Native passthrough"
+                    } else {
+                        "Unbound"
+                    }
+                })
+        } else {
+            action
+        };
+        let cycle_source = if saved.disabled_cycles.contains(control) {
+            "disabled by device override"
+        } else if saved.cycles.contains_key(control) {
+            "device override"
+        } else if cycle.is_some() {
+            "inherited from profile"
+        } else {
+            "none"
+        };
+        let action = cycle.map_or(action.to_owned(), |actions| {
+            format!("Cycle ({} actions)", actions.len())
+        });
+        let source = if cycle.is_some() {
+            cycle_source
+        } else {
+            source
+        };
+        Ok(format!(
+            "{action}\t{source}\t{}\t{}\t{delay}\t{interval}\t{repeat_source}\t{}\t{cycle_source}\t{fallback}\t{:?}\t{}\t{}\t{cycle_repeat_source}",
+            profile.name,
+            if enabled { "enabled" } else { "disabled" },
+            cycle.map_or_else(String::new, |actions| actions.join("\u{1f}")),
+            cycle_repeat_name,
+            cycle_repeat.repeat_delay_ms,
+            cycle_repeat.repeat_interval_ms,
+        ))
+    }
+
+    fn start_wizard_capture(&mut self, id: &str) -> Result<String> {
+        if self.wizard_capture.is_some() {
+            return Err("another binding capture is already in progress".into());
+        }
+        let saved = self
+            .persisted
+            .devices
+            .iter()
+            .flatten()
+            .find(|device| device.id == id && device.enabled)
+            .ok_or("device is not an enabled saved device")?;
+        let _ = saved;
+        let active = self
+            .fleet
+            .active
+            .get_mut(id)
+            .ok_or("device is not connected and active")?;
+        // Clear this device's old synthetic holds before suspending its actions.
+        let release = active.engine.release_all();
+        let release = self.fleet.owners.merge(id, release);
+        self.emit(release)?;
+        self.wizard_serial = self.wizard_serial.wrapping_add(1);
+        let token = format!("{}-{}", self.wizard_serial, self.since.elapsed().as_nanos());
+        let now = Instant::now();
+        self.wizard_capture = Some(WizardCapture {
+            token: token.clone(),
+            device: id.into(),
+            started: now,
+            last_poll: now,
+            active: true,
+            result: None,
+        });
+        Ok(format!("capture {token}"))
+    }
+
+    fn wizard_poll(&mut self, token: &str) -> Result<String> {
+        let capture = self
+            .wizard_capture
+            .as_mut()
+            .ok_or("no binding capture is active")?;
+        if capture.token != token {
+            return Err("binding capture token mismatch".into());
+        }
+        capture.last_poll = Instant::now();
+        if capture.active && capture.started.elapsed() >= Duration::from_secs(45) {
+            capture.active = false;
+            capture.result = Some("capture timed out".into());
+        }
+        if let Some(result) = &capture.result {
+            if result.starts_with("detected ") {
+                return Ok(result.clone());
+            }
+            return Err(result.clone().into());
+        }
+        Ok("waiting".into())
+    }
+
+    fn capture_managed_inputs(&mut self, id: &str, inputs: Vec<Input>) -> Vec<Input> {
+        let Some(capture) = self
+            .wizard_capture
+            .as_mut()
+            .filter(|capture| capture.device == id && capture.active)
+        else {
+            return inputs;
+        };
+        let (candidate, motion) = crate::wizard::route_capture_batch(inputs);
+        if let Some(control) = candidate {
+            capture.result = Some(format!("detected {control}"));
+            capture.active = false;
+        }
+        // Source controls and scrolls are suppressed during capture. Mouse X/Y
+        // frames still flow through the normal engine so pointer use is intact.
+        motion
+    }
+
+    fn wizard_disconnected(&mut self, id: &str, reason: &str) {
+        if let Some(capture) = self
+            .wizard_capture
+            .as_mut()
+            .filter(|capture| capture.device == id && capture.active)
+        {
+            capture.active = false;
+            capture.result = Some(format!("device disconnected during capture: {reason}"));
+        }
+    }
+
     fn handle(&mut self, request: &str, path: &Path) -> Result<String> {
         let words: Vec<_> = request.split_whitespace().collect();
         let (i, g, m) = self.engine.indices();
@@ -113,10 +628,217 @@ impl Session {
         let p = &mut cfg.profiles[i];
         let mut save = false;
         match words.as_slice() {
+            ["wizard", "list"] => return Ok(self.wizard_devices(&cfg)),
+            ["wizard", "runtime", id] => return Ok(self.wizard_runtime(id, &cfg)),
+            ["wizard", "capture", id] => return self.start_wizard_capture(id),
+            ["wizard", "poll", token] => return self.wizard_poll(token),
+            ["wizard", "cancel", token] | ["wizard", "done", token] => {
+                if self
+                    .wizard_capture
+                    .as_ref()
+                    .is_some_and(|capture| capture.token == *token)
+                {
+                    self.wizard_capture = None;
+                    return Ok("capture closed".into());
+                }
+                return Err("binding capture token mismatch".into());
+            }
+            ["wizard", "binding", id, control] => {
+                return self.wizard_binding(id, control, &cfg);
+            }
+            ["devices", args @ ..] => {
+                if matches!(
+                    args,
+                    [
+                        "enable"
+                            | "disable"
+                            | "forget"
+                            | "profile"
+                            | "group"
+                            | "dial"
+                            | "reversal-ms"
+                            | "driver-mode"
+                            | "bind"
+                            | "unbind"
+                            | "inherit-binding"
+                            | "disable-binding"
+                            | "repeat"
+                            | "cycle"
+                            | "cycle-config"
+                            | "cycle-repeat",
+                        ..
+                    ]
+                ) && Config::load(path)? != self.persisted
+                {
+                    return Err(
+                        "configuration changed on disk, reload before editing devices".into(),
+                    );
+                }
+                if let ["inspect", id] = args {
+                    let text = devices::command(&cfg, args, path)?.0;
+                    if let Some(active) = self.fleet.active.get(*id) {
+                        return Ok(format!(
+                            "{text}\n{}",
+                            runtime_inspection(&active.engine, &cfg, id)
+                        ));
+                    }
+                    return Ok(format!("{text}\nRuntime unavailable · no active session"));
+                }
+                let (mut text, changes) = devices::command(&cfg, args, path)?;
+                if let Some(next) = changes {
+                    let target = args.get(1).copied();
+                    self.apply(next)?;
+                    if let Some(id) = target {
+                        return Ok(format!("{text}\n{}", self.fleet.status(Some(id))));
+                    }
+                } else {
+                    text.push_str(&self.fleet.status(args.get(1).copied()));
+                }
+                return Ok(text);
+            }
+            ["cycle", profile, group, control, "list"] => {
+                let (_, message) =
+                    devices::profile_cycle_edit(&cfg, profile, group, control, &["list"])?;
+                return Ok(message);
+            }
+            ["cycle", profile, group, control, operation @ ..] => {
+                if Config::load(path)? != self.persisted {
+                    return Err(
+                        "configuration changed on disk, reload before editing cycles".into(),
+                    );
+                }
+                let (next, message) =
+                    devices::profile_cycle_edit(&cfg, profile, group, control, operation)?;
+                next.save(path)?;
+                self.apply(next)?;
+                return Ok(format!("{message}\n{}", self.engine.status()));
+            }
+            ["cycle-repeat", profile, group, control, "inherit"] => {
+                if Config::load(path)? != self.persisted {
+                    return Err(
+                        "configuration changed on disk, reload before editing cycle repeat".into(),
+                    );
+                }
+                let next = devices::profile_cycle_repeat_edit(&cfg, profile, group, control, None)?;
+                next.save(path)?;
+                self.apply(next)?;
+                return Ok(format!(
+                    "restored default cycle repeat mode for {control}\n{}",
+                    self.engine.status()
+                ));
+            }
+            [
+                "cycle-repeat",
+                profile,
+                group,
+                control,
+                mode @ ("native" | "none"),
+            ] => {
+                if Config::load(path)? != self.persisted {
+                    return Err(
+                        "configuration changed on disk, reload before editing cycle repeat".into(),
+                    );
+                }
+                let policy = devices::cycle_repeat_policy(mode, None, None)?;
+                let next = devices::profile_cycle_repeat_edit(
+                    &cfg,
+                    profile,
+                    group,
+                    control,
+                    Some(policy),
+                )?;
+                next.save(path)?;
+                self.apply(next)?;
+                return Ok(format!(
+                    "saved {mode} cycle repeat mode for {control}\n{}",
+                    self.engine.status()
+                ));
+            }
+            ["cycle-repeat", profile, group, control, "cycle"] => {
+                if Config::load(path)? != self.persisted {
+                    return Err(
+                        "configuration changed on disk, reload before editing cycle repeat".into(),
+                    );
+                }
+                let policy = devices::cycle_repeat_policy("cycle", None, None)?;
+                let next = devices::profile_cycle_repeat_edit(
+                    &cfg,
+                    profile,
+                    group,
+                    control,
+                    Some(policy),
+                )?;
+                next.save(path)?;
+                self.apply(next)?;
+                return Ok(format!(
+                    "saved cycle repeat for {control} (300 ms delay, 100 ms interval)\n{}",
+                    self.engine.status()
+                ));
+            }
+            [
+                "cycle-repeat",
+                profile,
+                group,
+                control,
+                "cycle",
+                delay,
+                interval,
+            ] => {
+                if Config::load(path)? != self.persisted {
+                    return Err(
+                        "configuration changed on disk, reload before editing cycle repeat".into(),
+                    );
+                }
+                let policy = devices::cycle_repeat_policy("cycle", Some(delay), Some(interval))?;
+                let next = devices::profile_cycle_repeat_edit(
+                    &cfg,
+                    profile,
+                    group,
+                    control,
+                    Some(policy),
+                )?;
+                next.save(path)?;
+                self.apply(next)?;
+                return Ok(format!(
+                    "saved cycle repeat for {control} ({delay} ms delay, {interval} ms interval)\n{}",
+                    self.engine.status()
+                ));
+            }
             ["status"] => {
+                if cfg.devices.is_some() {
+                    return Ok(if self.output.is_none() {
+                        format!(
+                            "{} managed {} active {} {} bash={} log_limit={}",
+                            self.detail,
+                            self.fleet.active.len(),
+                            self.fleet.status(None),
+                            self.engine.status(),
+                            self.commands.enabled,
+                            cfg.log_limit
+                        )
+                    } else {
+                        format!(
+                            "{} managed {} active {} bash={} log_limit={}",
+                            self.detail,
+                            self.fleet.active.len(),
+                            self.fleet.status(None),
+                            self.commands.enabled,
+                            cfg.log_limit
+                        )
+                    });
+                }
                 return Ok(format!(
                     "{} {} bash={} log_limit={}",
-                    self.detail,
+                    if cfg.devices.is_some() {
+                        format!(
+                            "{} managed {} active {}",
+                            self.detail,
+                            self.fleet.active.len(),
+                            self.fleet.status(None)
+                        )
+                    } else {
+                        self.detail.clone()
+                    },
                     self.engine.status(),
                     self.commands.enabled,
                     cfg.log_limit
@@ -141,13 +863,15 @@ impl Session {
             }
             ["save"] => {
                 cfg.save(path)?;
+                self.persisted = cfg;
                 return Ok(format!("saved {}", path.display()));
             }
             ["reload"] => cfg = Config::load(path)?,
             ["tap" | "press" | "release", key] if self.output.is_none() => {
                 let mut events = vec![];
                 if words[0] != "release" {
-                    events = self.press(key)?
+                    events =
+                        Self::press(&mut self.engine, &mut self.commands, self.since, true, key)?
                 }
                 if words[0] != "press" {
                     events.extend(self.engine.up(key))
@@ -155,16 +879,15 @@ impl Session {
                 return Ok(format!("{} {}", self.emit(events)?, self.engine.status()));
             }
             ["disconnect"] if self.output.is_none() => {
-                self.decoder = Decoder::default();
-                let events = self.engine.release_all();
-                return self.emit(events);
+                return self.release();
             }
             ["report", bytes @ ..] if self.output.is_none() => {
                 let data = bytes
                     .iter()
                     .map(|b| u8::from_str_radix(b, 16))
                     .collect::<std::result::Result<Vec<_>, _>>()?;
-                let events = self.report(&data)?;
+                let inputs = self.decoder.inputs(&data)?;
+                let events = self.dispatch(inputs)?;
                 return Ok(format!("{events:?} {}", self.engine.status()));
             }
             ["bind", key, value] => {
@@ -172,16 +895,30 @@ impl Session {
                     "DIAL_PRESS" => p.center = value.to_string(),
                     "+" => p.modes[m].clockwise = value.to_string(),
                     "-" => p.modes[m].counterclockwise = value.to_string(),
-                    k if button(k) => {
+                    k if button(k)
+                        || afsun::config::keyboard_key(k)
+                        || afsun::config::mouse_control(k) =>
+                    {
                         p.groups[g].buttons.insert(k.into(), value.to_string());
                     }
-                    _ => return Err("expected K1..K10, DIAL_PRESS, + or -".into()),
+                    _ => {
+                        return Err(
+                            "expected BTN_*, WHEEL_*, KEY_*, K1..K10, DIAL_PRESS, + or -".into(),
+                        );
+                    }
                 }
+                save = true;
+            }
+            ["unbind", key]
+                if afsun::config::keyboard_key(key) || afsun::config::mouse_control(key) =>
+            {
+                p.groups[g].buttons.remove(*key);
                 save = true;
             }
             ["unbind", key] => return self.handle(&format!("bind {key} disabled"), path),
             ["wheel-ms", value] => {
                 cfg.wheel_reversal_ms = value.parse()?;
+                cfg.wheel_reversal_is_default = false;
                 save = true;
             }
             ["dial-confirmations", value] => {
@@ -190,10 +927,12 @@ impl Session {
             }
             ["dial-ms", value] => {
                 p.dial_reversal_ms = value.parse()?;
+                p.dial_reversal_is_default = false;
                 save = true;
             }
             [kind, "list" | "modes"] => return Ok(self.engine.names(kind)?.join(" ")),
             [kind, "rename", from, to] => {
+                let shared_profile = p.name.clone();
                 let index = self
                     .engine
                     .names(kind)?
@@ -210,6 +949,32 @@ impl Session {
                     *selected = to.to_string();
                 }
                 *name = to.to_string();
+                if *kind == "profile" {
+                    for d in cfg
+                        .devices
+                        .iter_mut()
+                        .flatten()
+                        .filter(|d| d.profile == *from)
+                    {
+                        d.profile = to.to_string();
+                    }
+                } else if *kind == "group" {
+                    for d in
+                        cfg.devices.iter_mut().flatten().filter(|d| {
+                            d.profile == shared_profile && d.group.as_deref() == Some(from)
+                        })
+                    {
+                        d.group = Some(to.to_string());
+                    }
+                } else if *kind == "dial" {
+                    for d in
+                        cfg.devices.iter_mut().flatten().filter(|d| {
+                            d.profile == shared_profile && d.dial.as_deref() == Some(from)
+                        })
+                    {
+                        d.dial = Some(to.to_string());
+                    }
+                }
                 save = true;
             }
             [kind, "delete", name] => {
@@ -255,6 +1020,11 @@ impl Session {
                 save = true;
             }
             [kind, "activate", target] | [kind, target @ ("next" | "previous")] => {
+                if cfg.devices.is_some() && self.output.is_some() {
+                    return Err(
+                        format!("managed live sessions use afsun devices {kind} ID VALUE").into(),
+                    );
+                }
                 let events = self.engine.select(kind, target)?;
                 self.emit(events)?;
                 return Ok(self.engine.status());
@@ -265,17 +1035,73 @@ impl Session {
         if save {
             cfg.save(path)?
         }
-        self.release()?;
-        self.engine = Engine::new(cfg);
+        self.apply(cfg)?;
         Ok(self.engine.status())
     }
-    fn report(&mut self, data: &[u8]) -> Result<Vec<Event>> {
+    fn apply(&mut self, cfg: Config) -> Result<()> {
+        if self.engine.cfg.devices.is_some() && cfg.devices.is_none() {
+            return Err("restart explicitly to return to legacy mode".into());
+        }
+        if self.engine.cfg.devices.is_none() || self.output.is_none() {
+            self.release()?;
+        }
+        if cfg.devices.is_some() {
+            self.remote = None;
+            let releases = self.fleet.configure(&cfg);
+            self.emit(releases)?;
+            if self.output.is_some() {
+                self.detail = "live".into();
+            }
+        }
+        self.persisted = cfg.clone();
+        self.engine = Engine::new(cfg);
+        Ok(())
+    }
+    fn dispatch(&mut self, inputs: Vec<Input>) -> Result<Vec<Event>> {
+        Self::map_inputs(
+            &mut self.engine,
+            &mut self.commands,
+            self.since,
+            self.output.is_none(),
+            inputs,
+        )
+    }
+    fn map_inputs(
+        engine: &mut Engine,
+        commands: &mut crate::activity::Commands,
+        since: Instant,
+        simulate: bool,
+        inputs: Vec<Input>,
+    ) -> Result<Vec<Event>> {
         let mut events = vec![];
-        for (key, down) in self.decoder.decode(data)? {
+        for input in inputs {
+            if let Input::PointerFrame(frame) = input {
+                let now_us = since.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+                let (actions, batch) = engine.pointer_frame_at(frame, now_us)?;
+                for action in actions {
+                    commands.dispatch(&action, simulate);
+                }
+                events.extend(batch);
+                continue;
+            }
+            if matches!(
+                input,
+                Input::Press(Control::Key(_))
+                    | Input::Release(Control::Key(_))
+                    | Input::Repeat(Control::Key(_))
+            ) {
+                let (action, batch) = engine.keyboard(input, since.elapsed().as_micros() as u64)?;
+                if let Some(action) = action {
+                    commands.dispatch(&action, simulate);
+                }
+                events.extend(batch);
+                continue;
+            }
+            let (key, down) = binding(input)?;
             if down {
-                events.extend(self.press(key)?);
+                events.extend(Self::press(engine, commands, since, simulate, key)?);
             } else {
-                events.extend(self.engine.up(key))
+                events.extend(engine.up(key))
             }
         }
         Ok(events)
@@ -294,11 +1120,64 @@ impl Session {
         stream.write_all(reply.as_bytes())?;
         Ok(())
     }
+    fn process_read(&mut self, result: io::Result<Vec<Input>>, ready: i16) -> Result<String> {
+        match result {
+            Ok(inputs) => {
+                let events = self.dispatch(inputs)?;
+                self.emit(events)
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock && ready == libc::POLLIN => {
+                Ok(String::new())
+            }
+            Err(e) => {
+                let released = self.release()?;
+                self.remote = None;
+                self.detail = "disconnected".into();
+                // Preserve the fatal error for malformed keyboard frames.
+                if e.kind() == io::ErrorKind::InvalidData {
+                    return Err(e.into());
+                }
+                Ok(released)
+            }
+        }
+    }
     fn serve(&mut self, listener: UnixListener, path: &Path) -> Result<()> {
         let mut next = Instant::now();
         while !stopping() {
             self.commands.reap();
-            if self.output.is_some() && self.remote.is_none() && Instant::now() >= next {
+            if self.engine.cfg.devices.is_some() && self.output.is_some() && Instant::now() >= next
+            {
+                next = Instant::now() + Duration::from_secs(1);
+                let releases = match inventory::scan() {
+                    Ok(snapshot) => {
+                        self.detail = "live".into();
+                        self.fleet.reconcile_selected(
+                            &self.engine.cfg,
+                            &snapshot,
+                            Managed::open_selected,
+                        )
+                    }
+                    Err(e) => {
+                        self.detail = format!("inventory unavailable: {e}");
+                        self.fleet.stop()
+                    }
+                };
+                self.emit(releases)?;
+                if let Some(id) = self
+                    .wizard_capture
+                    .as_ref()
+                    .filter(|capture| {
+                        capture.active && !self.fleet.active.contains_key(&capture.device)
+                    })
+                    .map(|capture| capture.device.clone())
+                {
+                    self.wizard_disconnected(&id, "saved interface is no longer active");
+                }
+            } else if self.engine.cfg.devices.is_none()
+                && self.output.is_some()
+                && self.remote.is_none()
+                && Instant::now() >= next
+            {
                 next = Instant::now() + Duration::from_secs(1);
                 match Remote::connect() {
                     Ok(Some(r)) => {
@@ -309,7 +1188,24 @@ impl Session {
                     Err(e) => self.detail = format!("waiting: {e}"),
                 }
             }
-            let mut fds = [
+            if self
+                .wizard_capture
+                .as_ref()
+                .is_some_and(WizardCapture::lease_expired)
+            {
+                self.wizard_capture = None;
+            }
+            let now_us = self.since.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+            let next_repeat = self
+                .engine
+                .next_repeat_us()
+                .into_iter()
+                .chain(self.fleet.next_repeat_us())
+                .min();
+            let poll_timeout = next_repeat.map_or(200, |due| {
+                due.saturating_sub(now_us).div_ceil(1000).min(200) as i32
+            });
+            let mut fds = vec![
                 libc::pollfd {
                     fd: listener.as_raw_fd(),
                     events: libc::POLLIN,
@@ -321,8 +1217,17 @@ impl Session {
                     revents: 0,
                 },
             ];
-            // SAFETY: both entries remain live for the bounded poll.
-            if unsafe { libc::poll(fds.as_mut_ptr(), 2, 200) } < 0 {
+            let ids: Vec<_> = self.fleet.active.keys().cloned().collect();
+            for slot in self.fleet.active.values() {
+                fds.push(libc::pollfd {
+                    fd: slot.source.fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+            }
+            // SAFETY: all entries remain live for the bounded poll.
+            if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, poll_timeout) } < 0
+            {
                 let e = io::Error::last_os_error();
                 if e.kind() == io::ErrorKind::Interrupted {
                     continue;
@@ -330,53 +1235,218 @@ impl Session {
                 return Err(e.into());
             }
             if fds[1].revents != 0 {
-                let input = self.remote.as_mut().unwrap().read();
-                match input {
-                    Ok(bytes) => {
-                        let events = self.report(&bytes)?;
-                        self.emit(events)?;
+                let input = self.remote.as_mut().unwrap().next_input();
+                self.process_read(input, fds[1].revents)?;
+            }
+            for (id, fd) in ids.iter().zip(&fds[2..]) {
+                if fd.revents == 0 {
+                    continue;
+                }
+                let result = self
+                    .fleet
+                    .active
+                    .get_mut(id)
+                    .expect("polled fleet session remains active")
+                    .source
+                    .next_input();
+                let events = match result {
+                    Ok(batch) => {
+                        let routed = self.capture_managed_inputs(id, batch);
+                        let slot = self.fleet.active.get_mut(id).unwrap();
+                        let events = Self::map_inputs(
+                            &mut slot.engine,
+                            &mut self.commands,
+                            self.since,
+                            false,
+                            routed,
+                        )?;
+                        self.fleet.owners.merge(id, events)
                     }
                     Err(e)
-                        if e.kind() == io::ErrorKind::WouldBlock
-                            && fds[1].revents == libc::POLLIN => {}
-                    Err(_) => {
-                        self.release()?;
-                        self.remote = None;
-                        self.detail = "disconnected".into();
+                        if e.kind() == io::ErrorKind::WouldBlock && fd.revents == libc::POLLIN =>
+                    {
+                        continue;
                     }
-                }
+                    Err(e) => {
+                        self.wizard_disconnected(id, &e.to_string());
+                        self.fleet.waiting.insert(id.clone(), e.to_string());
+                        self.fleet.remove(id)
+                    }
+                };
+                self.emit(events)?;
             }
             if fds[0].revents & libc::POLLIN != 0 {
                 let (stream, _) = listener.accept()?;
                 if let Err(e) = self.request(stream, path) {
                     eprintln!("control request: {e}")
                 }
+                if stopping() {
+                    break;
+                }
+            }
+            // Read ready releases and apply IPC changes before firing timers,
+            // avoiding a repeat after a release already queued by the device.
+            let now_us = self.since.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+            let mut repeated = self.engine.advance_time(now_us)?;
+            repeated.extend(self.fleet.advance_time(now_us)?);
+            if !repeated.is_empty() {
+                self.emit(repeated)?;
             }
         }
         Ok(())
     }
 }
-struct SocketGuard(PathBuf);
+
+fn runtime_inspection(engine: &Engine, cfg: &Config, id: &str) -> String {
+    let (pi, gi, mi) = engine.indices();
+    let profile = &engine.cfg.profiles[pi];
+    let saved = cfg.devices.iter().flatten().find(|d| d.id == id);
+    let driver = saved.map(|d| d.driver.as_str()).unwrap_or("");
+    let group_source = if saved.is_some_and(|d| d.group.is_some()) {
+        "device override"
+    } else {
+        "profile inherited"
+    };
+    let mut text = format!(
+        "Runtime active profile={} group={} group_source={group_source}",
+        profile.name, profile.groups[gi].name,
+    );
+    if driver == afsun::hardware::RemoteDriver::ID
+        || driver == afsun::hardware::RemoteDriver::BLUETOOTH_ID
+    {
+        let dial_source = if saved.is_some_and(|d| d.dial.is_some()) {
+            "device override"
+        } else {
+            "profile inherited"
+        };
+        let reversal_source = if saved.is_some_and(|d| d.reversal_ms.is_some()) {
+            "device override"
+        } else if profile.dial_reversal_is_default {
+            "application default"
+        } else {
+            "profile value"
+        };
+        text.push_str(&format!(
+            " dial={} dial_source={dial_source} reversal={} ms reversal_source={reversal_source}",
+            profile.modes[mi].name, profile.dial_reversal_ms
+        ));
+    } else if driver == afsun::hardware::mouse::Mouse::ID {
+        let reversal_source = if saved.is_some_and(|d| d.reversal_ms.is_some()) {
+            "device override"
+        } else if engine.cfg.wheel_reversal_is_default {
+            "application default"
+        } else {
+            "shared configuration"
+        };
+        text.push_str(&format!(
+            " wheel_reversal={} ms reversal_source={reversal_source}",
+            engine.cfg.wheel_reversal_ms
+        ));
+    }
+    text
+}
+
+#[cfg(test)]
+mod runtime_inspection_tests {
+    use super::*;
+    #[test]
+    fn reports_active_runtime_mode_and_reversal_window() {
+        let mut cfg = Config::initial().unwrap();
+        cfg.devices = Some(vec![afsun::devices::SavedDevice {
+            id: "id".into(),
+            identity_policy: Default::default(),
+            driver: "usb-28bd-0202".into(),
+            remote_mode: Default::default(),
+            name: "remote".into(),
+            enabled: true,
+            profile: "personal".into(),
+            group: None,
+            dial: None,
+            bindings: Default::default(),
+            repeat: Default::default(),
+            cycles: Default::default(),
+            disabled_cycles: Default::default(),
+            cycle_repeat: Default::default(),
+            reversal_ms: Some(10),
+        }]);
+        let mut engine = Engine::new(cfg.clone());
+        engine.select("dial", "scroll").unwrap();
+        for p in &mut engine.cfg.profiles {
+            p.dial_reversal_ms = 200;
+        }
+        let text = runtime_inspection(&engine, &cfg, "id");
+        assert!(text.contains("profile=personal group=drawing group_source=profile inherited dial=scroll dial_source=profile inherited reversal=200 ms reversal_source=device override"));
+    }
+
+    #[test]
+    fn reports_application_default_when_profile_filter_was_omitted() {
+        let mut cfg = Config::initial().unwrap();
+        cfg.devices = Some(vec![afsun::devices::SavedDevice {
+            id: "id".into(),
+            identity_policy: Default::default(),
+            driver: "usb-28bd-0202".into(),
+            remote_mode: Default::default(),
+            name: "remote".into(),
+            enabled: true,
+            profile: "personal".into(),
+            group: None,
+            dial: None,
+            bindings: Default::default(),
+            repeat: Default::default(),
+            cycles: Default::default(),
+            disabled_cycles: Default::default(),
+            cycle_repeat: Default::default(),
+            reversal_ms: None,
+        }]);
+        cfg.profiles[0].dial_reversal_is_default = true;
+        let engine = Engine::new(cfg.clone());
+        assert!(runtime_inspection(&engine, &cfg, "id").contains(
+            "dial=zoom dial_source=profile inherited reversal=10 ms reversal_source=application default"
+        ));
+    }
+}
+struct SocketGuard {
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+    uid: u32,
+}
+impl SocketGuard {
+    fn new(path: PathBuf) -> Result<Self> {
+        let metadata = fs::symlink_metadata(&path)?;
+        // SAFETY: geteuid has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        if !metadata.file_type().is_socket() || metadata.uid() != uid {
+            return Err("daemon socket is not an owned Unix socket".into());
+        }
+        Ok(Self {
+            path,
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            uid,
+        })
+    }
+}
 impl Drop for SocketGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        if let Ok(metadata) = fs::symlink_metadata(&self.path)
+            && metadata.file_type().is_socket()
+            && metadata.uid() == self.uid
+            && metadata.dev() == self.device
+            && metadata.ino() == self.inode
+        {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 pub fn run(path: &Path, simulate: bool, allow_bash: bool) -> Result<()> {
     let commands = crate::activity::Commands::new(allow_bash && !simulate)?;
     let cfg = Config::load(path)?;
-    let sock = socket()?;
-    let lock = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(sock.with_extension("lock"))?;
-    lock.try_lock().map_err(|_| "daemon already running")?;
-    if sock.exists() {
-        fs::remove_file(&sock)?
-    }
+    let sock = socket_path(true)?;
+    let _lock = lock_socket(&sock)?;
+    remove_stale_socket(&sock)?;
     let listener = UnixListener::bind(&sock)?;
-    let _guard = SocketGuard(sock);
+    let _guard = SocketGuard::new(sock.clone())?;
     signals();
     let output = if simulate {
         None
@@ -386,17 +1456,53 @@ pub fn run(path: &Path, simulate: bool, allow_bash: bool) -> Result<()> {
         Some(out)
     };
     let mut state = Session {
+        fleet: Fleet::new(),
         commands,
+        persisted: cfg.clone(),
         engine: Engine::new(cfg),
         decoder: Decoder::default(),
         remote: None,
         output,
         since: Instant::now(),
         detail: if simulate { "simulation" } else { "starting" }.into(),
+        wizard_capture: None,
+        wizard_serial: 0,
     };
     let result = state.serve(listener, path);
+    let releases = state.fleet.stop();
+    state.emit(releases)?;
     state.release()?;
     result
+}
+
+pub fn stop() -> Result<String> {
+    let socket = socket_path(false)?;
+    let reply = client("stop")?;
+    if reply.trim() != "stopping" {
+        return Err(format!("unexpected daemon stop response: {}", reply.trim()).into());
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let socket_gone = match fs::symlink_metadata(&socket) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+            Ok(_) => false,
+            Err(error) => return Err(error.into()),
+        };
+        if socket_gone {
+            match lock_socket(&socket) {
+                Ok(lock) => {
+                    drop(lock);
+                    return Ok("stopped".into());
+                }
+                Err(error) if error.to_string().contains("already running") => {}
+                Err(error) => return Err(error),
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err("daemon did not finish shutdown within 10 seconds; inspect `afsun status` and `afsun doctor`".into());
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
 }
 
 pub fn start(option: Option<&str>) -> Result<()> {
@@ -443,4 +1549,273 @@ pub fn start(option: Option<&str>) -> Result<()> {
     let _ = child.kill();
     let _ = child.wait();
     Err("daemon startup timed out".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use afsun::config::DEFAULT;
+
+    #[test]
+    fn managed_device_state_protocol_accepts_empty_inventory_sentinel() {
+        assert!(parse_managed_device_states("none").unwrap().is_empty());
+        assert!(parse_managed_device_states("").unwrap().is_empty());
+        let state = parse_managed_device_states(
+            "id-1\tShortcut Remote\tBluetooth\tconnected\tpersonal\tK1–K10, dial",
+        )
+        .unwrap();
+        assert_eq!(state.len(), 1);
+        assert_eq!(state[0].id, "id-1");
+        assert_eq!(state[0].transport, "Bluetooth");
+        assert_eq!(state[0].state, "connected");
+        assert!(parse_managed_device_states("id-1\tmissing-fields").is_err());
+    }
+
+    #[test]
+    fn runtime_device_state_protocol_distinguishes_active_and_unavailable_settings() {
+        assert!(
+            parse_runtime_device_settings("unavailable", "id-1")
+                .unwrap()
+                .is_none()
+        );
+        let settings =
+            parse_runtime_device_settings("id-1\tpersonal\tdrawing\tscroll\t200", "id-1")
+                .unwrap()
+                .unwrap();
+        assert_eq!(settings.id, "id-1");
+        assert_eq!(settings.profile, "personal");
+        assert_eq!(settings.group, "drawing");
+        assert_eq!(settings.dial, "scroll");
+        assert_eq!(settings.reversal_ms, Some(200));
+        assert!(parse_runtime_device_settings("id-1\tpersonal", "id-1").is_err());
+        assert!(
+            parse_runtime_device_settings("different\tpersonal\tdrawing\tscroll\t200", "id-1")
+                .is_err()
+        );
+    }
+
+    fn simulated() -> Session {
+        let mut cfg =
+            Config::parse(&DEFAULT.replace("K4 = \"Space\"", "K4 = \"Mouse.LeftClick\"")).unwrap();
+        cfg.log_limit = 0;
+        Session {
+            fleet: Fleet::new(),
+            commands: crate::activity::Commands::new(false).unwrap(),
+            persisted: cfg.clone(),
+            engine: Engine::new(cfg),
+            decoder: Decoder::default(),
+            remote: None,
+            output: None,
+            since: Instant::now(),
+            detail: "simulation".into(),
+            wizard_capture: None,
+            wizard_serial: 0,
+        }
+    }
+
+    fn hold(state: &mut Session) {
+        let inputs = state.decoder.inputs(&[6, 1, 0x2c, 0, 0, 0, 0, 0]);
+        let emitted = state.process_read(inputs, libc::POLLIN).unwrap();
+        assert_eq!(emitted, "[Key(BTN_LEFT, true), Key(KEY_LEFTCTRL, true)]");
+    }
+
+    #[test]
+    fn read_failure_and_termination_release_in_reverse_order_once() {
+        let mut state = simulated();
+        let released = "[Key(KEY_LEFTCTRL, false), Key(BTN_LEFT, false)]";
+        for kind in [
+            io::ErrorKind::UnexpectedEof,
+            io::ErrorKind::Other,
+            io::ErrorKind::WouldBlock,
+        ] {
+            hold(&mut state);
+            assert!(
+                state
+                    .process_read(Err(io::ErrorKind::WouldBlock.into()), libc::POLLIN)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(
+                state.process_read(Err(kind.into()), libc::POLLHUP).unwrap(),
+                released
+            );
+            assert_eq!(state.release().unwrap(), "[]");
+        }
+        hold(&mut state);
+        assert_eq!(state.release().unwrap(), released);
+        assert_eq!(state.release().unwrap(), "[]");
+    }
+
+    #[test]
+    fn malformed_report_cleans_up_before_propagating_failure() {
+        let mut state = simulated();
+        hold(&mut state);
+        let invalid = state.decoder.inputs(&[6, 1]);
+        assert!(state.process_read(invalid, libc::POLLIN).is_err());
+        assert_eq!(state.release().unwrap(), "[]");
+        hold(&mut state);
+        state.release().unwrap();
+    }
+
+    #[test]
+    fn wizard_lists_saved_devices_without_enrolling_or_opening_them() {
+        let mut state = simulated();
+        let mut cfg = state.persisted.clone();
+        cfg.devices = Some(vec![afsun::devices::SavedDevice {
+            id: "0003-03f0-334a-p7573622d303030303a30303a31342e302d31".into(),
+            identity_policy: afsun::devices::IdentityPolicy::Location,
+            driver: afsun::hardware::keyboard::Keyboard::ID.into(),
+            remote_mode: Default::default(),
+            name: "HP Keyboard".into(),
+            enabled: true,
+            profile: cfg.active_profile.clone(),
+            group: None,
+            dial: None,
+            bindings: Default::default(),
+            repeat: Default::default(),
+            cycles: Default::default(),
+            disabled_cycles: Default::default(),
+            cycle_repeat: Default::default(),
+            reversal_ms: None,
+        }]);
+        state.persisted = cfg.clone();
+        state.engine = Engine::new(cfg);
+        let listing = state.handle("wizard list", Path::new("unused")).unwrap();
+        assert!(listing.contains("HP Keyboard\tUSB\tdisconnected\tpersonal\tkeyboard keys"));
+        assert!(state.fleet.active.is_empty());
+        assert!(state.wizard_capture.is_none());
+        assert!(
+            state
+                .handle(
+                    "wizard capture 0003-03f0-334a-p7573622d303030303a30303a31342e302d31",
+                    Path::new("unused")
+                )
+                .is_err()
+        );
+        assert!(state.wizard_capture.is_none());
+    }
+
+    #[test]
+    fn wizard_capture_rejects_competing_requests_and_expires_after_client_loss() {
+        let mut state = simulated();
+        let now = Instant::now();
+        state.wizard_capture = Some(WizardCapture {
+            token: "one".into(),
+            device: "device-1".into(),
+            started: now,
+            last_poll: now,
+            active: true,
+            result: None,
+        });
+        assert!(state.start_wizard_capture("device-2").is_err());
+        assert_eq!(state.wizard_capture.as_ref().unwrap().token, "one");
+        assert_eq!(state.wizard_poll("one").unwrap(), "waiting");
+        assert!(state.wizard_poll("other").is_err());
+        state.wizard_disconnected("device-1", "read error");
+        assert!(
+            state
+                .wizard_poll("one")
+                .unwrap_err()
+                .to_string()
+                .contains("disconnected")
+        );
+    }
+
+    #[test]
+    fn wizard_capture_timeout_cancel_and_abandoned_client_are_bounded() {
+        let mut state = simulated();
+        let now = Instant::now();
+        state.wizard_capture = Some(WizardCapture {
+            token: "timeout".into(),
+            device: "device-1".into(),
+            started: now - Duration::from_secs(46),
+            last_poll: now,
+            active: true,
+            result: None,
+        });
+        assert!(
+            state
+                .wizard_poll("timeout")
+                .unwrap_err()
+                .to_string()
+                .contains("timed out")
+        );
+        state.wizard_capture = Some(WizardCapture {
+            token: "cancel".into(),
+            device: "device-1".into(),
+            started: now,
+            last_poll: now - Duration::from_secs(4),
+            active: true,
+            result: None,
+        });
+        assert!(state.wizard_capture.as_ref().unwrap().lease_expired());
+        assert_eq!(
+            state
+                .handle("wizard cancel cancel", Path::new("unused"))
+                .unwrap(),
+            "capture closed"
+        );
+        assert!(state.wizard_capture.is_none());
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_path_tests {
+    use super::*;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = env::temp_dir().join(format!("afsun-lock-test-{label}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn daemon_lock_rejects_duplicate_owner_until_released() {
+        let dir = temp_dir("duplicate");
+        let socket = dir.join("control.sock");
+        let first = lock_socket(&socket).unwrap();
+        assert!(lock_socket(&socket).is_err());
+        drop(first);
+        let second = lock_socket(&socket).unwrap();
+        drop(second);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stale_cleanup_refuses_non_socket_paths() {
+        let dir = temp_dir("stale-file");
+        let socket = dir.join("control.sock");
+        fs::write(&socket, "keep me").unwrap();
+        assert!(remove_stale_socket(&socket).is_err());
+        assert_eq!(fs::read_to_string(&socket).unwrap(), "keep me");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stale_owned_socket_is_removed_only_after_locking() {
+        let dir = temp_dir("stale-socket");
+        let socket = dir.join("control.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        drop(listener);
+        let lock = lock_socket(&socket).unwrap();
+        remove_stale_socket(&socket).unwrap();
+        assert!(!socket.exists());
+        drop(lock);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn socket_cleanup_does_not_unlink_a_replacement_path() {
+        let dir = temp_dir("socket-replacement");
+        let socket = dir.join("control.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let guard = SocketGuard::new(socket.clone()).unwrap();
+        drop(listener);
+        fs::remove_file(&socket).unwrap();
+        fs::write(&socket, "replacement").unwrap();
+        drop(guard);
+        assert_eq!(fs::read_to_string(&socket).unwrap(), "replacement");
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

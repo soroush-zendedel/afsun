@@ -67,6 +67,157 @@ reports, repeat the isolated action, and distinguish release reports from center
 button activity. The first mapping should record observed report IDs and bytes,
 evdev codes, press/release behavior, and confidence for each control.
 
+## Dial-center evidence and controlled comparison
+
+The saved USB observations still do not identify a center event. Report
+`06 00 00 00 00 00 00 00` also occurred as a neutral/release state, and the
+old captures do not label it as a center action. The USB descriptor set
+contains keyboard, pointer, digitizer and vendor reports, but no center usage
+has been verified.
+
+The owner has now physically confirmed this Bluetooth sequence: center press
+produces `06 00 00 00 00 00 00 00`, no further report appears while held, and
+release produces the same report. It repeats. The preserved
+`owner-labeled center capture` capture contains four such neutral reports in two
+pairs, at approximately 3.332/3.458 seconds and 5.496/5.624 seconds. This is
+owner-confirmed evidence for two Bluetooth center clicks, but the bytes
+themselves do not encode press versus release. A separate earlier Bluetooth
+capture (`earlier unlabeled Bluetooth capture`, whose neutral runs were not labeled as center)
+contains three consecutive neutral frames after a negative dial report and
+twelve consecutive neutral frames after a positive dial report. The latter
+run spans approximately 43.599–44.874 seconds. Thus repeated neutral reports
+also occur in an unlabeled post-dial stream; counting adjacent neutral frames
+cannot by itself identify a center click. The Bluetooth descriptor has report
+IDs 9, 1, 6 and 7; matching USB and Bluetooth product IDs do not establish
+equal center behavior.
+
+A stateful toggle is not currently safe. A neutral following a held key is
+already a key release; a neutral after a dial report may be dial release or
+idle. Once the decoder has no held key, both those neutral frames and a center
+press/release are byte-identical. A missed first or second center report can
+invert a toggle, and reconnect must clear any held center state. The current
+evidence also does not establish simultaneous key/dial behavior while center
+is held. The production decoder therefore still does not convert a neutral
+report into `DIAL_PRESS`. The simulator's `DIAL_PRESS` behavior is not
+hardware evidence.
+
+### Offline candidate replay
+
+`tools/center-candidate.py` is an offline hypothesis checker only. It pairs
+EV_KEY release records with the nearest neutral report using a symmetric
+read-time window, tolerating either log order. It then tries a stateful toggle
+for unmatched neutrals. Run it against preserved captures without touching
+the originals:
+
+```sh
+CAPTURE_CENTER_CORRELATED=/path/to/correlated-capture \
+CAPTURE_CENTER_RAW=/path/to/raw-center-capture \
+CAPTURE_EARLIER=/path/to/earlier-capture \
+CAPTURE_BUTTONS=/path/to/button-capture
+python3 -B tools/center-candidate.py --sweep \
+  "$CAPTURE_CENTER_CORRELATED" \
+  "$CAPTURE_CENTER_RAW" \
+  "$CAPTURE_EARLIER" "$CAPTURE_BUTTONS"
+```
+
+The latest trace `tMeFgQ` produced two candidate clicks for 1, 5, 25 and
+100 ms correlation windows. Its two center edges had no nearby EV_KEY event;
+K1/K5 releases and dial-release neutrals did. In the rapid reversal section,
+event reads precede HID reads by microseconds and neighboring reports share
+release/press events, which is why the replay uses a symmetric window and
+nearest-report assignment. The smaller center trace `pScvBX` also yields two
+pairs but contains no evdev records, so those matches are raw-only and cannot
+validate event correlation.
+
+The earlier `H4xx2l` capture was a button/dial test without a labeled center
+phase. Its raw-only stateful replay yields seven candidate pairs from neutral
+bursts; these are false-positive risk, not seven verified presses. `LdzrmE`
+yields none. The previous captures do not contain evdev records, so the tool
+prints that correlation is unavailable. Window stability on one center trace
+does not establish correctness under buffering, overlap, loss or reconnect.
+Candidate output must never be treated as a live binding event.
+
+Run the transports separately with the live Afsun daemon stopped. Do not have
+both transports connected at once for this comparison. Keep the wired HP
+keyboard and mouse available, close sensitive applications, and use an empty
+workspace. The diagnostic emits no synthetic events. Stop immediately if a
+factory shortcut affects an application. Do not use `sudo` if the current
+account already has the specific remote interfaces' read access.
+
+### USB 28bd:0202
+
+`afsun test` verifies one USB remote, temporarily grabs only that remote's
+three evdev interfaces, and reads its three hidraw interfaces. The capture
+shows raw bytes and non-sync evdev activity in the dedicated center phase.
+Other readers of hidraw can still see reports. Save the complete trace outside
+the repository:
+
+```sh
+log=$(mktemp "$HOME/afsun-usb-center.XXXXXX") || exit 1
+python3 tools/capture-controls.py --grab --seconds 120 | tee -i "$log"
+```
+
+Release every remote control. The script verifies one USB 28bd:0202 parent,
+grabs only its evdev interfaces, and logs all raw and input events for 120
+seconds. It does not interpret or inject them. Keep the remote idle for 25
+seconds; then make five center clicks with varied holds, press/release K1
+three times, and make five slow dial steps. Finish with one K1 hold while
+clicking center, then hold center while pressing/releasing K1 and making one
+slow dial turn. Leave the remainder idle. Mark each action's approximate
+time in a separate note. Ctrl+C exits and closing descriptors releases grabs.
+The saved trace is outside the repository. Do not assume the USB result will
+match Bluetooth.
+
+### Native Bluetooth 28bd:0202
+
+The controlled Bluetooth capture verifies the Bluetooth identity, descriptor,
+and related interfaces. With `--grab`, it temporarily grabs only the verified
+remote keyboard interface; mouse and stylus interfaces are opened read-only
+for event observation and remain ungrabbed. It reads the remote's shared
+hidraw interface, so report IDs from sibling functions are logged too. Every
+line identifies its input path or raw report ID, timestamp, bytes and (for raw
+reports) the existing decoder's explicitly labeled USB hypothesis. No new
+report signature is inferred. Factory behavior from ungrabbed siblings may
+still reach the desktop.
+
+```sh
+log=$(mktemp "$HOME/afsun-bt-center.XXXXXX") || exit 1
+afsun bluetooth-test --grab --seconds 120 | tee -i "$log"
+```
+
+At START, leave the remote idle for 25 seconds. Make five center clicks with
+varied holds (about 0.1, 1 and 3 seconds), then press/release K1 three times
+and make five slow dial steps. Finish with one K1 hold while clicking center,
+then hold center while pressing/releasing K1 and making one slow dial turn.
+Leave the remainder idle. Mark each action's approximate time separately and
+check raw IDs and evdev event lines in the complete log. Ctrl+C ends early and
+releases resources. The keyboard is grabbed; mouse and stylus are not. Stop
+if their factory actions interrupt the test. Do not infer that an absent event
+in one run proves the control cannot be exposed.
+
+To settle stateful decoding, repeat transport-specific captures with these
+additional labeled phases: (1) at least 30 seconds untouched; (2) five
+ordinary button press/release cycles, then five isolated dial steps followed
+by at least 15 seconds idle; (3) center taps with varied holds, confirming
+which reports occur during hold; (4) hold a normal button while clicking
+center, testing both release orders; (5) hold center while pressing/releasing
+a normal button, then while making one slow dial turn; (6) disconnect after
+center press and reconnect before releasing it. Record action boundaries and
+compare raw reports and evdev events. Do not deliberately cause report loss
+on physical hardware. Offline tests must cover dropped-first/dropped-second
+sequences before any pairing logic is accepted. Current captures already
+show that neutral counts and fixed timing cannot serve as the distinguishing
+signal; new evidence must identify another reliable state/context boundary.
+
+Compare idle, center-only and ordinary-button phases independently for USB
+and Bluetooth; do not share state or a signature across transports. The
+Bluetooth evidence confirms a repeatable pair but does not yet show that the
+pair remains distinguishable during overlaps or after missing reports. A
+candidate decoder must avoid false activations on ordinary key/dial releases,
+idle duplicates and restart/reconnect, and must define safe recovery after an
+incomplete pair. Preserve both transport captures. Do not map neutral or a
+guessed byte pattern to `DIAL_PRESS` until those criteria are met.
+
 ## Observed USB reports
 
 In afsun-ordered.log, hidraw3 report 06 and event10 showed ten isolated

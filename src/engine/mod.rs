@@ -3,12 +3,15 @@ use crate::{
     config::{Config, button},
 };
 use evdev::KeyCode as K;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, PartialEq, Clone)]
 pub enum Event {
+    Relative(u16, i32),
+    FrameEnd,
     Key(K, bool),
     Scroll(i32, i32),
+    Repeat(K),
 }
 pub enum Action {
     Keys(Vec<K>),
@@ -61,6 +64,7 @@ pub fn action(s: &str) -> Result<Action> {
             let mut keys = vec![];
             for word in s.split('+') {
                 let code = match word {
+                    k if crate::config::mouse_button(k) => k.parse::<K>().unwrap(),
                     "Ctrl" => K::KEY_LEFTCTRL,
                     "Shift" => K::KEY_LEFTSHIFT,
                     "Alt" => K::KEY_LEFTALT,
@@ -69,13 +73,18 @@ pub fn action(s: &str) -> Result<Action> {
                     "Mouse.LeftClick" => K::BTN_LEFT,
                     "Mouse.RightClick" => K::BTN_RIGHT,
                     "Mouse.MiddleClick" => K::BTN_MIDDLE,
-                    _ => format!("KEY_{}", word.to_ascii_uppercase())
-                        .parse::<K>()
-                        .map_err(|_| format!("unknown action or key {word:?}"))?,
+                    _ => format!(
+                        "KEY_{}",
+                        word.strip_prefix("KEY_")
+                            .unwrap_or(word)
+                            .to_ascii_uppercase()
+                    )
+                    .parse::<K>()
+                    .map_err(|_| format!("unknown action or key {word:?}"))?,
                 };
                 if code == K::KEY_UNKNOWN
                     || code.0 == 0
-                    || code.0 > 255 && !matches!(code, K::BTN_LEFT | K::BTN_RIGHT | K::BTN_MIDDLE)
+                    || code.0 > 255 && !(272..=279).contains(&code.0)
                     || keys.contains(&code)
                 {
                     return Err(format!("unsupported or repeated key {word}").into());
@@ -143,17 +152,37 @@ impl DialFilter {
         true
     }
 }
+pub mod mouse;
 pub struct Engine {
+    mouse: mouse::MouseState,
     pub cfg: Config,
     held: BTreeMap<String, Vec<K>>,
+    repeaters: BTreeMap<String, RepeatState>,
+    native_repeat_suppressed: BTreeSet<String>,
+    cycle_positions: BTreeMap<String, usize>,
     down: Vec<K>,
     dial: DialFilter,
+}
+#[derive(Clone)]
+struct RepeatState {
+    kind: RepeatKind,
+    cycle_actions: Option<Vec<String>>,
+    next_us: u64,
+}
+#[derive(Clone, Copy, PartialEq)]
+enum RepeatKind {
+    Binding(crate::config::RepeatPolicy),
+    Cycle(crate::config::CycleRepeatPolicy),
 }
 impl Engine {
     pub fn new(cfg: Config) -> Self {
         Self {
             cfg,
+            mouse: Default::default(),
             held: BTreeMap::new(),
+            repeaters: BTreeMap::new(),
+            native_repeat_suppressed: BTreeSet::new(),
+            cycle_positions: BTreeMap::new(),
             down: vec![],
             dial: DialFilter::default(),
         }
@@ -189,6 +218,9 @@ impl Engine {
         })
     }
     pub fn select(&mut self, kind: &str, target: &str) -> Result<Vec<Event>> {
+        self.switch(kind, target, true)
+    }
+    fn switch(&mut self, kind: &str, target: &str, release: bool) -> Result<Vec<Event>> {
         let names = self.names(kind)?;
         let (i, g, m) = self.indices();
         let index = match kind {
@@ -204,7 +236,7 @@ impl Engine {
             _ => return Err(format!("unknown {kind} {target}").into()),
         };
         let mut out = vec![];
-        if kind != "dial" {
+        if release && kind != "dial" {
             out = self.release_all();
         }
         let p = &mut self.cfg.profiles[i];
@@ -214,10 +246,21 @@ impl Engine {
             _ => p.mode = selected,
         }
         self.dial = DialFilter::default();
+        self.cycle_positions.clear();
         Ok(out)
+    }
+    pub fn reset_dial_filter(&mut self) {
+        self.dial = DialFilter::default();
+    }
+    pub fn reset_wheel_filter(&mut self) {
+        self.mouse = Default::default();
     }
     pub fn release_all(&mut self) -> Vec<Event> {
         self.held.clear();
+        self.repeaters.clear();
+        self.native_repeat_suppressed.clear();
+        self.cycle_positions.clear();
+        self.mouse = Default::default();
         self.dial = DialFilter::default();
         self.down
             .drain(..)
@@ -226,6 +269,8 @@ impl Engine {
             .collect()
     }
     pub fn up(&mut self, key: &str) -> Vec<Event> {
+        self.repeaters.remove(key);
+        self.native_repeat_suppressed.remove(key);
         let mut out = vec![];
         if let Some(keys) = self.held.remove(key) {
             for k in keys.into_iter().rev() {
@@ -249,29 +294,107 @@ impl Engine {
         }
         let (i, g, m) = self.indices();
         let p = &self.cfg.profiles[i];
-        let binding = match key {
-            "DIAL_PRESS" => &p.center,
-            "+" | "-" => {
-                if !self
-                    .dial
-                    .accept(us, key == "+", p.dial_reversal_ms, p.dial_confirmations)
-                {
-                    return Ok(None);
+        if matches!(key, "+" | "-")
+            && !self
+                .dial
+                .accept(us, key == "+", p.dial_reversal_ms, p.dial_confirmations)
+        {
+            return Ok(None);
+        }
+        let cycles = p.groups[g].cycles.get(key).cloned();
+        let cycle_policy = p.groups[g]
+            .cycle_repeat
+            .get(key)
+            .copied()
+            .unwrap_or_default();
+        let cycle_index = cycles
+            .as_ref()
+            .map(|actions| self.cycle_positions.get(key).copied().unwrap_or(0) % actions.len());
+        let binding = if let (Some(actions), Some(index)) = (&cycles, cycle_index) {
+            actions[index].as_str()
+        } else {
+            match key {
+                k if crate::config::mouse_control(k) => {
+                    p.groups[g].buttons.get(k).map(String::as_str).unwrap_or(k)
                 }
-                if key == "+" {
-                    &p.modes[m].clockwise
-                } else {
-                    &p.modes[m].counterclockwise
+                "DIAL_PRESS" => &p.center,
+                "+" | "-" => {
+                    if key == "+" {
+                        &p.modes[m].clockwise
+                    } else {
+                        &p.modes[m].counterclockwise
+                    }
                 }
+                k if crate::config::keyboard_key(k) => p.groups[g]
+                    .buttons
+                    .get(k)
+                    .ok_or("missing keyboard binding")?,
+                k if button(k) => p.groups[g]
+                    .buttons
+                    .get(k)
+                    .map(String::as_str)
+                    .unwrap_or("disabled"),
+                _ => return Err(format!("unknown control {key}").into()),
             }
-            k if button(k) => p.groups[g]
-                .buttons
-                .get(k)
-                .map(String::as_str)
-                .unwrap_or("disabled"),
-            _ => return Err(format!("unknown control {key}").into()),
         };
         let binding = binding.to_owned();
+        let changes_selection = matches!(action(&binding)?, Action::Switch(..));
+        let repeat_policy = p.groups[g]
+            .repeat
+            .get(key)
+            .copied()
+            .filter(|policy| policy.repeat_enabled);
+        if cycles.is_some() && cycle_policy.mode == crate::config::CycleRepeatMode::Cycle {
+            let events = self.pulse_binding(&binding)?;
+            self.held.insert(key.into(), vec![]);
+            self.repeaters.insert(
+                key.into(),
+                RepeatState {
+                    kind: RepeatKind::Cycle(cycle_policy),
+                    cycle_actions: cycles.clone(),
+                    next_us: us.saturating_add(u64::from(cycle_policy.repeat_delay_ms) * 1000),
+                },
+            );
+            if let Some(actions) = cycles
+                && !changes_selection
+                && self.indices() == (i, g, m)
+            {
+                self.cycle_positions
+                    .insert(key.into(), (cycle_index.unwrap_or(0) + 1) % actions.len());
+            }
+            return Ok(Some((binding, events)));
+        }
+        if cycles.is_some() && cycle_policy.mode == crate::config::CycleRepeatMode::None {
+            self.native_repeat_suppressed.insert(key.into());
+            if matches!(
+                action(&binding)?,
+                Action::Keys(_) | Action::Scroll(..) | Action::Sequence(_)
+            ) {
+                let events = self.pulse_binding(&binding)?;
+                self.held.insert(key.into(), vec![]);
+                if let Some(actions) = cycles
+                    && !changes_selection
+                    && self.indices() == (i, g, m)
+                {
+                    self.cycle_positions
+                        .insert(key.into(), (cycle_index.unwrap_or(0) + 1) % actions.len());
+                }
+                return Ok(Some((binding, events)));
+            }
+        }
+        if let Some(policy) = repeat_policy {
+            let events = self.pulse_binding(&binding)?;
+            self.held.insert(key.into(), vec![]);
+            self.repeaters.insert(
+                key.into(),
+                RepeatState {
+                    kind: RepeatKind::Binding(policy),
+                    cycle_actions: None,
+                    next_us: us.saturating_add(u64::from(policy.repeat_delay_ms) * 1000),
+                },
+            );
+            return Ok(Some((binding, events)));
+        }
         let mut out = vec![];
         let mut held = vec![];
         match action(&binding)? {
@@ -292,7 +415,13 @@ impl Engine {
                     }
                 }
             }
-            Action::Switch(kind, target) => out = self.select(kind, target)?,
+            Action::Switch(kind, target) => {
+                out = self.switch(
+                    kind,
+                    target,
+                    !key.starts_with("KEY_") && !crate::config::mouse_control(key),
+                )?
+            }
             Action::Scroll(x, y) => out.push(Event::Scroll(x, y)),
             Action::Keys(keys) => {
                 for &k in &keys {
@@ -305,9 +434,252 @@ impl Engine {
             }
         }
         self.held.insert(key.into(), held);
+        if let (Some(actions), Some(index)) = (cycles, cycle_index)
+            && !changes_selection
+            && self.indices() == (i, g, m)
+        {
+            self.cycle_positions
+                .insert(key.into(), (index + 1) % actions.len());
+        }
         if matches!(key, "+" | "-") {
             out.extend(self.up(key))
         }
         Ok(Some((binding, out)))
+    }
+
+    fn pulse_keys(&mut self, keys: Vec<K>, out: &mut Vec<Event>) {
+        let fresh: Vec<_> = keys
+            .iter()
+            .copied()
+            .filter(|key| !self.down.contains(key))
+            .collect();
+        let pointer_button = fresh.iter().any(|key| key.0 >= 272);
+        out.extend(fresh.iter().map(|&key| Event::Key(key, true)));
+        if pointer_button {
+            out.push(Event::FrameEnd);
+        }
+        for key in keys {
+            let modifier = matches!(
+                key,
+                K::KEY_LEFTCTRL
+                    | K::KEY_RIGHTCTRL
+                    | K::KEY_LEFTSHIFT
+                    | K::KEY_RIGHTSHIFT
+                    | K::KEY_LEFTALT
+                    | K::KEY_RIGHTALT
+                    | K::KEY_LEFTMETA
+                    | K::KEY_RIGHTMETA
+            );
+            if self.down.contains(&key) && key.0 < 256 && !modifier {
+                out.push(Event::Repeat(key));
+            }
+        }
+        out.extend(fresh.into_iter().rev().map(|key| Event::Key(key, false)));
+    }
+
+    fn pulse_binding(&mut self, binding: &str) -> Result<Vec<Event>> {
+        let mut out = Vec::new();
+        match action(binding)? {
+            Action::Keys(keys) => self.pulse_keys(keys, &mut out),
+            Action::Scroll(x, y) => out.push(Event::Scroll(x, y)),
+            Action::Sequence(items) => {
+                for item in items {
+                    match item {
+                        Action::Keys(keys) => self.pulse_keys(keys, &mut out),
+                        Action::Scroll(x, y) => out.push(Event::Scroll(x, y)),
+                        _ => return Err("hold-to-repeat action is not repeatable".into()),
+                    }
+                }
+            }
+            _ => return Err("hold-to-repeat action is not repeatable".into()),
+        }
+        Ok(out)
+    }
+
+    /// Run due hold-to-repeat activations. Missed intervals are not replayed
+    /// in a burst: each call emits at most one action per held source.
+    pub fn advance_time(&mut self, now_us: u64) -> Result<Vec<Event>> {
+        let sources: Vec<_> = self.repeaters.keys().cloned().collect();
+        let mut out = Vec::new();
+        for source in sources {
+            let (profile_index, group_index, _) = self.indices();
+            let profile = &self.cfg.profiles[profile_index];
+            let group = &profile.groups[group_index];
+            let Some(state) = self.repeaters.get(&source).cloned() else {
+                continue;
+            };
+            if now_us < state.next_us {
+                continue;
+            }
+            match state.kind {
+                RepeatKind::Binding(policy) => {
+                    let effective = group.repeat.get(&source).copied();
+                    if effective != Some(policy) || !policy.repeat_enabled {
+                        self.repeaters.remove(&source);
+                        continue;
+                    }
+                    let binding = match source.as_str() {
+                        "DIAL_PRESS" => profile.center.as_str(),
+                        control if crate::config::mouse_control(control) => group
+                            .buttons
+                            .get(control)
+                            .map(String::as_str)
+                            .unwrap_or(control),
+                        control
+                            if crate::config::button(control)
+                                || crate::config::keyboard_key(control) =>
+                        {
+                            group
+                                .buttons
+                                .get(control)
+                                .map(String::as_str)
+                                .unwrap_or("disabled")
+                        }
+                        _ => "disabled",
+                    }
+                    .to_owned();
+                    out.extend(self.pulse_binding(&binding)?);
+                    if let Some(state) = self.repeaters.get_mut(&source) {
+                        state.next_us =
+                            now_us.saturating_add(u64::from(policy.repeat_interval_ms) * 1000);
+                    }
+                }
+                RepeatKind::Cycle(policy) => {
+                    let effective = group.cycle_repeat.get(&source).copied().unwrap_or_default();
+                    let Some(actions) = group.cycles.get(&source).cloned() else {
+                        self.repeaters.remove(&source);
+                        continue;
+                    };
+                    if effective != policy
+                        || policy.mode != crate::config::CycleRepeatMode::Cycle
+                        || state.cycle_actions.as_ref() != Some(&actions)
+                    {
+                        self.repeaters.remove(&source);
+                        continue;
+                    }
+                    let index =
+                        self.cycle_positions.get(&source).copied().unwrap_or(0) % actions.len();
+                    let binding = actions[index].clone();
+                    out.extend(self.pulse_binding(&binding)?);
+                    self.cycle_positions
+                        .insert(source.clone(), (index + 1) % actions.len());
+                    if let Some(state) = self.repeaters.get_mut(&source) {
+                        state.next_us =
+                            now_us.saturating_add(u64::from(policy.repeat_interval_ms) * 1000);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn next_repeat_us(&self) -> Option<u64> {
+        self.repeaters.values().map(|state| state.next_us).min()
+    }
+
+    /// Replace saved settings in place, resetting only cycle positions whose
+    /// effective action list changed in the currently selected profile/group.
+    pub fn configure(&mut self, cfg: Config) {
+        let (old_pi, old_gi, old_mi) = self.indices();
+        let profile_name = self.cfg.profiles[old_pi].name.clone();
+        let group_name = self.cfg.profiles[old_pi].groups[old_gi].name.clone();
+        let mode_name = self.cfg.profiles[old_pi].modes[old_mi].name.clone();
+        let old_cycles = self.cfg.profiles[old_pi].groups[old_gi].cycles.clone();
+        let new_profile = cfg.profiles.iter().find(|p| p.name == profile_name);
+        let context_changed =
+            new_profile.is_none_or(|p| p.group != group_name || p.mode != mode_name);
+        let new_cycles = new_profile
+            .and_then(|p| p.groups.iter().find(|g| g.name == p.group))
+            .map(|g| g.cycles.clone());
+        let new_group = new_profile.and_then(|p| p.groups.iter().find(|g| g.name == p.group));
+        if context_changed {
+            self.cycle_positions.clear();
+            self.repeaters.clear();
+        } else if let Some(new_cycles) = new_cycles {
+            self.cycle_positions
+                .retain(|control, _| old_cycles.get(control) == new_cycles.get(control));
+            let old_group = &self.cfg.profiles[old_pi].groups[old_gi];
+            self.repeaters.retain(|control, state| {
+                let Some(new_group) = new_group else {
+                    return false;
+                };
+                match state.kind {
+                    RepeatKind::Binding(policy) => {
+                        old_group.repeat.get(control) == Some(&policy)
+                            && new_group.repeat.get(control) == Some(&policy)
+                    }
+                    RepeatKind::Cycle(policy) => {
+                        old_group
+                            .cycle_repeat
+                            .get(control)
+                            .copied()
+                            .unwrap_or_default()
+                            == policy
+                            && new_group
+                                .cycle_repeat
+                                .get(control)
+                                .copied()
+                                .unwrap_or_default()
+                                == policy
+                            && old_group.cycles.get(control) == new_group.cycles.get(control)
+                            && state.cycle_actions.as_ref() == new_group.cycles.get(control)
+                    }
+                }
+            });
+        } else {
+            self.cycle_positions.clear();
+            self.repeaters.clear();
+        }
+        self.cfg = cfg;
+    }
+}
+
+impl Engine {
+    /// Passthrough participates in the same held-key accounting as shortcuts.
+    pub fn keyboard(
+        &mut self,
+        input: crate::hardware::inventory::Input,
+        us: u64,
+    ) -> Result<(Option<String>, Vec<Event>)> {
+        use crate::hardware::inventory::{Control::Key, Input};
+        let code = match input {
+            Input::Press(Key(k)) | Input::Release(Key(k)) | Input::Repeat(Key(k))
+                if (1..=255).contains(&k) =>
+            {
+                K(k)
+            }
+            _ => return Err("invalid keyboard input".into()),
+        };
+        let key = format!("{code:?}");
+        let events = match input {
+            Input::Release(_) => self.up(&key),
+            Input::Repeat(_) if self.native_repeat_suppressed.contains(&key) => vec![],
+            Input::Repeat(_) => self
+                .held
+                .get(&key)
+                .and_then(|v| v.last())
+                .filter(|k| k.0 < 256)
+                .map(|k| vec![Event::Repeat(*k)])
+                .unwrap_or_default(),
+            _ if self.held.contains_key(&key) => vec![],
+            _ => {
+                let (i, g, _) = self.indices();
+                if self.cfg.profiles[i].groups[g].buttons.contains_key(&key)
+                    || self.cfg.profiles[i].groups[g].cycles.contains_key(&key)
+                {
+                    let (action, events) =
+                        self.activate(&key, us)?.ok_or("duplicate activation")?;
+                    return Ok((Some(action), events));
+                }
+                self.held.insert(key, vec![code]);
+                if self.down.contains(&code) {
+                    vec![]
+                } else {
+                    self.down.push(code);
+                    vec![Event::Key(code, true)]
+                }
+            }
+        };
+        Ok((None, events))
     }
 }

@@ -1,21 +1,36 @@
 use crate::daemon;
-use afsun::{
-    Result,
-    config::{Config, DEFAULT},
-    engine::Engine,
-};
+use afsun::{Result, config::Config, engine::Engine, hardware::inventory::Driver};
 use std::{
-    env, fs,
-    io::{self, Write},
-    path::PathBuf,
+    env, fs, io,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
 };
 const HELP: &str = r#"afsun • Linux input remapper
+  setup                           detect devices and preview rootless permission setup
+  permissions status|add|repair|remove [DEVICE_ID ...]|remove --all
+  bluetooth-test [--grab] [--seconds N]   remote HID diagnostic, passive by default (30s, 1..120)
+  vendor-test usb [--seconds N] [--activate]   experimental USB vendor report diagnostic
+  vendor-test bluetooth                     read-only ACK05 BLE GATT discovery
+  vendor-test bluetooth activate [--seconds N] [--write-type command|request] [--ready heartbeat|immediate]
   test                            raw remote test, Enter advances, q exits
   check [mosart|hp]               preview saved bindings and filtering, Enter exits
   check --replay LOG              preview a saved raw dial trace offline
   inspect | doctor                 verify interface or check current access
-  discover | monitor SECONDS       USB remote diagnostics (shortcuts stay active)
-  init | validate                  create or check the user TOML configuration
+  discover [--raw]                 input inventory or original USB remote paths
+  devices [inspect|preview|enable|disable|forget ID]   saved device management
+  devices profile|group|dial ID VALUE                  device selection override
+  devices driver-mode ID standard-hid|vendor           explicit ACK05 transport mode
+  devices bind ID CONTROL ACTION | unbind ID CONTROL   device binding override
+  devices disable-binding ID CONTROL                   explicitly disable a control
+  devices repeat ID CONTROL enable|disable|inherit     hold-to-repeat policy
+  devices repeat ID CONTROL DELAY_MS INTERVAL_MS        configure repeat timing
+  devices cycle ID CONTROL list|add|set|move|remove|replace|inherit|disable   device cycle
+  devices cycle-repeat ID CONTROL native|none|inherit OR cycle [DELAY_MS INTERVAL_MS]
+  devices reversal-ms ID VALUE|inherit                 device filter override
+  wizard                         interactively bind a control on a saved active device
+  devices enable ID --allow-location-identity   accept model and port matching
+  monitor SECONDS                  USB remote diagnostics (shortcuts stay active)
+  init [--legacy] | validate       create or check the user TOML configuration
   daemon | start [--simulate | --allow-bash]   foreground or detached service
   command set NAME 'BASH SCRIPT'   save a local command, then bind K1 bash:NAME
   command run NAME                explicitly test a saved command as this user
@@ -25,7 +40,9 @@ const HELP: &str = r#"afsun • Linux input remapper
   status | show | save | reload | stop | tui
   profile|group|dial list | next | previous | activate NAME | create NAME
   profile|group|dial rename OLD NEW | delete NAME
-  bind K1..K10|DIAL_PRESS|+|- ACTION    e.g. bind K1 F13
+  bind BTN_SIDE|WHEEL_UP|KEY_A|K1..K10|DIAL_PRESS|+|- ACTION    e.g. bind K1 F13
+  cycle PROFILE GROUP CONTROL list|add|set|move|remove|replace|clear   shared cycle
+  cycle-repeat PROFILE GROUP CONTROL native|none|inherit OR cycle [DELAY_MS INTERVAL_MS]
   unbind CONTROL | dial-ms MS | dial-confirmations COUNT | wheel-ms MS
   tap|press|release CONTROL        simulated daemon only
   disconnect                       simulate release and reset
@@ -36,7 +53,7 @@ grab the selected device and need read access plus /dev/uinput."#;
 pub fn home() -> Result<PathBuf> {
     Ok(env::var_os("HOME").ok_or("missing HOME")?.into())
 }
-fn path() -> Result<PathBuf> {
+pub(crate) fn path() -> Result<PathBuf> {
     if let Some(p) = env::var_os("AFSUN_CONFIG") {
         let path = PathBuf::from(p);
         if path.is_file() || env::var_os("SUDO_UID").is_none() {
@@ -68,57 +85,329 @@ fn path() -> Result<PathBuf> {
     Ok(base.join("afsun/config.toml"))
 }
 
-fn tui() -> Result<()> {
-    let mut message = String::new();
-    loop {
-        let config = Config::parse(&daemon::client("show")?)?;
-        let e = Engine::new(config);
-        let (i, g, m) = e.indices();
-        let p = &e.cfg.profiles[i];
-        let group = &p.groups[g];
-        let mode = &p.modes[m];
-        print!("\x1b[2J\x1b[H");
-        println!("AFSUN   {}\n", daemon::client("status")?);
-        for n in 1..=10 {
-            let k = format!("K{n}");
-            println!(
-                "{k:<5} {}",
-                group.buttons.get(&k).map_or("disabled", String::as_str)
+fn access(path: &Path, mode: i32) -> bool {
+    let Ok(name) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else {
+        return false;
+    };
+    // SAFETY: name is a live NUL-terminated path. access does not open the target.
+    unsafe { libc::access(name.as_ptr(), mode) == 0 }
+}
+
+fn configuration_check(path: &Path, uid: u32) -> (String, bool) {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return (
+                format!("Configuration: {} (not created)", path.display()),
+                true,
             );
         }
-        println!(
-            "\n+ {}    - {}    center {}\n",
-            mode.clockwise, mode.counterclockwise, p.center
-        );
-        println!("[p] next profile   [g] next group   [d] next dial   [s] save   [q] quit");
-        println!("Or enter a command such as bind K1 F13, dial create brush, reload\n{message}");
-        print!("afsun > ");
-        io::stdout().flush()?;
-        let mut s = String::new();
-        if io::stdin().read_line(&mut s)? == 0 {
-            break;
+        Err(error) => {
+            return (
+                format!(
+                    "Configuration: {} (metadata error: {error})",
+                    path.display()
+                ),
+                false,
+            );
         }
-        let cmd = match s.trim() {
-            "q" => break,
-            "p" => "profile next",
-            "g" => "group next",
-            "d" => "dial next",
-            "s" => "save",
-            "" => continue,
-            x => x,
-        };
-        message = daemon::client(cmd).unwrap_or_else(|e| e.to_string());
-        if cmd == "stop" {
-            break;
+    };
+    let safe_type = metadata.is_file();
+    let owner_ok = metadata.uid() == uid;
+    let private = metadata.mode() & 0o077 == 0;
+    let readable = access(path, libc::R_OK);
+    let writable = access(path, libc::W_OK);
+    let ok = safe_type && owner_ok && private && readable && writable;
+    let details = format!(
+        "Configuration: {} · {} · owner uid={}{}{} · mode {:04o}{}",
+        path.display(),
+        if safe_type {
+            "regular file"
+        } else {
+            "unsafe file type"
+        },
+        metadata.uid(),
+        if owner_ok {
+            ""
+        } else {
+            " (expected current user)"
+        },
+        if readable && writable {
+            " · read/write available"
+        } else {
+            " · read/write unavailable"
+        },
+        metadata.mode() & 0o7777,
+        if private {
+            " · private"
+        } else {
+            " · group/other access is too broad"
+        },
+    );
+    (details, ok)
+}
+
+pub(crate) fn doctor() -> Result<()> {
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let config = path()?;
+    println!("Afsun doctor (read-only; no devices opened or changed)");
+    println!("Running user uid={uid}");
+
+    let (config_line, mut ok) = configuration_check(&config, uid);
+    println!("{config_line}");
+    if !ok {
+        println!(
+            "  Fix: restore ownership to the invoking user and keep the file mode 0600; see docs/usage.md."
+        );
+    }
+
+    let socket = daemon::socket_location()?;
+    let runtime = socket.parent().ok_or("invalid runtime socket path")?;
+    let runtime_state = match fs::symlink_metadata(runtime) {
+        Ok(metadata) => {
+            let private =
+                metadata.is_dir() && metadata.uid() == uid && metadata.mode() & 0o077 == 0;
+            let usable = access(runtime, libc::W_OK | libc::X_OK);
+            println!(
+                "Runtime directory: {} · owner uid={} · mode {:04o} · {}",
+                runtime.display(),
+                metadata.uid(),
+                metadata.mode() & 0o7777,
+                if private && usable {
+                    "private and writable"
+                } else {
+                    "permission or ownership problem"
+                }
+            );
+            private && usable
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            println!(
+                "Runtime directory: {} · not created; daemon will create a private directory",
+                runtime.display()
+            );
+            true
+        }
+        Err(error) => {
+            println!(
+                "Runtime directory: {} · metadata error: {error}",
+                runtime.display()
+            );
+            false
+        }
+    };
+    ok &= runtime_state;
+
+    let lock = socket.with_extension("lock");
+    match fs::symlink_metadata(&lock) {
+        Ok(metadata) => {
+            let safe =
+                metadata.is_file() && metadata.uid() == uid && metadata.mode() & 0o7777 == 0o600;
+            println!(
+                "Daemon lock: {} · owner uid={} · mode {:04o} · {}",
+                lock.display(),
+                metadata.uid(),
+                metadata.mode() & 0o7777,
+                if safe {
+                    "safe"
+                } else {
+                    "ownership or mode problem"
+                }
+            );
+            ok &= safe;
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            println!("Daemon lock: not created")
+        }
+        Err(error) => {
+            println!("Daemon lock: metadata error ({error})");
+            ok = false;
         }
     }
-    Ok(())
+    let daemon_state = match daemon::status_readonly() {
+        Ok(status) => {
+            println!("Daemon: connected · {}", status.trim());
+            true
+        }
+        Err(error) => {
+            println!("Daemon: not connected ({error})");
+            true
+        }
+    };
+    ok &= daemon_state;
+
+    let uinput = Path::new("/dev/uinput");
+    let uinput_access = access(uinput, libc::R_OK | libc::W_OK);
+    println!(
+        "uinput: {} · {}",
+        uinput.display(),
+        if uinput_access {
+            "read/write available"
+        } else {
+            "read/write unavailable"
+        }
+    );
+    if !uinput_access {
+        println!(
+            "  Fix: install the documented udev rule for the dedicated afsun-input group, then log in again. No permission changes were made."
+        );
+    }
+    ok &= uinput_access;
+
+    let rule = Path::new("/etc/udev/rules.d/70-afsun-input.rules");
+    println!(
+        "Permission rule: {} · {} (presence is not proof of correct rule contents)",
+        rule.display(),
+        if rule.is_file() {
+            "present"
+        } else {
+            "not detected"
+        }
+    );
+    println!(
+        "Afsun permission group: {}",
+        crate::permissions::doctor_group_summary()
+    );
+    let managed_rule = crate::permissions::doctor_rule_summary();
+    println!("Afsun managed permission rule: {managed_rule}");
+    if managed_rule.contains("unsafe or unmanaged") {
+        ok = false;
+        println!(
+            "  Fix: ask an administrator to inspect the Afsun-specific rule path; it was not changed."
+        );
+    }
+
+    match afsun::hardware::inventory::scan() {
+        Ok(inventory) => {
+            let mut candidates = 0usize;
+            for device in &inventory.devices {
+                let Ok(driver) = afsun::hardware::driver(device) else {
+                    continue;
+                };
+                let (event, hid) = if driver == afsun::hardware::RemoteDriver::ID
+                    || driver == afsun::hardware::RemoteDriver::BLUETOOTH_ID
+                {
+                    match afsun::hardware::RemoteDriver::managed_interface(device) {
+                        Ok(pair) => (Some(pair.0), Some(pair.1)),
+                        Err(_) => (None, None),
+                    }
+                } else if driver == afsun::hardware::keyboard::Keyboard::ID {
+                    (
+                        afsun::hardware::keyboard::interface(device)
+                            .ok()
+                            .flatten()
+                            .map(|i| i.node.clone()),
+                        None,
+                    )
+                } else {
+                    (
+                        afsun::hardware::mouse::interface(device)
+                            .ok()
+                            .flatten()
+                            .map(|i| i.node.clone()),
+                        None,
+                    )
+                };
+                if let Some(event) = event {
+                    candidates += 1;
+                    let readable = access(&event, libc::R_OK);
+                    println!(
+                        "Input candidate: {driver} · {} · {}",
+                        event.display(),
+                        if readable {
+                            "read available"
+                        } else {
+                            "read unavailable"
+                        }
+                    );
+                    if !readable {
+                        ok = false;
+                    }
+                }
+                if let Some(hid) = hid {
+                    let readable = access(&hid, libc::R_OK);
+                    println!(
+                        "HID interface: {} · {}",
+                        hid.display(),
+                        if readable {
+                            "read available"
+                        } else {
+                            "read unavailable"
+                        }
+                    );
+                    if !readable {
+                        ok = false;
+                    }
+                }
+            }
+            println!(
+                "Input inventory: {} supported interface candidate(s); metadata-only",
+                candidates
+            );
+        }
+        Err(error) => {
+            println!("Input inventory: unavailable ({error})");
+            ok = false;
+        }
+    }
+    if ok {
+        println!("Permission diagnostics completed.");
+        Ok(())
+    } else {
+        Err("one or more rootless access checks failed; follow the permission setup in docs/usage.md".into())
+    }
 }
+
+fn interactive_terminal() -> bool {
+    // SAFETY: isatty only inspects the open standard descriptor numbers.
+    should_open_tui(unsafe { libc::isatty(libc::STDIN_FILENO) == 1 }, unsafe {
+        libc::isatty(libc::STDOUT_FILENO) == 1
+    })
+}
+
+fn should_open_tui(stdin_is_terminal: bool, stdout_is_terminal: bool) -> bool {
+    stdin_is_terminal && stdout_is_terminal
+}
+
 pub fn run(args: &[String]) -> Result<()> {
     let parts: Vec<_> = args.iter().map(String::as_str).collect();
     match parts.as_slice() {
+        [] if interactive_terminal() => crate::tui::run()?,
         [] | ["--help" | "-h" | "help"] => println!("{HELP}"),
         ["--version"] => println!("afsun {}", env!("CARGO_PKG_VERSION")),
+        ["setup"] => crate::permissions::setup(&path()?)?,
+        ["permissions", rest @ ..] => crate::permissions::command(
+            &rest
+                .iter()
+                .map(|part| (*part).to_owned())
+                .collect::<Vec<_>>(),
+        )?,
+        ["devices", rest @ ..] => {
+            if matches!(rest, ["enable", _, "--allow-location-identity"]) {
+                eprintln!("{}", afsun::devices::LOCATION_WARNING);
+            }
+            println!("{}", daemon::device_command(&path()?, rest)?)
+        }
+        ["wizard", options @ ..] => crate::wizard::run(options)?,
+        ["bluetooth-test", options @ ..] => {
+            if options.contains(&"--grab") {
+                daemon::signals();
+            }
+            afsun::hardware::bluetooth::capture(options, daemon::stopping)?
+        }
+        ["vendor-test", options @ ..] => {
+            let activation = options.contains(&"--activate") || options.get(1) == Some(&"activate");
+            let check_sessions = || {
+                refuse_active_remote_vendor_session()
+                    .map_err(|error| io::Error::other(error.to_string()))
+            };
+            if activation {
+                check_sessions()?;
+                daemon::signals();
+            }
+            afsun::hardware::vendor::command(options, daemon::stopping, check_sessions)?;
+        }
         ["test"] => crate::control_test::run()?,
         ["check", "--replay", log] => crate::check::replay(Config::load(&path()?)?, log)?,
         ["check"] | ["check", "hp" | "mosart"] => {
@@ -128,37 +417,7 @@ pub fn run(args: &[String]) -> Result<()> {
             crate::check::run(cfg, parts.get(1).copied())?;
         }
         ["check", ..] => return Err("usage: afsun check [mosart|hp]".into()),
-        ["doctor"] => {
-            let nodes = afsun::hardware::remote_nodes()?;
-            if nodes.len() != 1 {
-                return Err("expected one matching remote".into());
-            }
-            let (event, hid) = &nodes[0];
-            let mut ok = true;
-            for (file, mode) in [
-                (event.clone(), libc::R_OK),
-                (afsun::hardware::raw_node(hid)?, libc::R_OK),
-                (PathBuf::from("/dev/uinput"), libc::R_OK | libc::W_OK),
-            ] {
-                let name = std::ffi::CString::new(file.as_os_str().as_encoded_bytes())?;
-                // SAFETY: name is a live NUL-terminated path. No device is opened.
-                let allowed = unsafe { libc::access(name.as_ptr(), mode) } == 0;
-                println!(
-                    "{} {} {}",
-                    file.display(),
-                    if mode == libc::R_OK {
-                        "read"
-                    } else {
-                        "read/write"
-                    },
-                    if allowed { "available" } else { "unavailable" }
-                );
-                ok &= allowed;
-            }
-            if !ok {
-                return Err("live access unavailable; simulation remains available".into());
-            }
-        }
+        ["doctor"] => doctor()?,
         ["inspect"] => {
             let nodes = afsun::hardware::remote_nodes()?;
             if nodes.is_empty() {
@@ -168,18 +427,21 @@ pub fn run(args: &[String]) -> Result<()> {
                 println!("{} {}", event.display(), hid.display())
             }
         }
-        ["init"] => {
+        ["init"] | ["init", "--legacy"] => {
             let path = path()?;
-            Config::parse(DEFAULT)?;
-            fs::create_dir_all(path.parent().unwrap())?;
-            let mut f = fs::File::create_new(&path)?;
-            f.write_all(DEFAULT.as_bytes())?;
+            let config = if parts.len() == 1 {
+                Config::initial()?
+            } else {
+                Config::parse(afsun::config::DEFAULT)?
+            };
+            config.create(&path)?;
             println!("{}", path.display())
         }
         ["validate"] => println!("{}", Engine::new(Config::load(&path()?)?).status()),
         ["daemon"] => daemon::run(&path()?, false, false)?,
         ["daemon", "--simulate"] => daemon::run(&path()?, true, false)?,
         ["daemon", "--allow-bash"] => daemon::run(&path()?, false, true)?,
+        ["stop"] => println!("{}", daemon::stop()?),
         ["start"] => daemon::start(None)?,
         ["start", flag @ ("--allow-bash" | "--simulate")] => daemon::start(Some(flag))?,
         ["command", "set", name, body] => {
@@ -206,7 +468,7 @@ pub fn run(args: &[String]) -> Result<()> {
         }
         ["wheel", model] => crate::wheel::run(model, Config::load(&path()?)?.wheel_reversal_ms)?,
         ["wheel", model, ms] => crate::wheel::run(model, ms.parse()?)?,
-        ["tui"] => tui()?,
+        ["tui"] => crate::tui::run()?,
         _ => {
             let mut cmd = parts;
             cmd[0] = match cmd[0] {
@@ -218,4 +480,82 @@ pub fn run(args: &[String]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn refuse_active_remote_vendor_session() -> Result<()> {
+    let socket = daemon::socket_location()?;
+    if !socket.exists() {
+        return Ok(());
+    }
+    let states = daemon::managed_device_states().map_err(|error| {
+        format!(
+            "cannot verify Afsun daemon sessions before vendor-mode activation: {error}; stop the daemon or resolve its IPC issue first"
+        )
+    })?;
+    if let Some(remote) = states.iter().find(|state| {
+        state.name.to_ascii_lowercase().contains("shortcut remote")
+            && !matches!(state.state.as_str(), "disabled" | "disconnected")
+    }) {
+        return Err(format!(
+            "refusing vendor-mode activation while Afsun has a {} remote session ({}) · {}; disable or stop only that remote session first",
+            remote.transport, remote.state, remote.name
+        )
+        .into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod permission_tests {
+    use super::*;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let path = env::temp_dir().join(format!("afsun-{label}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn no_argument_default_uses_tui_only_when_both_standard_streams_are_terminals() {
+        assert!(super::should_open_tui(true, true));
+        assert!(!super::should_open_tui(false, true));
+        assert!(!super::should_open_tui(true, false));
+        assert!(!super::should_open_tui(false, false));
+    }
+
+    #[test]
+    fn doctor_accepts_private_user_owned_configuration() {
+        let dir = temp_dir("doctor-config");
+        let path = dir.join("config.toml");
+        fs::write(&path, "version = 1\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        // SAFETY: geteuid has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        let (report, okay) = configuration_check(&path, uid);
+        assert!(okay, "{report}");
+        assert!(report.contains("private"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn doctor_rejects_broad_or_symlink_configuration_targets() {
+        let dir = temp_dir("doctor-unsafe");
+        let target = dir.join("target.toml");
+        fs::write(&target, "version = 1\n").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+        // SAFETY: geteuid has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        let (report, okay) = configuration_check(&target, uid);
+        assert!(!okay);
+        assert!(report.contains("too broad"));
+        let link = dir.join("config.toml");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let (_, okay) = configuration_check(&link, uid);
+        assert!(!okay);
+        let (_, okay) = configuration_check(&target, uid.wrapping_add(1));
+        assert!(!okay);
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

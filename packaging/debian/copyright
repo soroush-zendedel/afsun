@@ -1,0 +1,17 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: Afsun
+Source: https://github.com/soroush-zendedel/afsun
+
+Files: *
+Copyright: 2026 Afsun contributors
+License: GPL-3+
+ This program is free software: you can redistribute it and/or modify
+ it under the terms of the GNU General Public License as published by
+ the Free Software Foundation, either version 3 of the License, or
+ (at your option) any later version.
+ .
+ The complete license text is shipped in /usr/share/doc/afsun/LICENSE.
+ .
+ The binary distribution also ships /usr/share/doc/afsun/THIRD_PARTY_NOTICES.md
+ with the dependency license expressions and upstream license and copyright
+ notice files for the exact Cargo.lock dependency graph.

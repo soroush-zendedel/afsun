@@ -1,0 +1,36 @@
+#!/bin/sh
+set -eu
+
+if [ "$(id -u)" -eq 0 ]; then
+    echo "Do not run the Afsun user installer as root or with sudo." >&2
+    exit 1
+fi
+if [ -z "${HOME:-}" ]; then
+    echo "HOME is not set; cannot choose a user-local install directory." >&2
+    exit 1
+fi
+
+prefix=${PREFIX:-"$HOME/.local"}
+case "$prefix" in
+    /*) ;;
+    *) echo "PREFIX must be an absolute path." >&2; exit 1 ;;
+esac
+bundle_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+for file in afsun config.toml README.md usage.md LICENSE THIRD_PARTY_NOTICES.md; do
+    if [ ! -f "$bundle_dir/$file" ]; then
+        echo "Release archive is incomplete: missing $file." >&2
+        exit 1
+    fi
+done
+
+install -Dm755 "$bundle_dir/afsun" "$prefix/bin/afsun"
+install -Dm644 "$bundle_dir/config.toml" "$prefix/share/afsun/config.toml"
+install -Dm644 "$bundle_dir/README.md" "$prefix/share/doc/afsun/README.md"
+install -Dm644 "$bundle_dir/usage.md" "$prefix/share/doc/afsun/usage.md"
+install -Dm644 "$bundle_dir/LICENSE" "$prefix/share/doc/afsun/LICENSE"
+install -Dm644 "$bundle_dir/THIRD_PARTY_NOTICES.md" "$prefix/share/doc/afsun/THIRD_PARTY_NOTICES.md"
+echo "Installed Afsun under $prefix. User configuration and device permissions were not changed."
+case ":${PATH:-}:" in
+    *":$prefix/bin:"*) ;;
+    *) echo "Add $prefix/bin to PATH, then run: afsun setup" ;;
+esac

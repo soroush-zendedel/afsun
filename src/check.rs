@@ -5,7 +5,10 @@ use afsun::{
     Result,
     config::Config,
     engine::Engine,
-    hardware::{Decoder, Remote},
+    hardware::{
+        Decoder, Remote, binding,
+        inventory::{Input, Session as _},
+    },
 };
 use evdev::EventType;
 use std::{
@@ -69,8 +72,13 @@ impl Preview {
         )
     }
     fn report(&mut self, bytes: &[u8], us: u64) -> Result<Vec<String>> {
+        let inputs = self.decoder.inputs(bytes)?;
+        self.preview(inputs, bytes == [6, 0, 0, 0, 0, 0, 0, 0], us)
+    }
+    fn preview(&mut self, inputs: Vec<Input>, neutral: bool, us: u64) -> Result<Vec<String>> {
         let mut lines = vec![];
-        for (key, down) in self.decoder.decode(bytes)? {
+        for input in inputs {
+            let (key, down) = binding(input)?;
             if !down {
                 let released = self.engine.up(key);
                 lines.push(format!("{key:>4}   released   {released:?}"));
@@ -100,7 +108,7 @@ impl Preview {
                 lines.push(format!("{prefix}   no output"))
             }
         }
-        if lines.is_empty() && bytes == [6, 0, 0, 0, 0, 0, 0, 0] {
+        if lines.is_empty() && neutral {
             lines.push("       neutral (release or unverified center)".into());
         }
         Ok(lines)
@@ -179,8 +187,10 @@ pub fn run(cfg: Config, mouse: Option<&str>) -> Result<()> {
         println!("Remote keyboard grabbed. {}", preview.status());
         let start = Instant::now();
         listen(remote.fd(), || {
-            let report = remote.read()?;
-            for line in preview.report(&report, start.elapsed().as_micros() as u64)? {
+            let inputs = remote.next_input()?;
+            for line in
+                preview.preview(inputs, remote.neutral(), start.elapsed().as_micros() as u64)?
+            {
                 println!("{line}")
             }
             Ok(())

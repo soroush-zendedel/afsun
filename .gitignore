@@ -1,2 +1,7 @@
 /target/
 __pycache__/
+/config.toml
+/packaging/udev/70-afsun-input.rules.proposed
+/afsun-v*.tar.gz
+/afsun-v*.deb
+/*.log

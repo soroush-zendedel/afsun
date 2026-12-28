@@ -16,11 +16,18 @@ impl Output {
             .with_keys(&keys)?
             .build()?;
         let mut buttons = AttributeSet::<K>::new();
-        for k in [K::BTN_LEFT, K::BTN_RIGHT, K::BTN_MIDDLE] {
+        for k in (272..=279).map(K) {
             buttons.insert(k)
         }
         let mut axes = AttributeSet::<R>::new();
-        for a in [R::REL_X, R::REL_Y, R::REL_WHEEL, R::REL_HWHEEL] {
+        for a in [
+            R::REL_X,
+            R::REL_Y,
+            R::REL_WHEEL,
+            R::REL_HWHEEL,
+            R::REL_WHEEL_HI_RES,
+            R::REL_HWHEEL_HI_RES,
+        ] {
             axes.insert(a)
         }
         let mouse = VirtualDevice::builder()?
@@ -31,23 +38,154 @@ impl Output {
         Ok(Self { keyboard, mouse })
     }
     pub fn send(&mut self, events: &[Event]) -> Result<()> {
-        for event in events {
-            match *event {
-                Event::Key(k, down) => {
-                    let target = if k.0 < 256 {
-                        &mut self.keyboard
-                    } else {
-                        &mut self.mouse
-                    };
-                    target.emit(&[InputEvent::new(1, k.0, down.into())])?;
-                }
-                Event::Scroll(x, y) => self.mouse.emit(&[InputEvent::new(
-                    2,
-                    if x == 0 { 8 } else { 6 },
-                    if x == 0 { y } else { x },
-                )])?,
+        dispatch(events, |keyboard, frame| {
+            if keyboard {
+                self.keyboard.emit(frame)
+            } else {
+                self.mouse.emit(frame)
+            }
+        })?;
+        Ok(())
+    }
+}
+
+fn dispatch(
+    events: &[Event],
+    mut emit: impl FnMut(bool, &[InputEvent]) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let mut pointer = vec![];
+    let framed = matches!(events.last(), Some(Event::FrameEnd));
+    for event in events {
+        match *event {
+            Event::FrameEnd => {}
+            Event::Relative(axis, value) => pointer.push(InputEvent::new(2, axis, value)),
+            Event::Repeat(k) => emit(true, &[InputEvent::new(1, k.0, 2)])?,
+            Event::Key(k, down) if k.0 < 256 => {
+                emit(true, &[InputEvent::new(1, k.0, down.into())])?
+            }
+            Event::Key(k, down) => pointer.push(InputEvent::new(1, k.0, down.into())),
+            Event::Scroll(x, y) => {
+                let (axis, high, value) = if x == 0 { (8, 11, y) } else { (6, 12, x) };
+                pointer.push(InputEvent::new(2, axis, value));
+                pointer.push(InputEvent::new(2, high, value.saturating_mul(120)));
             }
         }
-        Ok(())
+        if (!framed || matches!(event, Event::FrameEnd)) && !pointer.is_empty() {
+            emit(false, &pointer)?;
+            pointer.clear();
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wheel_click_engine_output_has_press_and_release_sync_frames() {
+        use crate::{config::Config, engine::Engine, hardware::inventory::Pointer};
+
+        let mut cfg = Config::initial().unwrap();
+        cfg.profiles[0].groups[0]
+            .buttons
+            .insert("WHEEL_UP".into(), "Mouse.LeftClick".into());
+        let mut engine = Engine::new(cfg);
+        let (_, events) = engine
+            .pointer_frame(vec![Pointer::Wheel {
+                code: 11,
+                value: 120,
+                us: 0,
+                fine_axis: true,
+            }])
+            .unwrap();
+        let mut frames = vec![];
+        dispatch(&events, |keyboard, frame| {
+            assert!(!keyboard);
+            frames.push(
+                frame
+                    .iter()
+                    .map(|event| (event.event_type().0, event.code(), event.value()))
+                    .collect::<Vec<_>>(),
+            );
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(frames, vec![vec![(1, 272, 1)], vec![(1, 272, 0)]]);
+    }
+
+    #[test]
+    fn repeated_mouse_click_dispatches_distinct_pointer_sync_frames() {
+        use crate::{config::Config, engine::Engine, hardware::inventory::Pointer};
+
+        let mut cfg = Config::initial().unwrap();
+        cfg.profiles[0].groups[0]
+            .buttons
+            .insert("BTN_SIDE".into(), "Mouse.LeftClick".into());
+        cfg.profiles[0].groups[0].repeat.insert(
+            "BTN_SIDE".into(),
+            crate::config::RepeatPolicy::enabled(1, 100),
+        );
+        let mut engine = Engine::new(cfg);
+        engine
+            .pointer_frame_at(
+                vec![Pointer::Button {
+                    code: K::BTN_SIDE.0,
+                    down: true,
+                }],
+                0,
+            )
+            .unwrap();
+        let events = engine.advance_time(1_000).unwrap();
+        let mut frames = vec![];
+        dispatch(&events, |keyboard, frame| {
+            assert!(!keyboard);
+            frames.push(
+                frame
+                    .iter()
+                    .map(|event| (event.event_type().0, event.code(), event.value()))
+                    .collect::<Vec<_>>(),
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(frames, vec![vec![(1, 272, 1)], vec![(1, 272, 0)]]);
+    }
+
+    #[test]
+    fn emits_one_pointer_packet_per_nonempty_report() {
+        use Event::*;
+        let mut frames = vec![];
+        dispatch(
+            &[
+                Relative(0, -9),
+                Key(K::BTN_LEFT, true),
+                Relative(1, 5),
+                FrameEnd,
+                FrameEnd,
+                Relative(1, 7),
+                Key(K::BTN_LEFT, false),
+                FrameEnd,
+            ],
+            |keyboard, frame| {
+                assert!(!keyboard);
+                frames.push(
+                    frame
+                        .iter()
+                        .map(|e| (e.event_type().0, e.code(), e.value()))
+                        .collect::<Vec<_>>(),
+                );
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            frames,
+            vec![
+                vec![(2, 0, -9), (1, 272, 1), (2, 1, 5)],
+                vec![(2, 1, 7), (1, 272, 0)]
+            ]
+        );
     }
 }

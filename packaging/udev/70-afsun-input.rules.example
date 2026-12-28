@@ -1,0 +1,16 @@
+# Afsun rootless input example. This file intentionally grants no physical
+# input access until an administrator adds reviewed, device-specific rules.
+# Do not replace the selectors below with SUBSYSTEM=="input" alone or a
+# catch-all KERNEL=="event*" / KERNEL=="hidraw*" rule.
+#
+# Derive exact keyboard and mouse selectors from: udevadm info --attribute-walk
+# --name=/dev/input/eventN. Match the needed device model and the particular
+# input function (and serial or physical location when available). Wireless
+# receiver keyboard and mouse interfaces are separate; leave its other
+# interfaces without access. A same-model replacement on a location-enrolled
+# port is inherently indistinguishable.
+#
+# Add only the verified remote hidraw interface. Never grant every hidraw node.
+# A device without a reliable selector should remain unmanaged.
+
+KERNEL=="uinput", GROUP="afsun-input", MODE="0660"

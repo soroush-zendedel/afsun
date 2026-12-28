@@ -1,17 +1,46 @@
 # Afsun operator guide
 
-Afsun is an experimental Linux user process. No desktop, network service,
-Python interpreter or service manager is needed to run the Rust binary.
-The x86-64 GNU/Linux build uses the system loader, libc and libgcc_s.
+Afsun is an experimental Linux input remapper. Its user process does not
+need a desktop environment, Python, or a service manager. Release artifacts
+are being prepared for GNU/Linux x86_64 and AArch64. They are built on Ubuntu
+22.04 and require glibc 2.35 or newer and libgcc_s.
 
 ## Build and install
 
 From source, run `make check`, then `make install` as your regular user.
 This installs the binary in `~/.local/bin` and documentation and an example
-under `~/.local/share`. Override PREFIX or use DESTDIR to stage the files.
-Use `make package` for a compressed archive in target/. An extracted archive
-can run in place with `./afsun`. No command here installs a boot service,
-sets up automatic start, or changes access to hardware.
+under `~/.local/share`. `make uninstall` removes only those user-local Afsun
+files and leaves configuration, cache and state untouched. Override PREFIX or
+use DESTDIR to stage files. `make package` creates a Linux tar archive and
+`make deb` creates a Debian/Ubuntu package in `target/`; neither package is
+published or changes device permissions. No install command starts a daemon.
+
+### Binary releases
+
+Release CI is configured for native GNU/Linux x86_64 and AArch64 builds on
+Ubuntu 22.04. AArch64 is not release-validated until its first CI run passes.
+The bundled binary needs glibc 2.35 or newer and libgcc_s;
+Rust, Cargo and Python are build/test tools only. Bluetooth Vendor Mode uses
+the system BlueZ D-Bus service. Normal evdev/uinput operation requires the
+Linux evdev and uinput interfaces. Device access is set up separately and
+explicitly.
+
+Download the matching archive or Debian package from the
+[GitHub Releases page](https://github.com/soroush-zendedel/afsun/releases).
+Check the published SHA256SUMS before installation. For a user-local archive
+install, extract it and run ./install.sh as your regular user. It installs
+only the executable, example configuration and documentation under ~/.local;
+it does not touch ~/.config/afsun, enroll hardware, change permissions, start
+the daemon or activate Vendor Mode. Run ./uninstall.sh from the extracted
+directory to remove those user-local installation files.
+
+For Debian/Ubuntu, install the .deb with the package manager. Package
+installation places the executable and documentation but does not add groups,
+install udev rules, enroll devices, or start Afsun. Remove it with
+sudo apt remove afsun; user configuration and state are retained.
+
+A source checkout is not needed for binary installation. The first run remains
+explicit: afsun setup, then afsun start, then afsun.
 
 Add the binary directory to PATH or use the full path in the commands below.
 
@@ -45,9 +74,9 @@ afsun directory under XDG_RUNTIME_DIR, falling back to ~/.cache.
 Only one instance can own the socket. Use `afsun start --simulate` for a
 detached simulator, or `afsun start` for a detached live daemon. Closing
 the terminal leaves the detached daemon running. Stop it with `afsun stop`.
-This does not configure automatic startup or guarantee survival at logout. The line-oriented terminal UI accepts commands
-and p, g, d, s, q shortcuts followed by Enter. Quitting the UI leaves the
-daemon running. Synthetic press, release, tap, disconnect and hex report commands are
+This does not configure automatic startup or guarantee survival at logout.
+Run `afsun` or `afsun tui` in a terminal to open the interactive dashboard.
+Quitting the TUI leaves the daemon running. Synthetic press, release, tap, disconnect and hex report commands are
 available only in simulation.
 
 ## Configure
@@ -83,10 +112,10 @@ leave the active configuration intact. `afsun show` prints current TOML.
 
 K1 through K10 map to A through J in the observed remote row order.
 Missing bindings are disabled. The center action defaults to dial.next_mode,
-cycles once per press and wraps. Binding Enter replaces cycling. The physical
-center signal is unresolved. Use a button bound to dial.next_mode or a client
-command to switch modes on real hardware. Plus and minus refer to observed
-keypad signs. Swap their actions if orientation is reversed.
+cycles once per press and wraps. Binding Enter replaces cycling. Standard HID
+does not expose the verified center signal. Explicit Vendor Mode exposes it as
+`DIAL_PRESS`, while preserving the same engine actions. Plus and minus refer
+to observed keypad signs. Swap their actions if orientation is reversed.
 
 Actions include Ctrl, Shift, Alt, Super, Escape, common Linux key names
 without KEY_ (codes 1–255), chords such as Ctrl+KPPlus, Mouse.LeftClick,
@@ -100,7 +129,8 @@ actions in sequence without delays. Named Bash actions are separate from macros.
 
 The following example appends a timestamp when K1 is pressed in the active
 group. Run the setup as your regular user. Check `afsun doctor` first for
-live access. If a daemon is already running, stop it before changing startup
+live access. In managed mode, enable the intended remote and check its
+assigned profile first. If a daemon is already running, stop it before changing startup
 options. Once started, the daemon works with the terminal closed.
 
 ```sh
@@ -112,8 +142,9 @@ afsun status
 
 This replaces the K1 binding. Use `afsun bind K1 F13` to restore the
 shipped drawing binding. Any K1–K10 button, +, - or DIAL_PRESS accepts a
-named action. The physical center still lacks a distinct verified signal.
-Rotation can launch many commands. At most eight direct Bash children may
+named action. Standard HID does not expose a distinct verified center signal;
+explicitly selected ACK05 Vendor Mode exposes it as DIAL_PRESS. Rotation can
+launch many commands. At most eight direct Bash children may
 run at once. A held key triggers once until released.
 
 `afsun command run stamp` explicitly executes the saved command once without
@@ -181,7 +212,9 @@ proxy before checking. Avoid sensitive applications.
 
 If access requires elevation, use a trusted installation and run only
 the preview, for example `sudo "$HOME/.local/bin/afsun" check`. Under
-sudo the preview looks up the invoking local user's default config.
+sudo the existing fallback looks under the invoking user's home at
+`~/afsun/config.toml`. This differs from the regular-user default under
+`~/.config`. Set AFSUN_CONFIG to an existing file to use the same settings.
 For another path use `sudo AFSUN_CONFIG="$HOME/path/to/config.toml" "$HOME/.local/bin/afsun" check`.
 Check the printed path and active settings before testing. If startup reports
 a held key, release all buttons. Reconnect the remote if the report persists.
@@ -220,56 +253,582 @@ early. There is no timer. Compare the signed report counts for the two
 rotation stages. A neutral report cannot uniquely identify the center.
 The center stage records all raw reports and non-sync evdev activity to
 help distinguish an independent signal. No physical direction is assumed.
+For a center-only comparison on either transport, including the Bluetooth
+remote's sibling report IDs and evdev events, follow the bounded procedures in
+[hardware control discovery](hardware/control-discovery.md#dial-center-evidence-and-controlled-comparison).
+The owner has confirmed a Bluetooth press/release pair of identical neutral
+reports. An earlier Bluetooth trace also has consecutive neutral frames after
+dial reports, so a neutral-pair toggle is unsafe in standard-HID mode. The
+standard-HID decoder remains unverified until overlap and interruption cases
+show a reliable discriminator; USB remains a separate investigation.
+
+### ACK05 Standard HID and Vendor Mode
+
+Existing and newly enrolled ACK05 devices use Standard HID unless the user
+explicitly selects Vendor Mode. USB and Bluetooth entries are independent and
+can share one profile while keeping separate reversal settings. No mode is
+changed automatically after a failure.
+
+```sh
+afsun devices inspect <device-id>
+afsun devices driver-mode <device-id> vendor
+afsun permissions add                 # select the USB vendor interface rule if prompted
+afsun status
+```
+
+Vendor Mode exposes the verified physical K11 center button as `DIAL_PRESS`.
+It can use the existing center action, device/profile binding, wizard,
+Hold-to-Repeat and cycle behavior where the existing validators allow the
+chosen action. Dial steps continue through the existing per-session reversal
+filter; the 10 ms default and any saved per-device value are preserved.
+Bluetooth Vendor Mode uses the already-connected FFE0 BlueZ service and does
+not need vendor hidraw permissions. It does not pair or connect devices.
+`permissions add`/`repair` follow the saved mode and require explicit
+administrative confirmation for system rules. A mode change itself never
+installs permissions.
+
+To return one remote to its existing path:
+
+```sh
+afsun stop
+afsun devices driver-mode <device-id> standard-hid
+afsun permissions repair
+afsun start
+```
+
+If the remote does not return to Standard HID, reconnect only that remote
+using the operating system's ordinary USB or Bluetooth controls. Do not
+assume reconnect recovers every hardware revision. Keep an independent input
+device available. Some firmware combinations may omit simultaneous held
+button bits; Afsun does not claim unrestricted multi-button rollover.
+
+#### Controlled Vendor Mode validation
+
+Use the USB and Bluetooth entries separately. Keep the HP keyboard and mouse
+available for recovery and do not run the vendor diagnostic at the same time
+as the daemon.
+
+**USB:** stop Afsun, inspect the USB ID, explicitly select Vendor Mode, then
+add the mode-specific permission when the interactive permission selector
+lists the remote. Start Afsun, check `status` and `devices inspect`, and use
+`afsun wizard` to detect K1–K11 and both dial directions. Confirm K11 press,
+hold/release, and dial rotation while K11 is held. When finished, stop Afsun,
+select `standard-hid`, run `permissions repair`, and reconnect only the USB
+remote if standard input does not return.
+
+**Bluetooth:** verify the remote is already connected and the saved Bluetooth
+ID is selected. Explicitly select Vendor Mode, start Afsun, then use
+`afsun wizard` to detect the same controls, including holding K11 while
+rotating. No vendor hidraw permission should be requested for this transport.
+Return to Standard HID explicitly and verify `permissions repair` restores
+the saved Standard HID permission plan. Do not unpair, reset the Bluetooth
+adapter, or change radio settings as part of this test.
+
+These are validation steps, not a claim that every revision's mode recovery
+has been physically verified.
+
+### Experimental ACK05 vendor-mode diagnostics
+
+These commands are isolated protocol experiments. They do not use Afsun's
+remapping engine, generate synthetic input, or change configuration. USB mode
+preview is read-only. Bluetooth service discovery reads the already-connected
+BlueZ object tree only; it does not pair, connect, or subscribe.
+
+```sh
+afsun vendor-test usb
+afsun vendor-test bluetooth
+```
+
+Activation is opt-in, bounded to 120 seconds, and requires typing the displayed
+transport-specific confirmation phrase. Stop Afsun or disable the selected
+remote first; the command refuses activation while it finds an active remote
+session. USB activation opens only the descriptor-verified vendor hidraw
+interface and temporarily grabs only that remote's verified keyboard event
+interface. It sends one documented mode request and prints raw reports and
+interpreted button/dial transitions. The Bluetooth service scan must show a
+connected ACK05, the private FFE0 service, command 0001, and notifying-capable
+0002/0003 characteristics before activation is offered.
+
+```sh
+afsun stop
+afsun vendor-test usb --activate --seconds 60
+```
+
+At the prompt, type exactly `ACTIVATE USB VENDOR MODE`. Press and release each
+of K1–K10 and the dial center, hold a few buttons, and turn the dial both ways.
+The diagnostic sends no key, click, scroll, command, firmware, LED, or group
+output. On exit it drops the raw interface and keyboard grab. Standard-HID
+restoration after a mode change has not been guaranteed: if the remote does
+not return to normal input, disconnect and reconnect its USB cable. Do not
+change its firmware or permissions.
+
+Bluetooth activation is a separate experiment. It waits for a heartbeat after
+subscribing to both FFE0 notification characteristics, then sends one mode
+request using the selected GATT write behavior. The default is
+write-without-response (`command`) and the readiness policy is `heartbeat`; no
+retry or fallback is sent. Some published implementations describe different
+heartbeat ordering or GATT write properties. If evidence for the specific
+revision shows that it needs a write immediately after subscriptions, the
+explicit `--ready immediate` mode is available; it bypasses only the heartbeat
+gate. Choose one readiness policy and one write type per confirmed command,
+never as an automatic fallback. For a separately deliberate write-with-response
+test, use `--write-type request` after reviewing the first capture and
+recovering the normal mode:
+
+```sh
+afsun stop
+afsun vendor-test bluetooth activate --seconds 60 --write-type command --ready heartbeat
+# At the prompt, type exactly: ACTIVATE BLUETOOTH VENDOR MODE
+```
+
+Press and release the controls as above. If you separately test a confirmed
+write-with-response variant, substitute `--write-type request`; Afsun will not
+try both. If the stream ends or standard HID is not restored, use the
+operating system's normal Bluetooth disconnect/reconnect flow. Afsun does not
+alter pairing, trust, or radio settings, and reconnection has not been proven
+to restore standard mode on every revision. Keep an independent keyboard and
+mouse available. The diagnostics remain a separate bounded tool; production
+mode selection is described above. The owner has confirmed both USB and
+Bluetooth activation and controls physically. That evidence does not replace
+testing production mode transitions on each hardware revision.
+
+## Discover and manage devices
+
+Run these commands as the same user as the daemon. Discovery only reads
+metadata. It groups evdev and hidraw nodes by verified sysfs ancestry,
+identifies the live grab target and raw reports where known, and prints
+Unknown for unverified roles. The raw option preserves the previous sorted
+USB remote paths for scripts.
+
+```sh
+afsun discover
+afsun discover --raw
+afsun devices
+```
+
+For an explicitly saved ACK05, `afsun devices driver-mode ID vendor` opts that
+entry into Vendor Mode; `standard-hid` restores the compatibility path. The
+TUI offers the same switch with confirmation. A changed mode releases and
+reopens only that device session. No fallback is attempted. Review and apply
+the corresponding permission plan with `afsun permissions add` or
+`afsun permissions repair`; see [ACK05 mode selection](#ack05-standard-hid-and-vendor-mode).
+
+The list combines connected hardware with saved entries, including
+disconnected devices. It shows driver support, transport, reported controls,
+access, selection and profile. A running daemon adds active or paused
+details. Enabled means requested, even when the device is disconnected or
+permission is unavailable. Access checks cannot predict an existing grab.
+
+For saved devices, profile, group and dial show saved selection and whether a
+group/dial selection is a device override or inherited from the profile.
+Reversal values are shown only for mice and remotes, with override source.
+`devices inspect ID` adds actual active Fleet values when a live session
+exists; otherwise it explicitly says runtime state is unavailable. `show`
+prints the saved TOML, including only per-device overrides that are present.
+
+Managed drivers include the verified 28bd:0202 remote over USB and
+[native Bluetooth](#bluetooth-live-remapping), isolated USB HID boot
+keyboards and mice, and the two verified MOSART receiver functions.
+For serial enrollment use a serial-based ID copied from the list. This illustrative ID encodes the
+fictional serial ABC. Substitute your actual ID.
+
+```sh
+id=0003-28bd-0202-s414243
+afsun devices inspect "$id"
+afsun devices enable "$id"
+afsun devices
+```
+
+### Explicit location enrollment
+
+A unique usable serial takes priority and follows the device across ports.
+For a missing or placeholder serial, inspect the normalized physical path
+shown by `afsun devices`. A location association covers a verified model at
+that connection. Moving ports or changing hubs may break the association.
+An identical replacement at the same port may be indistinguishable and
+receive the same mappings. Only if you accept those limitations, use the
+displayed location ID in place of the illustrative usb-1 ID below.
+
+```sh
+id=0003-28bd-0202-p7573622d31
+afsun devices inspect "$id"
+afsun devices enable "$id" --allow-location-identity
+```
+
+Plain enable refuses location IDs. Repeat the flag when re-enabling a
+disabled location. Restart and reconnect reuse saved consent. Ambiguous
+matches and insufficient evidence prevent enrollment. A serial enrollment
+never switches to a port when its serial disappears.
+
+Enable requires one connected, verified match for the requested policy.
+A running live daemon can begin grabbing its keyboard interface on the next
+scan. Otherwise the choice applies at the next live start. A simulator never
+opens hardware. These commands do not grant permissions or authorize Bash.
+
+```sh
+afsun devices disable "$id"
+afsun devices forget "$id"
+```
+
+Disable retains settings. Forget removes the saved entry and leaves shared
+profiles intact. Both work while disconnected. Neither changes other saved
+selections. Use `afsun status` to see live state. Allow about one second
+for a new or reconnected device to appear. Run `afsun reload` after editing
+the file by hand. Keep the same runtime directory, account and configuration
+for the service and its clients.
+
+### Version 1 compatibility
+
+New `afsun init` files contain a top-level `devices = []` and manage nothing.
+Existing files without this field retain legacy single-USB-remote discovery.
+The first successful enable switches to explicit management. Forgetting the
+last device leaves the empty array. To opt in without selecting a device,
+add `devices = []` before the first TOML table and reload. Never define both
+an empty array and device tables. For a populated managed configuration,
+append a table like this for each selected device instead.
+
+```toml
+[[devices]]
+id = "0003-28bd-0202-s414243"
+identity_policy = "serial"
+driver = "usb-28bd-0202"
+name = "Studio remote"
+enabled = true
+profile = "personal"
+reversal_ms = 15
+```
+
+Enable initially uses the current shared profile. Edit the saved profile
+name or optional reversal window in TOML and reload to customize it.
+Omitting reversal_ms inherits profile dial settings for the remote or the
+independent top-level wheel_reversal_ms for a managed mouse. Keyboard entries
+do not have a reversal setting. Managed device selections and bindings can be
+overridden without copying their full shared profile:
+
+```sh
+afsun devices profile "$id" personal
+afsun devices group "$id" navigation
+afsun devices dial "$id" scroll
+afsun devices reversal-ms "$id" 200
+afsun devices reversal-ms "$id" inherit
+afsun devices bind "$id" KEY_A KEY_B
+afsun devices disable-binding "$id" KEY_A
+afsun devices unbind "$id" KEY_A
+afsun devices repeat "$id" BTN_LEFT 300 100
+afsun devices repeat "$id" BTN_LEFT disable
+afsun devices repeat "$id" BTN_LEFT inherit
+afsun devices cycle "$id" KEY_A list
+afsun devices cycle "$id" KEY_A add KEY_B
+afsun devices cycle "$id" KEY_A move 2 1
+afsun devices cycle "$id" KEY_A inherit
+```
+
+For bindings, `bind` creates or replaces one device override, `disable-binding`
+stores an explicit disabled action, and `unbind` removes the override so the
+shared profile applies again. An unmapped keyboard key or mouse button keeps
+native passthrough. Device overrides affect only the saved device and take
+effect immediately for an active session; disconnected devices retain them
+for the next verified session. Device-targeted `group` and `dial` values are
+saved overrides; the value `inherit` clears either selection override. A
+shared profile binding edit still affects devices that inherit it, while a
+device binding override masks that control for the selected device.
+
+### Hold-to-repeat
+
+Hold-to-repeat is opt-in per physical control. A configured control performs
+its action once on press, waits for the delay, then performs it at each interval
+until release. Existing bindings remain press-once/hold-until-release where
+they already work that way. Repeatable actions are keys, shortcuts, mouse
+buttons, scrolling, and simple action sequences. Bash and profile/group/dial
+switch actions cannot be repeated. Wheel directions and remote dial turns are
+not held controls and cannot have a repeat policy.
+
+For a shared profile, add a repeat policy to a group in TOML:
+
+```toml
+[[profiles.groups]]
+name = "drawing"
+buttons = { BTN_LEFT = "Mouse.ScrollUp" }
+
+[profiles.groups.repeat.BTN_LEFT]
+repeat_enabled = true
+repeat_delay_ms = 300
+repeat_interval_ms = 100
+```
+
+For one saved device, use the device-targeted commands shown above. Supplying
+delay and interval enables a device override; `enable` uses 300 ms and 100 ms.
+`disable` explicitly masks an inherited profile repeat policy. `inherit`
+removes the device override and restores the profile setting. The delay may
+be 0–60000 ms and the interval must be 1–60000 ms. No repeat policy is enabled
+by default.
+
+Key and button actions are emitted as discrete taps on each repeat. A key
+repeat uses the normal Linux repeat event when that output key is already held
+by another control on the same managed device. A mouse button repeat is skipped while another control
+holds that same synthetic button, so repeating cannot release another control's
+hold. Delayed daemon polls do not cause catch-up bursts; at most one action per
+held source is emitted per poll, and the next interval starts from that poll.
+Release, disconnection, profile/group changes, and daemon shutdown cancel the
+schedule and use the existing synthetic-output cleanup path.
+
+### Cyclic bindings
+
+A cycle is an ordered list of 2–32 actions. Each accepted activation runs one
+action and wraps back to the first. Existing bindings remain unchanged unless
+a cycle is explicitly configured. Cycles support keyboard keys, mouse
+buttons, wheel directions, remote buttons K1–K10, and remote dial directions
+`+`/`-`. Dial cycles are shared by the profile group across dial modes. The
+unverified dial center is not supported.
+
+For a shared profile, edit a control cycle explicitly:
+
+```sh
+afsun cycle personal drawing K1 add Ctrl+Z
+afsun cycle personal drawing K1 add Ctrl+Shift+Z
+afsun cycle personal drawing K1 list
+afsun cycle personal drawing K1 set 2 Ctrl+Y
+afsun cycle personal drawing K1 move 2 1
+afsun cycle personal drawing K1 remove 2
+afsun cycle personal drawing K1 clear
+```
+
+The first `add` seeds the cycle with the current profile action when one
+exists. Clearing a shared cycle reveals that stored single binding. A
+device-specific cycle is an independent override:
+
+```sh
+afsun devices cycle "$id" K1 add Ctrl+Z
+afsun devices cycle "$id" K1 add Ctrl+Shift+Z
+afsun devices cycle "$id" K1 list
+afsun devices cycle "$id" K1 replace Ctrl+Z Ctrl+Shift+Z
+afsun devices cycle "$id" K1 inherit
+afsun devices cycle "$id" K1 disable
+afsun devices cycle-repeat "$id" K1 native
+afsun devices cycle-repeat "$id" K1 none
+afsun devices cycle-repeat "$id" K1 cycle 300 100
+afsun devices cycle-repeat "$id" K1 inherit
+```
+
+Device `inherit` removes that cycle override and restores the profile cycle
+or single binding. A device single-binding override masks an inherited
+profile cycle. The wizard's cycle editor shows ordered actions and supports
+adding, editing, reordering, removing, replacing, and inheriting actions. It
+does not execute actions during editing.
+
+`disable` explicitly suppresses the inherited profile cycle for only that
+device. Its ordinary binding (or native passthrough when there is no binding)
+then becomes effective. This differs from `inherit`, which removes the device
+override and resumes profile inheritance. A cycle must contain 2–32 actions;
+removing an action that would leave one is rejected by the CLI. In the wizard,
+removing the final action offers whole-cycle removal or cancellation. When no
+cycle is saved, the editor may seed its draft with the current ordinary
+binding; it labels this as an unsaved draft, not a one-action cycle. “Review
+and save cycle” validates the full list. Confirmed changes save atomically and
+apply to that device; cancellation leaves both configuration and runtime
+unchanged.
+
+Cycle activation defaults to **Native Repeat**, preserving the previous
+behavior. **No Repeat** performs the selected action once and ignores native
+key-repeat notifications. **Cycle Repeat** performs the first action
+immediately, then advances once at each deadline while a supported key or
+button remains held. Defaults are a 300 ms initial delay and a 100 ms
+interval. Each physical release preserves the next cycle position for the
+next press; disconnect, daemon restart, profile/group changes, or an
+activation-mode/cycle edit stop timers and reset cycle state.
+
+Wheel directions and dial turns remain discrete and cannot use Cycle Repeat.
+Unsafe actions such as command execution or profile/group switching are
+rejected for Cycle Repeat through the shared repeat validator. Existing
+configuration files inherit Native Repeat automatically. A device can use
+`inherit` to follow its shared profile's cycle mode, while another device
+overrides that mode independently. Shared profile settings are edited with:
+
+```sh
+afsun cycle-repeat personal drawing KEY_A cycle 300 100
+afsun cycle-repeat personal drawing KEY_A native
+afsun cycle-repeat personal drawing KEY_A inherit
+```
+
+In the wizard, choose **Create or edit a cycle**, then select Native Repeat,
+No Repeat, Cycle Repeat, or profile inheritance. Timing is requested only for
+Cycle Repeat. The cycle and selected mode are confirmed and saved together;
+canceling leaves both unchanged.
+
+Physical validation checklist: use a harmless `KEY_A` cycle such as `KEY_B`,
+`KEY_C`, `KEY_D` on one enrolled keyboard. Confirm Native Repeat keeps
+repeating the currently selected output, No Repeat emits one action per key
+press, and Cycle Repeat emits B immediately then C/D/B at the configured
+deadlines while held. Release before a deadline and verify the timer stops;
+press again and verify the cycle continues at its next position. Repeat on a
+second device to confirm independent state. Check that changing to a wheel or
+dial control refuses Cycle Repeat, and keep an independent keyboard available
+for recovery.
+
+Cycle positions are runtime-only and independent per managed device/control.
+They reset to action one on restart, reconnect, profile/group/dial selection
+changes, capture cleanup, or edits to the effective cycle. Releases, native
+key repeats, filtered dial reports, and duplicate conventional/high-resolution
+wheel reports do not advance. Each accepted normalized wheel step advances
+once. Cycles and Hold-to-Repeat are rejected together on one control. Cycle
+actions use existing output ownership and action authorization.
+
+The legacy top-level binding and definition-edit commands continue to edit
+shared profile configuration. In a live managed daemon, global profile/group/
+dial activation is rejected because it cannot identify one device; use the
+device-targeted commands instead. Configuration version 1 remains compatible: older
+managed entries omit optional `group`, `dial`, `bindings`, and `repeat`, which
+means inheritance or no repeat. No migration or device enabling occurs while
+loading them.
+
+Older entries without identity_policy default to `serial`. Location entries
+require `identity_policy = "location"` and a matching `-p` ID. Use the CLI
+to record consent. Policy and ID mismatches fail validation. Legacy mode
+continues to accept any single matching USB remote. For a **new** legacy file, use
+`afsun init --legacy`. Both init commands refuse to overwrite existing files.
+A managed daemon rejects a reload that removes the device array. To return
+to legacy mode intentionally, stop the daemon, remove all device tables and
+the devices field, then restart it.
+
+See the [management design](architecture/0004-managed-devices.md) and
+[remote driver validation](architecture/0003-remote-driver.md).
+
+## Interactive binding wizard
+
+The focused Stage 8 workflow is launched with:
+
+```sh
+afsun wizard
+```
+
+Keep the daemon running and use the same account/configuration as that daemon.
+The wizard lists saved devices by readable name, transport, state, profile,
+and control summary. Use ↑/↓ and Enter; Escape or Ctrl+C cancels. Disabled,
+disconnected, paused, or ambiguous devices are informational and cannot be
+captured. The wizard never enrolls or enables a device. A valid selected
+device must already be enabled and active in Fleet.
+
+Before waiting for a control, the daemon clears synthetic holds owned by that
+device. It then observes only that device's normalized input before the
+remapper. Press a key/button or rotate a wheel/dial direction within 45
+seconds. The source control appears immediately. Releases and key repeats do
+not create another candidate. For mice, X/Y movement continues unchanged;
+buttons and wheel actions are suppressed while learning. High-resolution
+wheel reports are preferred to avoid learning a conventional/high-resolution
+pair twice. The original source identity is shown even if it currently maps
+to a different output. Dial center is not learnable.
+
+Choose a keyboard key/shortcut (for example `Ctrl+Shift+S`), mouse button,
+wheel action, supported internal action, explicit disable, inherited profile
+behavior, cycle editing, or cancel. For eligible keyboard keys, mouse buttons, and K1–K10
+remote buttons, the wizard then offers repeat choices: keep the current
+setting, inherit the profile policy, explicitly disable custom repeat, or
+repeat while held. Delay defaults to 300 ms and interval to 100 ms; the wizard
+prepopulates existing values and explains each timing. Delay accepts 0–60000
+ms; interval accepts 1–60000 ms. Invalid numeric input can be retried.
+Wheel directions, dial turns, pointer movement, unverified center controls,
+commands, and state-switching actions are not repeatable. If an existing
+repeat setting conflicts with a newly selected action, the wizard requires an
+explicit resolution instead of dropping the policy silently.
+
+The final review includes action, repeat state/timings, source, and
+device-only scope. No event preview or action execution occurs. A single
+validated device-binding update saves the action and repeat policy together;
+cancellation or validation/save failure leaves the prior pair unchanged.
+The update is applied to the selected active session without reopening its
+hardware and preserves unrelated sessions. Capture entry clears held synthetic
+outputs, and a confirmed policy change cannot start a schedule from stale
+captured input. Existing CLI operations remain available; the combined form
+`afsun devices bind ID CONTROL ACTION repeat keep|inherit|disable` or
+`afsun devices bind ID CONTROL ACTION repeat enable DELAY_MS INTERVAL_MS`
+provides the same atomic semantics.
+
+Capture is private to the daemon session, permits only one wizard at once,
+and ends on the first detected control. The daemon suppresses that selected
+device's configurable controls, but preserves mouse movement. Other managed
+devices continue normally. Escape/Ctrl+C cancels capture, and a 45-second
+timeout, client loss, device disconnect, or daemon exit cleans up the capture
+state. The terminal mode is restored on exit. Keep an independent keyboard
+available; if input access needs recovery, run `afsun devices disable ID`
+from that keyboard to release the selected session. After an external
+SIGKILL, if the shell remains in raw mode, restore it with `stty sane`.
+
+The Stage 7 owner report is available at
+[`docs/Afsun-Stage-7-Validation-Report.md`](Afsun-Stage-7-Validation-Report.md).
+Its 103 Rust and 24 Python passing tests are automated evidence; the report's
+five-device results are owner-reported physical evidence. The owner separately
+reports that Stage 8 wizard operation, wheel-to-click remapping, and
+Hold-to-Repeat configuration worked correctly on the HP mouse. That report is
+physical evidence for this device only; automated tests and other devices are
+separate validation.
+
+### Additional wizard validation
+
+Keep one independent keyboard and mouse available, use harmless temporary
+actions, and run the wizard as the daemon's regular account.
+
+The HP mouse observations are recorded in the
+[mouse layout observation](observations/mouse-button-scrolling-profile.md).
+The following checks extend beyond that reported hardware validation.
+
+1. Launch `afsun wizard`; select the HP USB keyboard by name without typing
+   its device ID. Learn a key, assign a harmless replacement, confirm, and
+   verify only that keyboard changes.
+2. Repeat a key mapping with the MOSART keyboard. Check independent typing on
+   the other keyboard.
+3. Learn a button on the HP mouse and a vertical wheel direction; assign
+   harmless actions and verify pointer X/Y movement and dragging remain
+   usable. Test the MOSART mouse independently and preserve separate wheel
+   values.
+4. Learn and configure a Bluetooth remote button. Keep its device-specific
+   200 ms dial reversal override. If validating the separate USB remote
+   enrollment, switch the remote to USB mode and test it separately (the two
+   transports cannot be active together). Confirm both entries can reference
+   the same profile while Bluetooth retains 200 ms and USB retains 10 ms.
+5. Cancel one proposed binding and inspect that no setting changed. Test
+   explicit disable and inherited binding restoration on one device.
+6. During capture, test Escape and the 45-second timeout. Disconnect a
+   selected device during capture and confirm the wizard reports loss and
+   other devices continue working.
+7. Restart the daemon and verify confirmed mappings persist. Check that the
+   configuration owner and restrictive permissions remain unchanged.
+8. For the wizard repeat flow, select the HP mouse, detect `BTN_LEFT`, choose
+   `Mouse.ScrollUp`, enable repeat with the displayed defaults, review, and
+   confirm. Hold/release in a scrollable window; verify scrolling stops on
+   release. Repeat for `BTN_RIGHT` with `Mouse.ScrollDown`. Test keep, inherit,
+   explicit disable, cancellation, and invalid timing entry; verify another
+   managed device and existing filters are unaffected.
+
+The owner has already reported successful Stage 8 testing of the wizard,
+wheel-to-click remapping, and Hold-to-Repeat configuration on the HP mouse.
+The checklist above adds broader device coverage; it is not evidence that
+those additional checks have been completed. The owner has additionally confirmed successful physical validation of Stage 9
+Cyclic Bindings and Stage 9.1 Cycle Repeat; those reports are separate from
+the automated test results below.
 
 ## Hardware access and live operation
 
-Run `afsun doctor` to check required remote and uinput access without opening devices.
-Run `afsun inspect` to identify the supported keyboard event node and its HID
-parent without reading input. `afsun discover` lists all matching remote nodes.
-The optional `afsun monitor 10` reads their events for ten seconds and leaves
-shortcuts active. Avoid sensitive applications during testing.
+Use `afsun doctor` for read-only permission and daemon diagnostics. It checks
+configuration ownership and mode, private runtime and lock paths, daemon
+connectivity, uinput availability, and read access to verified input
+candidates. The command never opens or grabs devices, updates configuration,
+changes permissions, or installs a rule.
 
-An administrator must separately authorize read access to the verified
-remote keyboard event node and the hidraw child under the same HID parent,
-plus read and write access to /dev/uinput. Mouse mode requires its selected mouse
-event node instead of remote nodes. Uinput access permits system-wide
-input injection. Limit access to trusted accounts. Avoid broad input-group
-membership, blanket device permissions or running the daemon as root.
-Device numbers can change after reconnect. Inspect again before granting
-access. No installer changes device permissions.
+Live operation requires read access only to the explicitly selected, verified
+input interface, plus read access to a remote hidraw interface when its driver
+requires one. Synthetic output requires read/write access to `/dev/uinput`.
+Raw input access can expose typed keys; uinput can inject system-wide input.
+Use an administrator-reviewed, dedicated `afsun-input` group and exact udev
+selectors. Do not run Afsun with sudo as a workaround. Setup and removal steps,
+including the uninstalled rule template, are in [Rootless permission
+setup](#rootless-permission-setup).
 
-With access provisioned, start `afsun daemon` to enable physical remapping.
-Keep an independent keyboard available. Check `afsun status` in another
-terminal. The daemon waits for a unique matching USB 28bd:0202 keyboard
-with the recorded descriptor. It grabs that keyboard interface, reads its
-hidraw sibling and emits virtual keyboard and pointer events. Other remote
-interfaces stay untouched. On disconnect it releases synthetic keys and
-retries discovery. Stop with Ctrl-C to end the grab. Identical firmware
-shortcuts or overlapping physical combinations can be ambiguous.
-
-### Example temporary permissions for a local administrator
-
-Only use this example after checking the paths again with `afsun doctor` and
-`afsun inspect`. These numbers came from one session. Granting access to a
-stale path could expose another device. Inspect existing ACLs before editing.
-The example assumes the account has no existing named entries. It grants the
-current user input read access and the ability to inject system-wide input.
-Changes last until revoked or until the nodes are recreated. No access is
-granted by the installer.
-
-```sh
-getfacl /dev/input/event10 /dev/hidraw3 /dev/uinput
-sudo setfacl -m "u:$(id -un):r" /dev/input/event10 /dev/hidraw3
-sudo setfacl -m "u:$(id -un):rw" /dev/uinput
-afsun doctor
-```
-
-Stop the daemon before revoking access. Revocation does not close open
-file descriptors. Recheck paths and remove only grants created above.
-
-```sh
-sudo setfacl -x "u:$(id -un)" /dev/input/event10 /dev/hidraw3 /dev/uinput
-```
+After setup, verify with `afsun doctor`, review `afsun devices preview ID`,
+then explicitly enable only the intended verified identity. Keep an independent
+keyboard and mouse available during initial physical tests. `afsun stop` waits
+for daemon shutdown, output release, session drop, socket cleanup and lock
+release; if it reports a timeout, use `afsun status` and `afsun doctor` before
+starting another daemon.
 
 ## Direction correction
 
@@ -295,3 +854,807 @@ consecutive opposite reports are needed to reverse. Reset confirmations
 to 0 before disabling the window. These filters can discard intentional
 reversals or lock onto the wrong initial direction. Raw report counts do
 not establish physical step counts.
+
+## Stage 3 physical validation and configuration paths
+
+The owner confirmed location enrollment, persistent selection and existing
+profiles and bindings, live managed buttons and dial, modifier release on
+unplug, same-port reconnect, refusal on another port, recovery on returning
+and daemon restart persistence for the HANVON UGEE Shortcut Remote. This
+owner report is separate from automated tests and covers the remote only.
+
+Regular execution showed managed mode and sudo initially showed legacy.
+The sudo fallback uses the invoking account's home directly instead of its
+.config directory. The owner reported this explicit existing path worked:
+
+```sh
+sudo AFSUN_CONFIG="$HOME/.config/afsun/config.toml" \
+  ~/.local/bin/afsun daemon
+```
+
+This records the observed workaround. Prefer regular-user operation.
+
+## Stage 4 USB keyboard preview and recovery
+
+Use a spare wired USB HID boot keyboard. Keep an independent keyboard and
+terminal available. Never start the live test with your only keyboard.
+Run the following as the regular account. Copy the desired ID from devices.
+
+```sh
+afsun discover
+afsun devices
+afsun devices inspect "$id"
+afsun devices preview "$id"
+```
+
+Preview simulates one press and release for each advertised key in the
+starting profile and lists explicit mappings. It opens no event stream,
+emits no input and runs no commands. Check the exact event node marked as
+the live grab target. The regular account needs read access to that node
+and read/write access to /dev/uinput. Keyboard management uses no hidraw.
+An unverified receiver, ambiguous layout, unverified boot protocol, mixed
+axes/buttons or unsupported key range prevents management.
+
+Add mappings inside the desired existing group table. Preserve its other
+entries. The following lines illustrate a single remap and a shortcut.
+
+```toml
+[profiles.groups.buttons]
+KEY_A = "KEY_B"
+KEY_F1 = "Ctrl+Shift+S"
+```
+
+Unlisted keys pass through. Use `afsun bind KEY_A KEY_B` in the daemon's
+current editing profile or `afsun unbind KEY_A` to restore passthrough.
+Explicit `disabled` suppresses a key. Existing K1–K10 bindings remain
+remote controls. Use separate saved profile names for independent layouts.
+The saved keyboard driver is `usb-keyboard`. Recheck preview after changes.
+Bash still requires explicit unprivileged startup opt-in. Keyboard presses
+are excluded from action history.
+
+### Physical validation checklist (pending)
+
+1. Stop live management, inspect the spare keyboard and verify the preview.
+   Use harmless bindings and an ordinary text editor without sensitive data.
+2. Enroll only the intended ID with `afsun devices enable "$id"`. For a
+   location ID, accept the documented limitations before appending
+   `--allow-location-identity`. First enrollment changes legacy operation
+   to explicit management. Verify any intended remote is also enrolled.
+3. Start `afsun daemon` in the foreground with all keys released. Confirm
+   status from the independent terminal. Test ordinary typing, simultaneous
+   keys, modifiers, shortcuts, lock keys, held repeats and a single remap.
+   Verify the original mapped key does not appear.
+4. Confirm other keyboards, mouse, tablet, pen and sibling controls remain
+   usable. Check remote buttons, group and dial operation separately.
+5. Unplug during a held modifier. Verify release and policy-correct reconnect.
+   Check profile edits, daemon restart and shared modifiers across devices.
+6. From the independent terminal run `afsun devices disable "$id"` to
+   release the grab and retain settings. Confirm ordinary input returns.
+   Test `afsun stop` or foreground Ctrl-C separately. Stopping alone keeps
+   enrollment for next startup. If necessary terminate the daemon with
+   SIGTERM from the independent session. Verify normal typing before reuse.
+
+Physical LED feedback is not forwarded. Desktop layout, repeat and lock
+behavior remain unverified. Stop the test if any input is lost or duplicated.
+
+## Stage 4 owner report and suspended daemon recovery
+
+The owner tested the Chicony HP Business Slim Keyboard (USB 03f0:334a,
+usb-keyboard, location policy). Normal typing, repeat, simultaneous keys,
+modifiers, KEY_A to KEY_B and restoration, Caps Lock and Num Lock, disconnect
+with a held modifier, reconnect and disable/re-enable passed. The MOSART
+Semi. 2.4G Keyboard Mouse remained independent. This physical report is
+separate from automated tests.
+
+Ctrl+C requests foreground shutdown. Ctrl+Z suspends the process and can
+leave grabs and a listening socket in place. The owner observed Resource
+temporarily unavailable (os error 11) while a daemon was suspended.
+From an independent terminal path, use jobs -l in the original shell,
+then fg %N for the verified job and Ctrl+C. From another shell, identify
+the exact PID with ps, verify the stopped state T and owner, then use
+`kill -CONT PID` followed by `kill -TERM PID` if needed. Confirm exit
+before restarting. Never remove a live socket to work around a timeout.
+
+## Stage 5 managed USB mouse
+
+Use an independent keyboard for recovery. Stop any legacy wheel proxy for
+this mouse. Inspect a spare wired mouse and confirm the exact event node.
+
+```sh
+afsun discover
+afsun devices
+afsun devices inspect "$id"
+afsun devices preview "$id"
+```
+
+Set `id` to the listed mouse ID before inspection. Preview reads metadata
+and the starting profile without grabbing or emitting input. It lists
+native and remapped controls, the effective wheel window, and required
+event read and uinput read/write access. Newly discovered mice are disabled.
+Only isolated USB HID boot mice with representable capabilities qualify.
+Unverified receivers and mixed interfaces are rejected. A full
+keyboard on the same device identity retains driver priority.
+
+Add just the wanted entries to an existing profile group's buttons table.
+Keep other bindings. This example replaces three buttons and maps the
+vertical wheel to zoom shortcuts.
+
+```toml
+[profiles.groups.buttons]
+BTN_SIDE = "Ctrl+Z"
+BTN_EXTRA = "Ctrl+Shift+Z"
+BTN_MIDDLE = "Space"
+WHEEL_UP = "Ctrl+KPPlus"
+WHEEL_DOWN = "Ctrl+KPMinus"
+```
+
+Other names include BTN_LEFT, BTN_RIGHT, BTN_FORWARD, BTN_BACK, BTN_TASK,
+WHEEL_LEFT and WHEEL_RIGHT. Use a button name as an action to send another
+mouse button. Use `disabled` to suppress a control. Remove a mapping or
+run `afsun unbind BTN_SIDE` to restore native behavior. Held button actions
+release on physical release. Wheel actions tap per step. Scripts require
+explicit unprivileged Bash authorization. A wheel can trigger many actions.
+
+The saved driver is `usb-mouse`. Set `reversal_ms = 15` inside that mouse's
+existing device table to override the global wheel_reversal_ms (default 10).
+Use 0 for no reversal filtering. Both native and remapped wheel directions
+are filtered independently by axis and resolution. A reversal exactly at
+the configured window passes. Fine wheel mappings accumulate 120 units
+per step and suppress conventional duplicates. No pointer acceleration,
+smoothing or sensitivity control is applied. Desktop acceleration may differ.
+See [0006](architecture/0006-usb-mouse.md) for the frame and wheel contract.
+
+The standalone `afsun wheel hp` and `afsun wheel mosart` commands remain
+available with their existing vertical filter and optional one-run window.
+Only one process can grab a given interface. Disable managed operation
+before using a legacy proxy. MOSART legacy operation does not establish
+generic wireless support.
+
+### Physical validation checklist (pending)
+
+1. Verify preview, the selected interface and independent keyboard access.
+   Avoid sensitive apps, destructive bindings and command actions.
+2. Enroll the intended ID with `afsun devices enable "$id"`. Append
+   `--allow-location-identity` only if you accept port-based replacement.
+   A running live daemon can grab it immediately. Otherwise start
+   `afsun daemon` in the foreground with buttons released and mouse still.
+3. Check small and fast X/Y motion, diagonals, click-and-drag, simultaneous
+   buttons, middle click and side buttons. Compare pointer feel with native.
+4. Test conventional and fine vertical and horizontal scrolling as available.
+   Check direction changes at 0 and 10 ms and one mapped action per step.
+5. Verify button remaps suppress the original. Check independent keyboard,
+   remote, pen, tablet, other mouse and sibling controls. Confirm the
+   alternative wheel proxy cannot grab the same event node.
+6. Disconnect during a drag and while holding a mapped modifier. Verify
+   release, reconnect, saved profile and independent operation. Check
+   `afsun devices disable "$id"`, re-enable and foreground Ctrl+C.
+7. For immediate recovery use the independent keyboard to disable the
+   mouse or run `afsun stop`. Ctrl+Z suspends the daemon and can retain
+   grabs. Follow the suspended daemon recovery instructions above.
+
+## Stage 5 owner evidence and configuration ownership
+
+The owner validated the location-enrolled PixArt HP USB Optical Mouse
+(03f0:094a, usb-mouse) for responsive movement, left, right and middle
+buttons, dragging, vertical scrolling, rapid reversals, button and wheel
+remaps and restoration, an independent mouse, unplug/reconnect, disabling,
+re-enabling and daemon shutdown cleanup. Horizontal and high-resolution
+scrolling still need physical validation. This is separate from replay tests.
+
+In addition to the sudo path difference above, an elevated daemon saved
+the user's config as root mode 0600. The old writer inherited ownership
+from the daemon-created temporary file. The owner confirmed this recovery
+after checking the affected file and stopping the elevated writer:
+
+```sh
+sudo chown "$(id -u):$(id -g)" "$HOME/.config/afsun/config.toml"
+```
+
+This changes ownership. Do not apply it to unrelated files or broaden
+permissions. Prefer saving as the regular account. An explicit configuration
+path fixes path selection only.
+
+### Verify configuration ownership preservation
+
+Stage 6B preserves the existing file UID and GID during replacement. The
+writer keeps at most owner read/write access. It refuses symlinked paths,
+multiply linked targets and mismatched owners. Sudo replacement requires
+an existing configuration in a directory owned by the invoking user with
+no group or other write access. Initialize configurations without sudo.
+The fix does not repair previously affected files automatically. Stop
+any old daemon and check `stat -c '%F %u:%g %a %n' "$HOME/.config/afsun/config.toml"`
+before using the one-file recovery above. Only restore a confirmed regular
+file that belongs to you. Do not follow a symlink.
+
+This optional test uses an elevated **simulated** daemon with a disposable
+configuration and a separate private runtime. Use a trusted build from
+the repository root. No hardware session is opened. Stop on any error.
+
+```sh
+bin="$PWD/target/release/afsun"
+work=$(mktemp -d) || exit 1
+cfg="$work/config.toml"
+AFSUN_CONFIG="$cfg" "$bin" init
+stat -c '%u:%g %a %i' "$cfg"
+runtime=$(sudo mktemp -d) || exit 1
+sudo XDG_RUNTIME_DIR="$runtime" AFSUN_CONFIG="$cfg" "$bin" start --simulate
+sudo XDG_RUNTIME_DIR="$runtime" "$bin" save
+sudo XDG_RUNTIME_DIR="$runtime" "$bin" stop
+stat -c '%u:%g %a %i' "$cfg"
+AFSUN_CONFIG="$cfg" "$bin" validate
+```
+
+Expect the same user and group, mode 600, a changed inode and successful
+regular-user validation. The two test directories are under the temporary
+directory. No production config is involved.
+
+## Stage 6 wireless validation
+
+These checks require owner interaction. Automated tests use fixtures.
+From the repository root, run `export PATH="$PWD/target/release:$PATH"`. Keep the
+wired HP keyboard and mouse available throughout. Use one configuration
+and account for management. Stop older daemons before trying the new binary.
+
+### MOSART USB receiver checklist
+
+The owner reports completing concurrent physical validation of this
+receiver's keyboard and mouse functions, including independent management,
+disconnect/reconnect and output cleanup. The repeatable steps below are not
+evidence that every wireless receiver behaves the same way.
+
+1. Run `afsun discover` and `afsun devices`. Look for MOSART 062a:4101
+   and two supported functions. Copy their complete IDs into shell variables
+   `kbd` and `mouse`. Each selection covers everyone using that receiver
+   stream. The receiver does not expose a separate paired-unit ID. An
+   identical receiver at the same authorized port can also match.
+2. Run the following read-only checks. Confirm the keyboard and pointer have
+   different grab targets and that the remaining siblings are unmanaged.
+   Live use requires read access on the selected event node and read/write
+   access on /dev/uinput. Leave the legacy wheel proxy stopped for live use.
+
+   ```sh
+   afsun devices inspect "$kbd"
+   afsun devices preview "$kbd"
+   afsun devices inspect "$mouse"
+   afsun devices preview "$mouse"
+   ```
+
+3. Use the commands below **one at a time**. Use the daemon account in
+   a second terminal, or stop the daemon and edit as the regular user
+   before restarting it. These save selections and can start grabs.
+   The observed receiver has no serial. Only use the location flag if you
+   accept port-based matching. Test typing, modifiers and repeat after the
+   first command. Check that the mouse still works independently.
+
+   ```sh
+   afsun devices enable "$kbd" --allow-location-identity
+   afsun devices enable "$mouse" --allow-location-identity
+   ```
+
+4. Test movement, dragging, buttons, both wheel axes where available,
+   rapid reversals, keyboard repeat and consumer keys. Verify independent
+   mappings with harmless bindings in separate existing profiles. Each
+   saved entry has its own `profile`. The mouse entry can set
+   `reversal_ms = 15` or inherit the global default of 10 ms. Recheck
+   passthrough after removing test bindings.
+5. Disable just the keyboard with `afsun devices disable "$kbd"`. Check
+   that the mouse stays managed. Re-enable, then repeat for the mouse.
+   With both selected, unplug the receiver while holding a modifier and
+   dragging in a disposable window. Verify cleanup and recovery on the same
+   port, no activation at another port and persistence after daemon restart.
+   Verify the wired controls still work. With the managed mouse active,
+   `afsun wheel mosart` should report a busy grab. Stop any proxy before
+   continuing. Use Ctrl+C in the daemon terminal for recovery. Ctrl+Z
+   can retain grabs. Disable unwanted entries or use `devices forget ID`
+   to remove just that saved entry.
+
+### Bluetooth live remapping
+
+Use the verified Shortcut Remote in native Bluetooth mode. The owner reports
+successful live remapping alongside the wired keyboard and mouse. First stop
+any diagnostic. With no daemon running, preview and select as the regular
+account. Copy the full Bluetooth ID from the current list.
+
+```sh
+afsun devices
+bt='REPLACE_WITH_THE_LISTED_0005-28bd-0202-b_ID'
+afsun devices inspect "$bt"
+afsun devices preview "$bt"
+afsun devices enable "$bt"
+```
+
+Plain enable records `identity_policy = "bluetooth"` and
+`driver = "bluetooth-28bd-0202"`. The address must match on reconnect.
+A changed address requires a new explicit selection. Never use a location
+flag or a hidraw number. USB selection remains independent. To share
+mappings, use the same existing `profile` in both saved entries.
+No settings are copied between them. The 10 ms dial default, configured
+window and confirmations apply on either transport. Batched reports can
+arrive close together even when physical actions were farther apart.
+
+The owner's preferred settings are USB remote 10 ms, Bluetooth remote 200 ms,
+and mouse wheels 10 ms. These are per-device preferences, not defaults. When
+both transports share a profile, configure only the Bluetooth override with
+`afsun devices reversal-ms "$bt" 200`; the USB enrollment continues to inherit
+its 10 ms profile setting. The owner also reports live dial-mode changes,
+independent reversal settings, daemon restart persistence and active
+inspection. One disconnect while a Ctrl-mapped remote button was held released
+synthetic Ctrl and left other keyboards working; reconnect did not complete
+normally until the host controller was toggled. The cause is unresolved.
+Afsun does not reset Bluetooth adapters or modify pairing.
+
+1. Check all enabled entries before starting the daemon. Live operation
+   grabs the listed keyboard and requires read access on it and the shared
+   raw node plus read/write access to /dev/uinput. Prefer `afsun daemon`
+   with existing access. If using the owner's temporary elevated setup,
+   use the explicit path below from the repository root. Keep the wired HP
+   controls available and use harmless bindings.
+
+   ```sh
+   sudo AFSUN_CONFIG="$HOME/.config/afsun/config.toml" "$PWD/target/release/afsun" daemon
+   ```
+
+2. Check `devices inspect ID` with the daemon account. Verify K1–K10 press,
+   hold and release, overlapping controls, single replacement actions,
+   suppression of factory keyboard shortcuts, groups, profiles, dial modes,
+   both directions and rapid reversals. Verify normal independent keyboard,
+   mouse and stylus behavior. A simultaneous diagnostic must refuse access.
+3. Disconnect the remote while holding a mapped modifier. Verify release
+   and continued wired input. Reconnect normally. Check the same saved ID,
+   fresh state and a single action per press. Repeat after daemon restart.
+4. Use Ctrl+C to stop the daemon. With it stopped, test
+   `afsun devices disable "$bt"`, restart and confirm the remote remains
+   unmanaged. Stop before re-enabling as the regular account. Use
+   `afsun devices forget "$bt"` only to remove this saved entry. Verify
+   USB still requires its own selection. No pairing changes are needed.
+
+### Bluetooth Shortcut Remote checklist
+
+Keep the remote on native Bluetooth with its USB cable disconnected.
+Keep the wired HP keyboard and mouse available. Run
+`target/release/afsun devices` and `target/release/afsun devices preview ID`
+with the listed Bluetooth ID. Confirm the verified descriptor and shared
+HID node. Keep the ID private as it may encode the Bluetooth address.
+
+`afsun bluetooth-test` remains passive for 30 seconds. Factory shortcuts
+can interrupt the desktop in this mode. Both modes accept `--seconds N`
+from 1 through 120. Explicit `--grab` temporarily suppresses only the
+verified remote keyboard. The command prints the selected event node
+before acquisition. Leave the remote idle until START. Use a disposable
+workspace since mouse, stylus and applications reading raw HID can still
+react. No input is emitted and no bindings or commands are run.
+
+Run from the repository root with a trusted build. The observed hidraw
+node required elevated read access. Omit sudo if both nodes are readable.
+The regular shell creates a private log outside the repository. Use
+`tee -i` to see reports live and keep the log open while Afsun finishes
+after Ctrl+C. Run these commands from the repository root in Bash.
+
+```sh
+log=$(mktemp "$HOME/afsun-bt.XXXXXX") || exit 1
+sudo "$PWD/target/release/afsun" bluetooth-test --grab --seconds 60 | tee -i "$log"
+printf 'Trace saved in %s\n' "$log"
+```
+
+Starting at START, follow this sequence. Keep all other remote controls
+released between steps.
+
+| Seconds | Physical action |
+|---|---|
+| 0–5 | Idle |
+| 5–25 | K1 through K10 in order, press and release one every two seconds |
+| 25–30 | Hold K1 for three seconds, release |
+| 30–35 | Hold K1, press and release K2, release K1 |
+| 35–42 | Three slow clockwise steps |
+| 42–49 | Three slow counterclockwise steps |
+| 49–55 | Several rapid alternating steps, starting clockwise |
+| 55–60 | Idle until END |
+
+Each report is flushed immediately with its read timestamp, report ID,
+raw bytes and tentative interpretation. START and END go to the terminal
+separately. A slow destination may delay display and completion of the log.
+The grab ends independently of the writer. If the queue fills, capture
+stops early and reports an error after draining the captured lines.
+Check for errors before relying on a trace. Ctrl+C from the wired keyboard
+ends the test early. Avoid Ctrl+Z, which suspends the process with its grab.
+If suspended, resume with `fg` in the same shell and press Ctrl+C.
+Use `cat "$log"` to review report IDs, raw bytes, elapsed read times and
+tentative USB transitions. Record deviations from the sequence or remaining
+desktop effects. Share only the trace and notes. Re-enable managed operation only after the diagnostic exits.
+
+#### Separate disconnect check
+
+```sh
+disconnect_log=$(mktemp "$HOME/afsun-bt-disconnect.XXXXXX") || exit 1
+sudo "$PWD/target/release/afsun" bluetooth-test --grab --seconds 20 | tee -i "$disconnect_log"
+printf 'Disconnect trace saved in %s\n' "$disconnect_log"
+```
+
+After START, press and release K1 once, then power off the remote.
+Note the exit message and whether it exits before the timeout. Check that
+the HP keyboard and mouse work. Restore the normal Bluetooth connection
+with existing pairing. Compare the ID and descriptor message locally and
+report whether they stayed the same. No configuration edits are needed.
+
+## Stage 7 per-device configuration validation
+
+These are physical checks for the HP keyboard, HP mouse, MOSART receiver
+keyboard and mouse functions, and USB/Bluetooth remote enrollments. Use the
+IDs shown by `afsun devices`; never substitute event or hidraw numbers. Keep
+the wired HP keyboard and mouse available as recovery inputs. Use noncritical
+test actions and record current overrides before changing them.
+
+1. Assign the HP and MOSART keyboard entries to the same profile. Bind
+   `KEY_A` to `KEY_B` on the HP entry only. Confirm the HP produces B while
+   the MOSART keyboard still types A. Then run `devices unbind` on the HP
+   entry and confirm A passes through again.
+2. Bind one additional button on the HP mouse, then confirm the other mouse
+   buttons and the MOSART mouse are unchanged. Set a wheel override on one
+   mouse and verify the other mouse keeps its own inherited or saved value.
+   Clear the first override with `reversal-ms ID inherit` and confirm it
+   returns to the profile's wheel value.
+3. Keep the USB and Bluetooth remote entries on the same profile. Set USB to
+   inherit the profile's 10 ms dial value and set only Bluetooth to 200 ms.
+   Verify `devices inspect` reports each active value and source, then change
+   Bluetooth dial mode with `devices dial ID scroll` and confirm output
+   changes immediately without restarting the daemon.
+4. Restart the daemon and reconnect each device in turn. Confirm saved
+   selections and overrides return only for matching verified identities.
+   Disconnect a device while a mapped modifier/button is held and verify
+   cleanup and continued operation of the other four devices.
+5. To check file ownership, use the existing temporary configuration
+   procedure in [the ownership check](#verify-configuration-ownership-preservation). It
+   verifies owner/group and mode on an isolated file; do not broaden
+   permissions on the production configuration.
+
+Example target commands (replace variables with listed IDs):
+
+```sh
+afsun devices bind "$hp_keyboard" KEY_A KEY_B
+afsun devices unbind "$hp_keyboard" KEY_A
+afsun devices bind "$hp_mouse" BTN_SIDE 'Ctrl+Z'
+afsun devices reversal-ms "$hp_mouse" 10
+afsun devices reversal-ms "$usb_remote" inherit
+afsun devices reversal-ms "$bluetooth_remote" 200
+afsun devices inspect "$bluetooth_remote"
+afsun devices dial "$bluetooth_remote" scroll
+```
+
+
+## Rootless permission setup
+
+Afsun builds and runs as an ordinary user. Physical live management needs read
+access to the selected evdev interface, read access to a verified remote
+hidraw interface when its driver uses one, and read/write access to
+`/dev/uinput`. `afsun doctor` reports these requirements without opening a
+device or changing permissions. It also checks configuration ownership and
+privacy, runtime directory and daemon connectivity. The command does not fix
+problems automatically.
+
+Raw input access can expose typed keys; hidraw exposes device reports; uinput
+access can inject system-wide input. Only trusted users should join the
+dedicated `afsun-input` group. Do not use world-writable nodes, setuid, broad
+`input` group membership, or rules granting all `event*`/`hidraw*` devices.
+`packaging/udev/70-afsun-input.rules.example` grants only uinput access and
+explains how to add exact selectors. It is a template, not an installed rule.
+
+### Explicit administrator setup
+
+Review the example and inspect each exact interface before authorizing it. For
+each intended node, use `udevadm info --attribute-walk --name=/dev/input/eventN`
+(or the verified hidraw node) to construct a narrow rule using model, interface
+role, and serial or physical location where available. Do not persist the node
+number. The MOSART receiver needs separate keyboard and mouse rules; do not
+grant its unmanaged consumer/system-control siblings. Add a hidraw rule only
+for a verified remote interface. Then, as an explicit administrator operation,
+create the group, add the current user, install the reviewed rules, and reload
+udev:
+
+```sh
+sudo groupadd --system afsun-input
+sudo usermod -aG afsun-input "$USER"
+# After editing a private copy of the example with exact reviewed selectors:
+sudo install -o root -g root -m 0644 ./70-afsun-input.rules \
+  /etc/udev/rules.d/70-afsun-input.rules
+sudo udevadm control --reload-rules
+```
+
+Unplug and reconnect only the selected devices so the new rules are applied,
+then log out and back in to refresh group membership. The `uinput` kernel
+interface must be enabled; on a modular kernel, load it explicitly with
+`sudo modprobe uinput`. No service manager is required. These commands are
+examples only; Afsun does not run them.
+
+Verify as the regular user:
+
+```sh
+id
+afsun doctor
+```
+
+Run `afsun doctor` (lowercase); it should show
+read access only for intended interfaces and read/write access to `/dev/uinput`.
+Then use `afsun devices preview ID` before explicitly enabling a device. The
+current-hardware rule draft and its Ubuntu installation, verification and
+rollback commands are in [the Stage 10 udev proposal](hardware/stage10-rootless-udev-proposal.md).
+Never run a live daemon with sudo to work around missing rules; that can create
+a separate root configuration/runtime or root-owned configuration writes.
+
+To remove the setup, stop Afsun, remove only
+`/etc/udev/rules.d/70-afsun-input.rules`, reload udev rules, disconnect and
+reconnect the affected devices, and remove the user from `afsun-input` with
+`sudo gpasswd -d "$USER" afsun-input`. Log out and back in. Remove the group
+only if no other administrator-managed rule or user relies on it. Do not
+recursively change permissions on `/dev`, the repository, or the home
+directory.
+
+### Stage 9 physical validation record
+
+The owner reports that Stage 9 Cyclic Bindings and Stage 9.1 Cycle Repeat were
+physically validated: Cycle Repeat worked correctly, devices remained
+independent, and settings persisted after rebuilding and reinstalling Afsun.
+This owner-reported physical evidence is distinct from automated regression
+tests; no device-specific timing or additional hardware claims are inferred.
+See [the rootless architecture record](architecture/0012-rootless-permissions.md).
+
+## Stage 10 rootless validation record
+
+The owner reports that rootless access was physically confirmed: the
+`afsun-input` group is active, `/dev/uinput` is readable/writable, five
+intended evdev interfaces are readable, configuration permissions and
+ownership are correct, and the corrected USB remote hidraw permission works.
+The USB remote uses a 10 ms dial reversal setting and the Bluetooth remote a
+200 ms device override while sharing a profile. These are owner-reported
+physical results and separate from automated evidence; 200 ms is not a global
+default. One Bluetooth disconnect released its synthetic Ctrl key, but that
+remote needed the host Bluetooth controller toggled to reconnect. Its cause
+remains unresolved.
+
+## Stage 11 physical validation record
+
+The owner reports successful interactive first-time setup, automatic
+permission-rule generation for the tested USB and Bluetooth devices, rootless
+daemon operation, and preservation of existing device settings. This is
+owner-reported physical evidence, separate from automated tests. The owner's
+USB and Bluetooth Shortcut Remote entries remain distinct and retain their
+independent 10 ms and 200 ms reversal settings while sharing a profile. The
+200 ms setting is device-specific, not a default.
+
+The owner later confirmed selective removal and repeated remove/add/remove
+operations. Effective HP mouse access was revoked after physical reconnection.
+The managed rule file preserves unrelated sections and does not claim that
+file removal alone revokes access. The owner also confirmed rootless operation
+for the USB keyboard and mouse, MOSART receiver functions, and Bluetooth
+remote; existing settings and independent configurations remained intact. The
+MOSART keyboard recovered automatically from the protective “release all keys
+before input grab” state. All five connected device functions were reported
+active. USB remote permission re-enrollment in the current managed rule set
+remains unverified. These are owner-reported physical results, separate from
+automated tests.
+
+## Guided first-time setup and permission management
+
+Start as the regular user:
+
+```sh
+afsun setup
+afsun doctor
+afsun devices
+afsun devices preview DEVICE_ID
+afsun devices enable DEVICE_ID
+afsun start
+afsun wizard
+```
+
+`setup` scans fresh inventory and lists recognizable, supported device
+functions with transport, control, current access, and enrollment summaries.
+Select only functions Afsun should be allowed to read. Already enrolled
+devices retain their existing enabled/disabled state and do not prompt for
+enrollment again. If selected rules and access are already correct, setup
+skips unnecessary privileged changes. Before asking for confirmation, it previews the
+exact Afsun-specific rule file and explains that keyboard reports may expose
+typed input and `/dev/uinput` can synthesize input. Confirmation requests only
+the dedicated `afsun-input` group, narrowly matched evdev/hidraw rules for
+selected verified functions, and a uinput rule. Permission confirmation does
+not enroll a device. Setup then offers one bulk opt-in for newly selected
+devices; each new location-based identity also requires its explicit warning.
+Declining keeps those functions unmanaged. If the group or
+membership is new, log out and back in before starting the daemon. If a node
+is still inaccessible after targeted refresh, reconnect only the selected
+device and run `afsun doctor` again.
+
+```sh
+afsun permissions status
+afsun permissions add
+afsun permissions repair
+afsun permissions remove DEVICE_ID
+afsun permissions remove --all
+```
+
+`add` rescans and merges new device rules into the Afsun-marked file without
+changing existing sections, including disconnected USB and Bluetooth entries.
+`repair` validates and reloads that file, then refreshes only currently
+verified sysfs paths without rewriting disconnected sections. `remove` with
+no ID opens a list from saved rule sections; IDs may also be passed directly,
+including for disconnected devices. It preserves unselected device sections
+and the shared uinput rule. `remove --all` is the distinct explicit operation
+that removes the complete managed rule file. Neither operation removes the
+group, group membership, configuration, or separately installed administrator
+rules.
+
+Before removing permission sections, Afsun requires the daemon to be stopped
+so active sessions release their device handles. After udev reload and a
+targeted refresh, it checks whether this login can still read selected current
+nodes and use `/dev/uinput`. If access remains, the command says so; removing
+a file alone is not reported as revocation. Another administrator rule, the
+preserved Stage 10 `70` file, group membership, ACLs, or permissions already
+applied to current nodes can keep access available. A disconnected or
+no-longer-verified device is marked unverified until it can be checked again.
+Do not chmod device nodes to force a result; inspect the remaining permission
+source and reconnect only affected hardware when appropriate.
+
+The manager refuses ambiguous identities, unknown interfaces, unsafe rule
+text, symlink or unmarked managed targets, and systems without usable udev.
+It uses stable model plus verified serial/identity evidence or an explicitly
+accepted physical-location identity. It never persists `eventN`/`hidrawN` as
+identity and never runs `udevadm test`; that diagnostic changed real node
+permissions on the owner's host. It does not broaden permissions when a
+transport cannot be verified. The `event*`/`hidraw*` kernel-name patterns in
+rules select node classes only; each grant is also constrained by verified
+model, role, and stable identity evidence. They are not broad node grants.
+Minimal systems without udev can keep devices unmanaged and use the advanced
+manual procedure above.
+See [first-run and installation architecture](architecture/0013-first-run-installation.md)
+for the rule and privilege boundaries.
+
+## Unified terminal management interface
+
+**Owner-reported TUI check:** the owner confirms the interface showed device
+identification, active state, and existing device-specific bindings. This
+confirms those observed screens only; the Stage 12.2 browser and editor still
+need physical validation.
+
+Run `afsun tui` as the regular user, or run `afsun` with no arguments in an
+interactive terminal. No-argument execution opens the same dashboard only
+when both stdin and stdout are terminals; in a non-interactive context it
+prints the existing CLI help. Explicit `--help` and all CLI commands retain
+their behavior. The dashboard provides Devices, Profiles & Groups, Bindings,
+Permissions, Service Management, Diagnostics and Settings. Up/Down or Tab moves, Enter selects, Escape goes
+back, and Ctrl+C exits. `q` also backs out. The menu clips content for small
+terminals and uses a plain selection marker when color is unavailable. The
+terminal mode is restored when a screen returns or errors.
+
+The dashboard reads service/session state from the daemon and saved settings
+from the normal configuration. It remains usable when the daemon is stopped;
+operations that need live sessions explain the connection error. The device
+list uses recognizable names and hides long identities until inspection.
+Selecting a device opens a dashboard with its connection and runtime state,
+profile, group, effective filter, override count, and context-appropriate
+actions. The menu shows one of Enable or Disable. Profile and group definitions
+are shared; device selections and bindings remain scoped to the selected
+device. A disconnected device can still have saved bindings edited, while
+physical capture is offered only for an active session.
+
+Manage bindings opens a structured table of configured effective controls,
+actions, activation type, and source. Profile-derived entries are labeled
+Profile; device-specific entries are labeled Device override. Search matches
+control, action, or source. “Show supported unconfigured controls” is optional
+and draws only from that device's verified interface; the default list does
+not enumerate native passthrough keys. Selecting a row lets users edit its
+action without capture, change Hold-to-Repeat timing, edit cycle actions and
+ordering, choose Native Repeat/No Repeat/Cycle Repeat, restore inherited
+behavior, or explicitly disable the control. “Detect and remap a control” and
+“Detect and add a binding” delegate capture to the existing daemon-owned
+wizard; no second hardware session is opened. Changes are previewed and
+confirmed before the existing validated device operation persists and applies
+them. Cancelling leaves the saved binding unchanged.
+
+Hardware information is organized into identity, transport, driver, required
+and sibling interfaces, permission status, manageable controls, effective
+configuration, and runtime state. Raw CLI diagnostics are available only in
+the advanced detail view. Advertised Linux capability totals are not presented
+as counts of physically manageable controls.
+
+Permission screens delegate to `setup`, `permissions status/add/repair`,
+selective `remove`, and explicit `remove --all`. They retain the existing
+preview and confirmation flow. The TUI itself refuses root; only an approved
+permission operation may request administrator access. The service screen uses
+the foreground/detached daemon controls and does not require systemd. The
+original CLI remains available for scripts.
+
+A concise Stage 12.2 physical validation procedure is: keep an independent
+recovery keyboard and mouse available; open `afsun` or `afsun tui`; inspect
+the device dashboard and verify one action (Enable or Disable) is shown as
+appropriate; browse bindings for each HP keyboard, HP mouse, MOSART function,
+and Bluetooth remote; search for one control and inspect its source; edit a
+harmless existing action without capture, then cancel another proposed edit
+and verify it did not persist; test repeat timing and a cycle edit on a safe
+control; use the capture wizard only on the chosen active device; confirm
+unrelated devices still work; inspect structured hardware details and open
+raw output only if needed; exit and verify terminal recovery. This is a
+procedure, not evidence that these new Stage 12.2 screens have been physically
+validated.
+
+See [architecture decision 0014](architecture/0014-unified-tui.md) for the UI
+boundary and test limits.
+
+### Install, upgrade, and uninstall
+
+User-local source install and removal:
+
+```sh
+make install
+make uninstall
+```
+
+The tar archive can be unpacked and installed into the user prefix without
+root:
+
+```sh
+tar -xzf afsun-*-linux.tar.gz
+cd afsun-*-linux
+install -Dm755 afsun "$HOME/.local/bin/afsun"
+install -Dm644 config.toml "$HOME/.local/share/afsun/config.toml"
+install -Dm644 usage.md "$HOME/.local/share/doc/afsun/usage.md"
+```
+
+Upgrade by replacing the executable and shipped documentation/example. Never
+copy the example over `~/.config/afsun/config.toml`. Remove an archive install:
+
+```sh
+rm -f "$HOME/.local/bin/afsun"
+rm -f "$HOME/.local/share/afsun/config.toml" \
+  "$HOME/.local/share/doc/afsun/usage.md" \
+  "$HOME/.local/share/doc/afsun/architecture/0012-rootless-permissions.md" \
+  "$HOME/.local/share/doc/afsun/architecture/0013-first-run-installation.md"
+rmdir "$HOME/.local/share/doc/afsun/architecture" \
+  "$HOME/.local/share/doc/afsun" "$HOME/.local/share/afsun" 2>/dev/null || true
+```
+
+For Ubuntu/Debian, build locally with `make deb`, then install or upgrade with
+`sudo apt install ./target/afsun_VERSION_ARCH.deb`. Remove it with
+`sudo apt remove afsun`; the user's configuration and permission rules remain.
+The package installs only the executable and documentation. It does not add
+group members, install udev rules, enable a service, or run Afsun as root.
+There is no mandatory systemd integration.
+
+### First-time physical validation checklist
+
+Use a spare or recovery keyboard and mouse throughout. Do not select all
+devices unless each listed interface is intended for Afsun.
+
+1. Run `afsun setup` as the regular user and inspect the detected name,
+   transport, supported controls, serial/Bluetooth/physical-location evidence,
+   current input access and uinput access.
+2. Cancel once. Confirm that no rule file, group membership, config, or
+   enrollment changed.
+3. Run setup again, select one intended function, and review the exact
+   rule-file preview. For location-based rules, confirm the same-port
+   replacement limitation. Decline if a sibling interface appears.
+4. Confirm permission setup only if the presented group and Afsun-specific
+   rule are acceptable. If setup offers managed enrollment, treat that as a
+   second decision; accept location enrollment only after its separate
+   warning. Otherwise enroll later with `afsun devices enable ID`.
+5. If membership was added, log out and back in. Run `afsun doctor` and
+   `afsun permissions status`; check only the intended interface is readable,
+   the managed file is marked and safe, and `/dev/uinput` is available.
+6. Use `afsun devices preview ID`, then explicitly enable one device. Start
+   Afsun and use the wizard with a harmless key/button action. Confirm
+   passthrough for unmapped controls and normal operation of unrelated
+   keyboard, mouse, receiver siblings, and Bluetooth stylus/mouse interfaces.
+7. Test USB remote hidraw access independently. Test MOSART keyboard and mouse
+   functions separately before enabling both. Confirm the remote's USB and
+   Bluetooth enrollments and their separate 10 ms/200 ms overrides remain
+   unchanged. Those filter values are the owner's preferences, not defaults.
+8. Use `permissions add` for a newly connected supported device. Verify fresh
+   rule preview, then preview and explicitly enroll the device separately.
+9. Test selective removal on a disposable device: verify only its section is
+   removed, disconnected saved sections remain available for selection, and
+   the daemon must be stopped first. Test `permissions remove --all`
+   separately. After either operation inspect the reported effective access;
+   the preserved manual 70 rule may continue granting it. Do not use
+   `udevadm test` on a live host; the owner's host applied its permission
+   changes to real nodes.
+10. Upgrade the archive or `.deb` and confirm configuration and permission
+    files remain untouched. Uninstall the package and verify it removes only
+    the executable and package documentation, not user data or permissions.

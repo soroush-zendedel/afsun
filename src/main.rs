@@ -7,7 +7,10 @@ mod check;
 mod cli;
 mod control_test;
 mod daemon;
+mod permissions;
+mod tui;
 mod wheel;
+mod wizard;
 
 fn parse_seconds(value: &str) -> Result<u64, &'static str> {
     match value.parse::<u64>() {
@@ -26,14 +29,24 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     if args == ["monitor", "--help"] {
         println!(
-            "afsun discover\nafsun monitor SECONDS\n\nRead-only USB 28bd:0202 diagnostics. Monitor reads all matching evdev and hidraw nodes.\nNo grabbing or output: existing shortcuts still reach applications. Maximum 600 seconds."
+            "afsun discover [--raw]\nafsun monitor SECONDS\n\nDiscover lists input metadata. Use --raw for USB 28bd:0202 paths. Monitor reads matching evdev and hidraw nodes.\nNo grabbing or output: existing shortcuts still reach applications. Maximum 600 seconds."
         );
         return Ok(());
     }
     let seconds = match args.as_slice() {
-        [command] if command == "discover" => None,
+        [command] if command == "discover" => {
+            print!(
+                "{}",
+                afsun::devices::discovery(
+                    &afsun::hardware::inventory::scan()?,
+                    std::path::Path::new("/sys")
+                )
+            );
+            return Ok(());
+        }
+        [command, raw] if command == "discover" && raw == "--raw" => None,
         [command, seconds] if command == "monitor" => Some(parse_seconds(seconds)?),
-        _ => return Err("expected: afsun discover | afsun monitor SECONDS".into()),
+        _ => return Err("expected: afsun discover [--raw] | afsun monitor SECONDS".into()),
     };
     let nodes = discover()?;
     if nodes.is_empty() {

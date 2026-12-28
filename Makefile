@@ -1,8 +1,15 @@
 PREFIX ?= $(HOME)/.local
 DESTDIR ?=
 CARGO ?= cargo
-PACKAGE := afsun-$(shell uname -m)-linux
-.PHONY: build release test check install package clean
+CARGO_TARGET_DIR ?= target
+VERSION ?= $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+ARCH ?= $(shell uname -m)
+DEB_ARCH ?= $(shell dpkg --print-architecture 2>/dev/null)
+DEB_VERSION = $(subst -,~,$(VERSION))
+PACKAGE = afsun-v$(VERSION)-linux-$(ARCH)
+DEB_PACKAGE = afsun-v$(VERSION)-linux-$(DEB_ARCH).deb
+DEB_STAGE := $(CARGO_TARGET_DIR)/deb/afsun
+.PHONY: build release test check install uninstall package deb clean
 
 build:
 	$(CARGO) build --locked
@@ -15,12 +22,49 @@ check: test
 	$(CARGO) fmt --check
 	$(CARGO) clippy --locked --all-targets -- -D warnings
 install: release
-	install -Dm755 target/release/afsun "$(DESTDIR)$(PREFIX)/bin/afsun"
+	@if [ "$(shell id -u)" = "0" ]; then echo "make install is user-local; run it without sudo" >&2; exit 1; fi
+	python3 tools/generate-third-party-notices.py "$(CARGO_TARGET_DIR)/THIRD_PARTY_NOTICES.md"
+	install -Dm755 $(CARGO_TARGET_DIR)/release/afsun "$(DESTDIR)$(PREFIX)/bin/afsun"
 	install -Dm644 packaging/config.toml "$(DESTDIR)$(PREFIX)/share/afsun/config.toml"
 	install -Dm644 docs/usage.md "$(DESTDIR)$(PREFIX)/share/doc/afsun/usage.md"
+	install -Dm644 LICENSE "$(DESTDIR)$(PREFIX)/share/doc/afsun/LICENSE"
+	install -Dm644 "$(CARGO_TARGET_DIR)/THIRD_PARTY_NOTICES.md" "$(DESTDIR)$(PREFIX)/share/doc/afsun/THIRD_PARTY_NOTICES.md"
+	install -Dm644 docs/architecture/0012-rootless-permissions.md "$(DESTDIR)$(PREFIX)/share/doc/afsun/architecture/0012-rootless-permissions.md"
+	install -Dm644 docs/architecture/0013-first-run-installation.md "$(DESTDIR)$(PREFIX)/share/doc/afsun/architecture/0013-first-run-installation.md"
+uninstall:
+	@if [ "$(shell id -u)" = "0" ]; then echo "make uninstall is user-local; run it without sudo" >&2; exit 1; fi
+	rm -f "$(DESTDIR)$(PREFIX)/bin/afsun" "$(DESTDIR)$(PREFIX)/share/afsun/config.toml"
+	rm -f "$(DESTDIR)$(PREFIX)/share/doc/afsun/usage.md" "$(DESTDIR)$(PREFIX)/share/doc/afsun/LICENSE" "$(DESTDIR)$(PREFIX)/share/doc/afsun/THIRD_PARTY_NOTICES.md" "$(DESTDIR)$(PREFIX)/share/doc/afsun/architecture/0012-rootless-permissions.md" "$(DESTDIR)$(PREFIX)/share/doc/afsun/architecture/0013-first-run-installation.md"
+	rmdir "$(DESTDIR)$(PREFIX)/share/doc/afsun/architecture" "$(DESTDIR)$(PREFIX)/share/doc/afsun" "$(DESTDIR)$(PREFIX)/share/afsun" 2>/dev/null || true
 package: release
-	install -Dm755 target/release/afsun target/$(PACKAGE)/afsun
-	install -m644 packaging/config.toml docs/usage.md target/$(PACKAGE)/
-	tar -C target -czf target/$(PACKAGE).tar.gz $(PACKAGE)/afsun $(PACKAGE)/usage.md $(PACKAGE)/config.toml
+	python3 tools/generate-third-party-notices.py "$(CARGO_TARGET_DIR)/THIRD_PARTY_NOTICES.md"
+	install -Dm755 $(CARGO_TARGET_DIR)/release/afsun $(CARGO_TARGET_DIR)/$(PACKAGE)/afsun
+	install -Dm644 README.md $(CARGO_TARGET_DIR)/$(PACKAGE)/README.md
+	install -Dm644 LICENSE $(CARGO_TARGET_DIR)/$(PACKAGE)/LICENSE
+	install -Dm644 "$(CARGO_TARGET_DIR)/THIRD_PARTY_NOTICES.md" $(CARGO_TARGET_DIR)/$(PACKAGE)/THIRD_PARTY_NOTICES.md
+	install -Dm644 docs/usage.md $(CARGO_TARGET_DIR)/$(PACKAGE)/usage.md
+	install -Dm644 packaging/config.toml $(CARGO_TARGET_DIR)/$(PACKAGE)/config.toml
+	install -Dm644 docs/architecture/0012-rootless-permissions.md $(CARGO_TARGET_DIR)/$(PACKAGE)/docs/architecture/0012-rootless-permissions.md
+	install -Dm644 docs/architecture/0013-first-run-installation.md $(CARGO_TARGET_DIR)/$(PACKAGE)/docs/architecture/0013-first-run-installation.md
+	install -Dm644 docs/hardware/stage10-rootless-udev-proposal.md $(CARGO_TARGET_DIR)/$(PACKAGE)/docs/hardware/stage10-rootless-udev-proposal.md
+	install -Dm755 packaging/install-user.sh $(CARGO_TARGET_DIR)/$(PACKAGE)/install.sh
+	install -Dm755 packaging/uninstall-user.sh $(CARGO_TARGET_DIR)/$(PACKAGE)/uninstall.sh
+	tar -C $(CARGO_TARGET_DIR) -czf $(CARGO_TARGET_DIR)/$(PACKAGE).tar.gz $(PACKAGE)/afsun $(PACKAGE)/README.md $(PACKAGE)/LICENSE $(PACKAGE)/THIRD_PARTY_NOTICES.md $(PACKAGE)/usage.md $(PACKAGE)/config.toml $(PACKAGE)/install.sh $(PACKAGE)/uninstall.sh $(PACKAGE)/docs/architecture/0012-rootless-permissions.md $(PACKAGE)/docs/architecture/0013-first-run-installation.md $(PACKAGE)/docs/hardware/stage10-rootless-udev-proposal.md
+deb: release
+	@command -v dpkg-deb >/dev/null 2>&1 || { echo "make deb requires dpkg-deb; use make package for a Linux archive" >&2; exit 1; }
+	@test -n "$(DEB_ARCH)" || { echo "could not detect Debian architecture; set DEB_ARCH explicitly" >&2; exit 1; }
+	rm -rf $(DEB_STAGE)
+	python3 tools/generate-third-party-notices.py "$(CARGO_TARGET_DIR)/THIRD_PARTY_NOTICES.md"
+	install -Dm755 $(CARGO_TARGET_DIR)/release/afsun $(DEB_STAGE)/usr/bin/afsun
+	install -Dm644 LICENSE $(DEB_STAGE)/usr/share/doc/afsun/LICENSE
+	install -Dm644 "$(CARGO_TARGET_DIR)/THIRD_PARTY_NOTICES.md" $(DEB_STAGE)/usr/share/doc/afsun/THIRD_PARTY_NOTICES.md
+	install -Dm644 packaging/debian/copyright $(DEB_STAGE)/usr/share/doc/afsun/copyright
+	install -Dm644 packaging/config.toml $(DEB_STAGE)/usr/share/afsun/config.toml
+	install -Dm644 docs/usage.md $(DEB_STAGE)/usr/share/doc/afsun/usage.md
+	install -Dm644 docs/architecture/0012-rootless-permissions.md $(DEB_STAGE)/usr/share/doc/afsun/architecture/0012-rootless-permissions.md
+	install -Dm644 docs/architecture/0013-first-run-installation.md $(DEB_STAGE)/usr/share/doc/afsun/architecture/0013-first-run-installation.md
+	mkdir -p $(DEB_STAGE)/DEBIAN
+	sed -e 's/@VERSION@/$(DEB_VERSION)/g' -e 's/@ARCH@/$(DEB_ARCH)/g' packaging/debian/control.in > $(DEB_STAGE)/DEBIAN/control
+	dpkg-deb --build --root-owner-group $(DEB_STAGE) $(CARGO_TARGET_DIR)/$(DEB_PACKAGE)
 clean:
 	$(CARGO) clean

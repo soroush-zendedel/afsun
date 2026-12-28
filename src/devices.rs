@@ -1,0 +1,1407 @@
+//! Saved preferences never contain a kernel node or live connection state.
+mod display;
+pub mod runtime;
+use crate::{
+    Result,
+    config::Config,
+    hardware::{
+        RemoteDriver, driver,
+        inventory::{
+            Device, Driver, Evidence, Identification, Inventory, reliable_serial, usable_location,
+        },
+        keyboard::Keyboard,
+        mouse::Mouse,
+        receiver::{self, Function},
+    },
+};
+pub use display::{discovery, listing};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
+
+#[derive(Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedDevice {
+    pub id: String,
+    #[serde(default)]
+    pub identity_policy: IdentityPolicy,
+    pub driver: String,
+    /// Remote acquisition mode. Omitted legacy entries remain Standard HID.
+    #[serde(default, skip_serializing_if = "RemoteMode::is_standard")]
+    pub remote_mode: RemoteMode,
+    pub name: String,
+    pub enabled: bool,
+    pub profile: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dial: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bindings: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub repeat: BTreeMap<String, crate::config::RepeatPolicy>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cycles: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cycle_repeat: BTreeMap<String, crate::config::CycleRepeatPolicy>,
+    /// Device-level opt-out from a profile cycle, distinct from inheriting it.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub disabled_cycles: BTreeSet<String>,
+    pub reversal_ms: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RemoteMode {
+    #[default]
+    StandardHid,
+    Vendor,
+}
+
+impl RemoteMode {
+    fn is_standard(&self) -> bool {
+        *self == Self::StandardHid
+    }
+}
+
+pub const LOCATION_WARNING: &str = "Location enrollment manages a verified model at this physical connection. Moving USB ports may break the association. An identical replacement at this port may be indistinguishable and will be managed.";
+
+fn binding_control_supported(driver: &str, control: &str) -> bool {
+    match driver {
+        RemoteDriver::ID | RemoteDriver::BLUETOOTH_ID => {
+            crate::config::button(control) || matches!(control, "DIAL_PRESS" | "+" | "-")
+        }
+        Keyboard::ID => crate::config::keyboard_key(control),
+        Mouse::ID => crate::config::mouse_control(control),
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IdentityPolicy {
+    #[default]
+    Serial,
+    Location,
+    Bluetooth,
+}
+
+/// Encode the full evidence to avoid whitespace, shell metacharacters and collisions.
+pub fn id(device: &Device) -> Option<String> {
+    let candidate = device.identity.candidate()?;
+    let (kind, value) = match candidate.evidence {
+        Evidence::BluetoothObservation(s) => ("b", s),
+        Evidence::Serial(s) => ("s", s),
+        Evidence::Location(s) => ("p", s),
+    };
+    let encoded: String = value.bytes().map(|b| format!("{b:02x}")).collect();
+    Some(format!(
+        "{:04x}-{:04x}-{:04x}-{kind}{encoded}{}",
+        candidate.bus,
+        candidate.vendor,
+        candidate.product,
+        device.function.map_or("", Function::suffix)
+    ))
+}
+
+pub fn validate(cfg: &Config) -> Result<()> {
+    let mut ids = BTreeSet::new();
+    for d in cfg.devices.iter().flatten() {
+        let marker = match d.identity_policy {
+            IdentityPolicy::Serial => "-s",
+            IdentityPolicy::Location => "-p",
+            IdentityPolicy::Bluetooth => "-b",
+        };
+        let Some((model, hex)) = d.id.split_once(marker) else {
+            return Err("device ID and identity_policy disagree".into());
+        };
+        let hex = if model == receiver::MODEL {
+            let role = match d.driver.as_str() {
+                Keyboard::ID => Function::Keyboard,
+                Mouse::ID => Function::Mouse,
+                _ => return Err("unknown receiver function".into()),
+            };
+            hex.strip_suffix(role.suffix())
+                .ok_or("receiver ID requires matching function")?
+        } else {
+            hex
+        };
+        let valid_model = (d.identity_policy == IdentityPolicy::Bluetooth)
+            == (d.driver == RemoteDriver::BLUETOOTH_ID)
+            && match d.driver.as_str() {
+                RemoteDriver::ID => model == RemoteDriver::MODEL,
+                RemoteDriver::BLUETOOTH_ID => model == RemoteDriver::BLUETOOTH_MODEL,
+                Keyboard::ID | Mouse::ID => {
+                    model != RemoteDriver::MODEL
+                        && model.starts_with("0003-")
+                        && model.len() == 14
+                        && model.split('-').all(|v| {
+                            v.len() == 4
+                                && v.bytes()
+                                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                        })
+                }
+                _ => false,
+            };
+        if !valid_model
+            || hex.len() > 1024
+            || !hex.len().is_multiple_of(2)
+            || !hex
+                .bytes()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+            || !ids.insert(&d.id)
+            || d.name.trim().is_empty()
+            || d.name.chars().any(char::is_control)
+        {
+            return Err("invalid or duplicate device, name or driver".into());
+        }
+        if d.remote_mode == RemoteMode::Vendor
+            && d.driver != RemoteDriver::ID
+            && d.driver != RemoteDriver::BLUETOOTH_ID
+        {
+            return Err("vendor mode is only supported by the USB or Bluetooth ACK05".into());
+        }
+        let bytes = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let evidence = std::str::from_utf8(&bytes)?;
+        if !match d.identity_policy {
+            IdentityPolicy::Serial => reliable_serial(evidence),
+            IdentityPolicy::Bluetooth => crate::hardware::bluetooth::valid_address(evidence),
+            IdentityPolicy::Location => usable_location(evidence),
+        } {
+            return Err("invalid device identity evidence".into());
+        }
+        if !cfg.profiles.iter().any(|p| p.name == d.profile) {
+            return Err("missing device profile".into());
+        }
+        let profile = cfg.profiles.iter().find(|p| p.name == d.profile).unwrap();
+        if d.group
+            .as_ref()
+            .is_some_and(|group| !profile.groups.iter().any(|g| &g.name == group))
+            || d.dial
+                .as_ref()
+                .is_some_and(|dial| !profile.modes.iter().any(|m| &m.name == dial))
+        {
+            return Err("device group or dial override is not defined by its profile".into());
+        }
+        for (control, value) in &d.bindings {
+            if !binding_control_supported(&d.driver, control) {
+                return Err(format!("control {control} is not supported by {}", d.driver).into());
+            }
+            crate::engine::action(value)?;
+        }
+        for (control, actions) in &d.cycles {
+            if !binding_control_supported(&d.driver, control)
+                || !crate::config::cycleable_control(control)
+            {
+                return Err(
+                    format!("cycle control {control} is not supported by {}", d.driver).into(),
+                );
+            }
+            if d.bindings.contains_key(control) || d.repeat.contains_key(control) {
+                return Err(format!("{control} cannot combine a device binding/repeat override with a cycle override").into());
+            }
+            crate::config::validate_cycle(actions)?;
+            if profile
+                .groups
+                .iter()
+                .any(|group| group.repeat.contains_key(control))
+            {
+                return Err(format!(
+                    "{control} cannot combine an inherited repeat policy with a device cycle"
+                )
+                .into());
+            }
+        }
+        for control in &d.disabled_cycles {
+            if !binding_control_supported(&d.driver, control)
+                || !crate::config::cycleable_control(control)
+                || d.cycles.contains_key(control)
+            {
+                return Err(format!("invalid disabled cycle control {control}").into());
+            }
+        }
+        for (control, policy) in &d.cycle_repeat {
+            if !binding_control_supported(&d.driver, control)
+                || !crate::config::cycleable_control(control)
+                || d.bindings.contains_key(control)
+            {
+                return Err(format!(
+                    "cycle repeat is not supported for {control} on {}",
+                    d.driver
+                )
+                .into());
+            }
+            let mut matching_cycle = d.cycles.get(control).cloned();
+            if matching_cycle.is_none() && !d.disabled_cycles.contains(control) {
+                matching_cycle = cfg
+                    .profiles
+                    .iter()
+                    .find(|p| p.name == d.profile)
+                    .and_then(|p| {
+                        p.groups
+                            .iter()
+                            .find(|g| {
+                                d.group
+                                    .as_ref()
+                                    .map_or(g.name == p.group, |name| &g.name == name)
+                            })
+                            .and_then(|g| g.cycles.get(control).cloned())
+                    });
+            }
+            let actions = matching_cycle.ok_or_else(|| {
+                format!("cycle repeat policy for {control} has no effective cycle")
+            })?;
+            crate::config::validate_cycle_repeat(control, *policy, &actions)?;
+        }
+        for (control, policy) in &d.repeat {
+            if !binding_control_supported(&d.driver, control) {
+                return Err(
+                    format!("repeat control {control} is not supported by {}", d.driver).into(),
+                );
+            }
+            if policy.repeat_enabled {
+                if d.cycles.contains_key(control)
+                    || profile
+                        .groups
+                        .iter()
+                        .any(|group| group.cycles.contains_key(control))
+                {
+                    return Err(
+                        format!("{control} cannot combine hold-to-repeat with a cycle").into(),
+                    );
+                }
+                let mut found = false;
+                for group in &profile.groups {
+                    if let Some(binding) = d
+                        .bindings
+                        .get(control)
+                        .or_else(|| group.buttons.get(control))
+                    {
+                        found = true;
+                        crate::config::validate_repeat(control, *policy, Some(binding))?;
+                    }
+                }
+                if !found {
+                    return Err(
+                        format!("repeat policy for {control} has no profile binding").into(),
+                    );
+                }
+            } else {
+                crate::config::validate_repeat(control, *policy, None)?;
+            }
+        }
+        if d.dial.is_some()
+            && d.driver != RemoteDriver::ID
+            && d.driver != RemoteDriver::BLUETOOTH_ID
+        {
+            return Err("dial mode override requires a remote driver".into());
+        }
+        if d.reversal_ms.is_some()
+            && d.driver != Mouse::ID
+            && d.driver != RemoteDriver::ID
+            && d.driver != RemoteDriver::BLUETOOTH_ID
+        {
+            return Err("reversal_ms requires a mouse or remote driver".into());
+        }
+        if d.driver != Mouse::ID
+            && d.reversal_ms == Some(0)
+            && cfg.profiles.iter().any(|p| p.dial_confirmations > 0)
+        {
+            return Err("zero reversal window conflicts with confirmations".into());
+        }
+    }
+    Ok(())
+}
+
+impl SavedDevice {
+    pub fn configuration(&self, cfg: &Config) -> Config {
+        let mut effective = cfg.clone();
+        effective.devices = None;
+        effective.active_profile = self.profile.clone();
+        if let Some(profile) = effective
+            .profiles
+            .iter_mut()
+            .find(|p| p.name == self.profile)
+        {
+            if let Some(group) = &self.group {
+                profile.group = group.clone();
+            }
+            if let Some(dial) = &self.dial {
+                profile.mode = dial.clone();
+            }
+            for binding in &self.bindings {
+                for group in &mut profile.groups {
+                    group.cycles.remove(binding.0);
+                    group.cycle_repeat.remove(binding.0);
+                    group.buttons.insert(binding.0.clone(), binding.1.clone());
+                }
+                if binding.0 == "DIAL_PRESS" {
+                    profile.center = binding.1.clone();
+                } else if binding.0 == "+" {
+                    for mode in &mut profile.modes {
+                        mode.clockwise = binding.1.clone();
+                    }
+                } else if binding.0 == "-" {
+                    for mode in &mut profile.modes {
+                        mode.counterclockwise = binding.1.clone();
+                    }
+                }
+            }
+            for control in &self.disabled_cycles {
+                for group in &mut profile.groups {
+                    group.cycles.remove(control);
+                    group.cycle_repeat.remove(control);
+                }
+            }
+            for cycle in &self.cycles {
+                for group in &mut profile.groups {
+                    group.buttons.remove(cycle.0);
+                    group.cycles.insert(cycle.0.clone(), cycle.1.clone());
+                }
+            }
+            for repeat in &self.cycle_repeat {
+                for group in &mut profile.groups {
+                    if group.cycles.contains_key(repeat.0) {
+                        group.cycle_repeat.insert(repeat.0.clone(), *repeat.1);
+                    }
+                }
+            }
+            for repeat in &self.repeat {
+                for group in &mut profile.groups {
+                    if self
+                        .bindings
+                        .get(repeat.0)
+                        .is_some_and(|value| value != "disabled")
+                        || group
+                            .buttons
+                            .get(repeat.0)
+                            .is_some_and(|value| value != "disabled")
+                        || group.repeat.contains_key(repeat.0)
+                    {
+                        group.repeat.insert(repeat.0.clone(), *repeat.1);
+                    }
+                }
+            }
+        }
+        if let Some(ms) = self.reversal_ms {
+            if self.driver == Mouse::ID {
+                effective.wheel_reversal_ms = ms;
+                return effective;
+            }
+            for p in &mut effective.profiles {
+                p.dial_reversal_ms = ms;
+            }
+        }
+        effective
+    }
+}
+
+pub fn resolve<'a>(snapshot: &'a Inventory, key: &str) -> Result<&'a Device> {
+    let device = lookup(snapshot, key)?;
+    driver(device)?;
+    Ok(device)
+}
+
+fn lookup<'a>(snapshot: &'a Inventory, key: &str) -> Result<&'a Device> {
+    if key.starts_with("unknown-") {
+        return Err("insufficient identity information, cannot enable".into());
+    }
+    let mut matches = snapshot
+        .devices
+        .iter()
+        .filter(|d| id(d).as_deref() == Some(key));
+    let device = matches.next().ok_or("disconnected or unknown device")?;
+    if matches.next().is_some() || device.identification == Identification::Ambiguous {
+        return Err("ambiguous identity".into());
+    }
+    Ok(device)
+}
+
+pub fn name(device: &Device) -> String {
+    device
+        .interfaces
+        .iter()
+        .filter_map(|i| i.name.as_ref())
+        .min()
+        .map(|s| s.chars().filter(|c| !c.is_control()).collect::<String>())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "Unknown".into())
+}
+
+/// Edit a candidate. The caller must commit it before changing live sessions.
+pub fn edit(cfg: &Config, snapshot: &Inventory, op: &str, key: &str) -> Result<Config> {
+    edit_with_policy(cfg, snapshot, op, key, IdentityPolicy::Serial)
+}
+
+fn edit_with_policy(
+    cfg: &Config,
+    snapshot: &Inventory,
+    op: &str,
+    key: &str,
+    identity_policy: IdentityPolicy,
+) -> Result<Config> {
+    let mut next = cfg.clone();
+    let entries = next.devices.get_or_insert_default();
+    let existing = entries.iter().position(|d| d.id == key);
+    match op {
+        "enable" => {
+            let device = resolve(snapshot, key)?;
+            let identity_policy = if device.identity.bus == Some(5) {
+                if identity_policy == IdentityPolicy::Location {
+                    return Err("Bluetooth requires plain enable, no port matching".into());
+                }
+                IdentityPolicy::Bluetooth
+            } else {
+                identity_policy
+            };
+            match (&device.identification, identity_policy) {
+                (Identification::Candidate(candidate), IdentityPolicy::Serial)
+                    if matches!(candidate.evidence, Evidence::Location(_)) =>
+                {
+                    return Err(format!(
+                        "{LOCATION_WARNING} To accept, repeat with --allow-location-identity"
+                    )
+                    .into());
+                }
+                (Identification::Candidate(candidate), IdentityPolicy::Location)
+                    if matches!(candidate.evidence, Evidence::Serial(_)) =>
+                {
+                    return Err("serial-based ID requires plain enable".into());
+                }
+                _ => {}
+            }
+            if let Some(i) = existing {
+                if entries[i].driver != driver(device)? {
+                    return Err("saved driver mismatch".into());
+                }
+                entries[i].enabled = true;
+            } else {
+                entries.push(SavedDevice {
+                    id: key.into(),
+                    identity_policy,
+                    driver: driver(device)?.into(),
+                    remote_mode: RemoteMode::StandardHid,
+                    name: name(device),
+                    enabled: true,
+                    profile: cfg.active_profile.clone(),
+                    group: None,
+                    dial: None,
+                    bindings: Default::default(),
+                    repeat: Default::default(),
+                    cycles: Default::default(),
+                    disabled_cycles: Default::default(),
+                    cycle_repeat: Default::default(),
+                    reversal_ms: None,
+                });
+            }
+        }
+        "disable" => entries[existing.ok_or("device is not saved")?].enabled = false,
+        "forget" => {
+            entries.remove(existing.ok_or("device is not saved")?);
+        }
+        _ => return Err("expected enable, disable or forget".into()),
+    }
+    next.validate()?;
+    Ok(next)
+}
+
+pub fn target_edit(cfg: &Config, id: &str, kind: &str, value: &str) -> Result<Config> {
+    let mut next = cfg.clone();
+    let entry = next
+        .devices
+        .as_mut()
+        .and_then(|v| v.iter_mut().find(|d| d.id == id))
+        .ok_or("device is not saved")?;
+    if kind == "dial"
+        && entry.driver != RemoteDriver::ID
+        && entry.driver != RemoteDriver::BLUETOOTH_ID
+    {
+        return Err("dial mode is only supported by remote devices".into());
+    }
+    match kind {
+        "profile" => {
+            if !next.profiles.iter().any(|p| p.name == value) {
+                return Err("unknown profile".into());
+            }
+            entry.profile = value.into();
+            entry.group = None;
+            entry.dial = None;
+        }
+        "reversal-ms" => {
+            entry.reversal_ms = if value == "inherit" {
+                None
+            } else {
+                let v = value.parse::<u32>()?;
+                if v > 60_000 {
+                    return Err("reversal window must be 0..60000 ms".into());
+                }
+                Some(v)
+            };
+        }
+        "group" | "dial" => {
+            if value == "inherit" {
+                if kind == "group" {
+                    entry.group = None;
+                } else {
+                    entry.dial = None;
+                }
+                next.validate()?;
+                return Ok(next);
+            }
+            let profile = next
+                .profiles
+                .iter_mut()
+                .find(|p| p.name == entry.profile)
+                .ok_or("missing device profile")?;
+            let names = if kind == "group" {
+                profile
+                    .groups
+                    .iter()
+                    .map(|x| x.name.as_str())
+                    .collect::<Vec<_>>()
+            } else {
+                profile
+                    .modes
+                    .iter()
+                    .map(|x| x.name.as_str())
+                    .collect::<Vec<_>>()
+            };
+            if !names.contains(&value) {
+                return Err(format!("unknown {kind} {value}").into());
+            }
+            if kind == "group" {
+                entry.group = Some(value.into());
+            } else {
+                entry.dial = Some(value.into());
+            }
+        }
+        _ => return Err("expected profile, group, dial or reversal-ms".into()),
+    }
+    next.validate()?;
+    Ok(next)
+}
+
+pub fn target_remote_mode_edit(cfg: &Config, id: &str, value: &str) -> Result<Config> {
+    let mut next = cfg.clone();
+    let entry = next
+        .devices
+        .as_mut()
+        .and_then(|devices| devices.iter_mut().find(|device| device.id == id))
+        .ok_or("device is not saved")?;
+    if entry.driver != RemoteDriver::ID && entry.driver != RemoteDriver::BLUETOOTH_ID {
+        return Err("driver mode selection is only supported by the ACK05 remote".into());
+    }
+    entry.remote_mode = match value {
+        "standard" | "standard-hid" => RemoteMode::StandardHid,
+        "vendor" => RemoteMode::Vendor,
+        _ => return Err("driver mode must be standard-hid or vendor".into()),
+    };
+    next.validate()?;
+    Ok(next)
+}
+
+pub fn target_binding_edit(
+    cfg: &Config,
+    id: &str,
+    control: &str,
+    value: Option<&str>,
+) -> Result<Config> {
+    let mut next = cfg.clone();
+    let entry = next
+        .devices
+        .as_mut()
+        .and_then(|v| v.iter_mut().find(|d| d.id == id))
+        .ok_or("device is not saved")?;
+    if !binding_control_supported(&entry.driver, control) {
+        return Err(format!("control {control} is not supported by {}", entry.driver).into());
+    }
+    if let Some(value) = value {
+        entry.cycles.remove(control);
+        entry.cycle_repeat.remove(control);
+        entry.bindings.insert(control.into(), value.into());
+    } else {
+        entry.bindings.remove(control);
+        entry.cycles.remove(control);
+        entry.cycle_repeat.remove(control);
+    }
+    next.validate()?;
+    Ok(next)
+}
+
+pub fn target_repeat_edit(
+    cfg: &Config,
+    id: &str,
+    control: &str,
+    policy: Option<crate::config::RepeatPolicy>,
+) -> Result<Config> {
+    let mut next = cfg.clone();
+    let entry = next
+        .devices
+        .as_mut()
+        .and_then(|devices| devices.iter_mut().find(|device| device.id == id))
+        .ok_or("device is not saved")?;
+    if !binding_control_supported(&entry.driver, control) {
+        return Err(format!("control {control} is not supported by {}", entry.driver).into());
+    }
+    if let Some(policy) = policy {
+        entry.repeat.insert(control.into(), policy);
+    } else {
+        entry.repeat.remove(control);
+    }
+    next.validate()?;
+    Ok(next)
+}
+
+/// Apply a binding and its device repeat policy as one validated config edit.
+/// `repeat` is None to keep the current device policy, Some(None) to inherit,
+/// and Some(Some(policy)) to set an explicit device policy.
+pub fn target_binding_repeat_edit(
+    cfg: &Config,
+    id: &str,
+    control: &str,
+    binding: &str,
+    repeat: Option<Option<crate::config::RepeatPolicy>>,
+) -> Result<Config> {
+    let mut next = cfg.clone();
+    let entry = next
+        .devices
+        .as_mut()
+        .and_then(|devices| devices.iter_mut().find(|device| device.id == id))
+        .ok_or("device is not saved")?;
+    if !binding_control_supported(&entry.driver, control) {
+        return Err(format!("control {control} is not supported by {}", entry.driver).into());
+    }
+    if binding == "inherit" {
+        entry.bindings.remove(control);
+        entry.cycles.remove(control);
+        entry.cycle_repeat.remove(control);
+    } else {
+        entry.cycles.remove(control);
+        entry.cycle_repeat.remove(control);
+        entry.bindings.insert(control.into(), binding.into());
+    }
+    if let Some(policy) = repeat {
+        if let Some(policy) = policy {
+            entry.repeat.insert(control.into(), policy);
+        } else {
+            entry.repeat.remove(control);
+        }
+    }
+    next.validate()?;
+    next.devices
+        .as_ref()
+        .and_then(|devices| devices.iter().find(|device| device.id == id))
+        .ok_or("device is not saved")?
+        .configuration(&next)
+        .validate()?;
+    Ok(next)
+}
+
+fn cycle_operation(
+    cycles: &mut BTreeMap<String, Vec<String>>,
+    control: &str,
+    args: &[&str],
+    seed: Option<&str>,
+) -> Result<String> {
+    let op = *args.first().ok_or("missing cycle operation")?;
+    if op == "list" {
+        return Ok(cycles.get(control).map_or_else(
+            || format!("{control}: no cycle"),
+            |actions| {
+                format!(
+                    "{control} cycle (runtime starts at action 1):\n{}",
+                    actions
+                        .iter()
+                        .enumerate()
+                        .map(|(i, a)| format!("  {}. {a}", i + 1))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                )
+            },
+        ));
+    }
+    let actions = cycles
+        .entry(control.into())
+        .or_insert_with(|| seed.map_or_else(Vec::new, |action| vec![action.into()]));
+    match args {
+        ["add", action] => {
+            crate::engine::action(action)?;
+            if actions.len() == 32 { return Err("a cycle may contain at most 32 actions".into()); }
+            actions.push((*action).into());
+        }
+        ["set", index, action] => {
+            crate::engine::action(action)?;
+            let index: usize = index.parse()?;
+            let target = actions.get_mut(index.checked_sub(1).ok_or("cycle indexes start at 1")?).ok_or("cycle action index is out of range")?;
+            *target = (*action).into();
+        }
+        ["move", from, to] => {
+            let from: usize = from.parse()?;
+            let to: usize = to.parse()?;
+            let from = from.checked_sub(1).ok_or("cycle indexes start at 1")?;
+            let to = to.checked_sub(1).ok_or("cycle indexes start at 1")?;
+            if from >= actions.len() || to >= actions.len() { return Err("cycle action index is out of range".into()); }
+            let action = actions.remove(from);
+            actions.insert(to, action);
+        }
+        ["remove", index] => {
+            let index: usize = index.parse()?;
+            let index = index.checked_sub(1).ok_or("cycle indexes start at 1")?;
+            if index >= actions.len() { return Err("cycle action index is out of range".into()); }
+            actions.remove(index);
+        }
+        ["replace", replacement @ ..] => {
+            let list = replacement.iter().map(|action| (*action).to_owned()).collect::<Vec<_>>();
+            crate::config::validate_cycle(&list)?;
+            *actions = list;
+        }
+        _ => return Err("expected list, add ACTION, set INDEX ACTION, move FROM TO, remove INDEX, inherit or clear".into()),
+    }
+    crate::config::validate_cycle(actions)?;
+    Ok(format!(
+        "updated {control} cycle ({} actions; runtime starts at action 1)",
+        actions.len()
+    ))
+}
+
+pub fn target_cycle_edit(
+    cfg: &Config,
+    id: &str,
+    control: &str,
+    args: &[&str],
+) -> Result<(Config, String)> {
+    let mut next = cfg.clone();
+    let entry = next
+        .devices
+        .as_mut()
+        .and_then(|devices| devices.iter_mut().find(|d| d.id == id))
+        .ok_or("device is not saved")?;
+    if !binding_control_supported(&entry.driver, control)
+        || !crate::config::cycleable_control(control)
+    {
+        return Err(format!("cycles are not supported for {control} on {}", entry.driver).into());
+    }
+    let profile = cfg
+        .profiles
+        .iter()
+        .find(|p| p.name == entry.profile)
+        .ok_or("missing device profile")?;
+    let group = profile
+        .groups
+        .iter()
+        .find(|g| {
+            entry.group.as_ref().is_none_or(|name| &g.name == name) && g.name == profile.group
+        })
+        .or_else(|| {
+            profile
+                .groups
+                .iter()
+                .find(|g| entry.group.as_ref().is_some_and(|name| &g.name == name))
+        })
+        .ok_or("missing device group")?;
+    let seed = entry
+        .bindings
+        .get(control)
+        .or_else(|| group.buttons.get(control))
+        .cloned()
+        .or_else(|| match control {
+            "+" => profile
+                .modes
+                .iter()
+                .find(|mode| {
+                    entry.dial.as_ref().is_none_or(|name| &mode.name == name)
+                        && mode.name == profile.mode
+                })
+                .or_else(|| {
+                    profile
+                        .modes
+                        .iter()
+                        .find(|mode| entry.dial.as_ref().is_some_and(|name| &mode.name == name))
+                })
+                .map(|mode| mode.clockwise.clone()),
+            "-" => profile
+                .modes
+                .iter()
+                .find(|mode| {
+                    entry.dial.as_ref().is_none_or(|name| &mode.name == name)
+                        && mode.name == profile.mode
+                })
+                .or_else(|| {
+                    profile
+                        .modes
+                        .iter()
+                        .find(|mode| entry.dial.as_ref().is_some_and(|name| &mode.name == name))
+                })
+                .map(|mode| mode.counterclockwise.clone()),
+            _ => None,
+        });
+    let message = if args == ["inherit"] || args == ["clear"] {
+        entry.cycles.remove(control);
+        entry.disabled_cycles.remove(control);
+        entry.cycle_repeat.remove(control);
+        format!("inherited profile cycle for {control}")
+    } else if args == ["disable"] {
+        entry.cycles.remove(control);
+        entry.disabled_cycles.insert(control.into());
+        entry.cycle_repeat.remove(control);
+        format!("disabled cycle for {control}; ordinary binding or native passthrough is effective")
+    } else {
+        if entry.repeat.contains_key(control) {
+            return Err("inherit the Hold-to-Repeat override before configuring a cycle".into());
+        }
+        entry.bindings.remove(control);
+        entry.disabled_cycles.remove(control);
+        if let ["remove", _] = args {
+            let actions = entry
+                .cycles
+                .get(control)
+                .or_else(|| group.cycles.get(control));
+            if actions.is_some_and(|actions| actions.len() <= 2) {
+                return Err("removing this action would leave fewer than two cycle actions; use disable to suppress an inherited cycle or inherit to restore profile behavior".into());
+            }
+        }
+        if !entry.cycles.contains_key(control)
+            && let Some(inherited) = group.cycles.get(control)
+        {
+            entry.cycles.insert(control.into(), inherited.clone());
+        }
+        cycle_operation(&mut entry.cycles, control, args, seed.as_deref())?
+    };
+    next.validate()?;
+    next.devices
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|device| device.id == id)
+        .unwrap()
+        .configuration(&next)
+        .validate()?;
+    Ok((next, message))
+}
+
+pub fn profile_cycle_edit(
+    cfg: &Config,
+    profile_name: &str,
+    group_name: &str,
+    control: &str,
+    args: &[&str],
+) -> Result<(Config, String)> {
+    if !crate::config::cycleable_control(control) {
+        return Err(format!("cycles are not supported for {control}").into());
+    }
+    let mut next = cfg.clone();
+    let profile = next
+        .profiles
+        .iter_mut()
+        .find(|p| p.name == profile_name)
+        .ok_or("unknown profile")?;
+    let group = profile
+        .groups
+        .iter_mut()
+        .find(|g| g.name == group_name)
+        .ok_or("unknown group")?;
+    if args == ["list"] {
+        return Ok((
+            cfg.clone(),
+            group.cycles.get(control).map_or_else(
+                || format!("{control}: no cycle"),
+                |actions| {
+                    format!(
+                        "{control} cycle (runtime starts at action 1):\n{}",
+                        actions
+                            .iter()
+                            .enumerate()
+                            .map(|(i, a)| format!("  {}. {a}", i + 1))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    )
+                },
+            ),
+        ));
+    }
+    let seed = group
+        .buttons
+        .get(control)
+        .map(String::as_str)
+        .or_else(|| match control {
+            "+" => profile
+                .modes
+                .iter()
+                .find(|m| m.name == profile.mode)
+                .map(|m| m.clockwise.as_str()),
+            "-" => profile
+                .modes
+                .iter()
+                .find(|m| m.name == profile.mode)
+                .map(|m| m.counterclockwise.as_str()),
+            _ => None,
+        });
+    let message = if args == ["clear"] {
+        group.cycles.remove(control);
+        group.cycle_repeat.remove(control);
+        format!("cleared profile cycle for {control}")
+    } else if let ["remove", index] = args
+        && let Some(actions) = group.cycles.get(control)
+        && actions.len() == 2
+    {
+        let index: usize = index.parse()?;
+        let keep = actions
+            .get(if index == 1 {
+                1
+            } else if index == 2 {
+                0
+            } else {
+                return Err("cycle action index is out of range".into());
+            })
+            .ok_or("cycle action index is out of range")?
+            .clone();
+        group.cycles.remove(control);
+        group.cycle_repeat.remove(control);
+        if control == "+" {
+            if let Some(mode) = profile
+                .modes
+                .iter_mut()
+                .find(|mode| mode.name == profile.mode)
+            {
+                mode.clockwise = keep.clone();
+            }
+        } else if control == "-" {
+            if let Some(mode) = profile
+                .modes
+                .iter_mut()
+                .find(|mode| mode.name == profile.mode)
+            {
+                mode.counterclockwise = keep.clone();
+            }
+        } else {
+            group.buttons.insert(control.into(), keep.clone());
+        }
+        format!("removed cycle action; {control} is now bound to {keep}")
+    } else {
+        cycle_operation(&mut group.cycles, control, args, seed)?
+    };
+    next.validate()?;
+    Ok((next, message))
+}
+
+pub fn target_cycle_repeat_edit(
+    cfg: &Config,
+    id: &str,
+    control: &str,
+    policy: Option<crate::config::CycleRepeatPolicy>,
+) -> Result<Config> {
+    let mut next = cfg.clone();
+    let entry = next
+        .devices
+        .as_mut()
+        .and_then(|devices| devices.iter_mut().find(|d| d.id == id))
+        .ok_or("device is not saved")?;
+    if !binding_control_supported(&entry.driver, control)
+        || !crate::config::cycleable_control(control)
+    {
+        return Err(format!(
+            "cycle repeat is not supported for {control} on {}",
+            entry.driver
+        )
+        .into());
+    }
+    if let Some(policy) = policy {
+        entry.cycle_repeat.insert(control.into(), policy);
+    } else {
+        entry.cycle_repeat.remove(control);
+    }
+    next.validate()?;
+    next.devices
+        .as_ref()
+        .and_then(|devices| devices.iter().find(|device| device.id == id))
+        .ok_or("device is not saved")?
+        .configuration(&next)
+        .validate()?;
+    Ok(next)
+}
+
+pub fn profile_cycle_repeat_edit(
+    cfg: &Config,
+    profile_name: &str,
+    group_name: &str,
+    control: &str,
+    policy: Option<crate::config::CycleRepeatPolicy>,
+) -> Result<Config> {
+    let mut next = cfg.clone();
+    let profile = next
+        .profiles
+        .iter_mut()
+        .find(|p| p.name == profile_name)
+        .ok_or("unknown profile")?;
+    let group = profile
+        .groups
+        .iter_mut()
+        .find(|g| g.name == group_name)
+        .ok_or("unknown group")?;
+    if !group.cycles.contains_key(control) {
+        return Err(
+            format!("{control} has no cycle in profile {profile_name} group {group_name}").into(),
+        );
+    }
+    if let Some(policy) = policy {
+        group.cycle_repeat.insert(control.into(), policy);
+    } else {
+        group.cycle_repeat.remove(control);
+    }
+    next.validate()?;
+    Ok(next)
+}
+
+/// Apply a cycle edit and an optional device repeat-mode update as one config
+/// transaction. `None` keeps the current device policy; `Some(None)` inherits.
+pub fn target_cycle_config_edit(
+    cfg: &Config,
+    id: &str,
+    control: &str,
+    cycle_args: &[&str],
+    repeat_update: Option<Option<crate::config::CycleRepeatPolicy>>,
+) -> Result<(Config, String)> {
+    let mut base = cfg.clone();
+    if repeat_update.is_some() {
+        let profile_name = {
+            let entry = base
+                .devices
+                .as_mut()
+                .and_then(|devices| devices.iter_mut().find(|d| d.id == id))
+                .ok_or("device is not saved")?;
+            entry.cycle_repeat.remove(control);
+            entry.profile.clone()
+        };
+        if let Some(profile) = base
+            .profiles
+            .iter_mut()
+            .find(|profile| profile.name == profile_name)
+        {
+            for group in &mut profile.groups {
+                group.cycle_repeat.remove(control);
+            }
+        }
+    }
+    let (mut next, message) = target_cycle_edit(&base, id, control, cycle_args)?;
+    if let Some(policy) = repeat_update {
+        let profile_name = next
+            .devices
+            .as_ref()
+            .and_then(|devices| devices.iter().find(|d| d.id == id))
+            .ok_or("device is not saved")?
+            .profile
+            .clone();
+        if let (Some(original), Some(updated)) = (
+            cfg.profiles
+                .iter()
+                .find(|profile| profile.name == profile_name),
+            next.profiles
+                .iter_mut()
+                .find(|profile| profile.name == profile_name),
+        ) {
+            for group in &mut updated.groups {
+                if let Some(policy) = original
+                    .groups
+                    .iter()
+                    .find(|old| old.name == group.name)
+                    .and_then(|old| old.cycle_repeat.get(control))
+                    .copied()
+                {
+                    group.cycle_repeat.insert(control.into(), policy);
+                } else {
+                    group.cycle_repeat.remove(control);
+                }
+            }
+        }
+        let entry = next
+            .devices
+            .as_mut()
+            .and_then(|devices| devices.iter_mut().find(|d| d.id == id))
+            .ok_or("device is not saved")?;
+        if let Some(policy) = policy {
+            entry.cycle_repeat.insert(control.into(), policy);
+        } else {
+            entry.cycle_repeat.remove(control);
+        }
+    }
+    next.validate()?;
+    next.devices
+        .as_ref()
+        .and_then(|devices| devices.iter().find(|device| device.id == id))
+        .ok_or("device is not saved")?
+        .configuration(&next)
+        .validate()?;
+    Ok((next, message))
+}
+
+pub fn cycle_repeat_policy(
+    mode: &str,
+    delay: Option<&str>,
+    interval: Option<&str>,
+) -> Result<crate::config::CycleRepeatPolicy> {
+    use crate::config::{CycleRepeatMode as Mode, CycleRepeatPolicy};
+    let policy = match (mode, delay, interval) {
+        ("native", None, None) => CycleRepeatPolicy::default(),
+        ("none", None, None) => CycleRepeatPolicy {
+            mode: Mode::None,
+            ..CycleRepeatPolicy::default()
+        },
+        ("cycle", None, None) => CycleRepeatPolicy::cycle(300, 100),
+        ("cycle", Some(delay), Some(interval)) => {
+            CycleRepeatPolicy::cycle(delay.parse()?, interval.parse()?)
+        }
+        _ => return Err("expected native, none, or cycle DELAY_MS INTERVAL_MS".into()),
+    };
+    Ok(policy)
+}
+
+pub fn command(cfg: &Config, args: &[&str], path: &Path) -> Result<(String, Option<Config>)> {
+    command_at(cfg, args, path, Path::new("/sys"))
+}
+
+pub fn command_at(
+    cfg: &Config,
+    args: &[&str],
+    path: &Path,
+    root: &Path,
+) -> Result<(String, Option<Config>)> {
+    match args {
+        ["bind", key, control, value] => {
+            let next = target_binding_edit(cfg, key, control, Some(value))?;
+            next.save(path)?;
+            Ok((format!("saved device binding {key} {control} {value}"), Some(next)))
+        }
+        ["cycle", key, control, "list"] => {
+            let entry = cfg.devices.iter().flatten().find(|d| d.id == *key).ok_or("device is not saved")?;
+            let effective = entry.configuration(cfg);
+            let group = effective.profiles.iter().find(|p| p.name == effective.active_profile).and_then(|p| p.groups.iter().find(|g| g.name == p.group)).ok_or("missing active group")?;
+            let source = if entry.disabled_cycles.contains(*control) { "disabled by device override" } else if entry.cycles.contains_key(*control) { "device override" } else if cfg.profiles.iter().find(|p| p.name == entry.profile).and_then(|p| p.groups.iter().find(|g| entry.group.as_ref().is_none_or(|name| &g.name == name) && g.name == p.group).or_else(|| p.groups.iter().find(|g| entry.group.as_ref().is_some_and(|name| &g.name == name)))).is_some_and(|g| g.cycles.contains_key(*control)) { "inherited profile" } else { "no cycle" };
+            let body = group.cycles.get(*control).map_or_else(|| if entry.disabled_cycles.contains(*control) { format!("{control}: cycle disabled by device override; ordinary binding or native passthrough is effective") } else { format!("{control}: no cycle") }, |actions| format!("{control} cycle (runtime starts at action 1; {source}):\n{}", actions.iter().enumerate().map(|(i,a)| format!("  {}. {a}", i+1)).collect::<Vec<_>>().join("\n")));
+            Ok((body, None))
+        }
+        ["cycle", key, control, operation @ ..] => {
+            let (next, message) = target_cycle_edit(cfg, key, control, operation)?;
+            next.save(path)?;
+            Ok((message, Some(next)))
+        }
+        ["cycle-repeat", key, control, "inherit"] => {
+            let next = target_cycle_repeat_edit(cfg, key, control, None)?;
+            next.save(path)?;
+            Ok((format!("restored inherited cycle repeat mode for {key} {control}"), Some(next)))
+        }
+        ["cycle-repeat", key, control, mode @ ("native" | "none")] => {
+            let next = target_cycle_repeat_edit(cfg, key, control, Some(cycle_repeat_policy(mode, None, None)?))?;
+            next.save(path)?;
+            Ok((format!("saved {mode} cycle repeat mode for {key} {control}"), Some(next)))
+        }
+        ["cycle-repeat", key, control, "cycle"] => {
+            let next = target_cycle_repeat_edit(
+                cfg,
+                key,
+                control,
+                Some(cycle_repeat_policy("cycle", None, None)?),
+            )?;
+            next.save(path)?;
+            Ok((format!("saved cycle repeat for {key} {control} (300 ms delay, 100 ms interval)"), Some(next)))
+        }
+        ["cycle-repeat", key, control, "cycle", delay, interval] => {
+            let next = target_cycle_repeat_edit(cfg, key, control, Some(cycle_repeat_policy("cycle", Some(delay), Some(interval))?))?;
+            next.save(path)?;
+            Ok((format!("saved cycle repeat for {key} {control} ({delay} ms delay, {interval} ms interval)"), Some(next)))
+        }
+        ["cycle-config", key, control, "keep", "replace", replacement @ ..] => {
+            let args = ["replace"].into_iter().chain(replacement.iter().copied()).collect::<Vec<_>>();
+            let (next, message) = target_cycle_config_edit(cfg, key, control, &args, None)?;
+            next.save(path)?;
+            Ok((format!("{message}; cycle repeat mode kept"), Some(next)))
+        }
+        ["cycle-config", key, control, "inherit", "replace", replacement @ ..] => {
+            let policy = Some(None);
+            let args = ["replace"].into_iter().chain(replacement.iter().copied()).collect::<Vec<_>>();
+            let (next, message) = target_cycle_config_edit(cfg, key, control, &args, policy)?;
+            next.save(path)?;
+            Ok((format!("{message}; cycle repeat mode inherited"), Some(next)))
+        }
+        ["cycle-config", key, control, mode @ ("native" | "none"), "replace", replacement @ ..] => {
+            let policy = Some(Some(cycle_repeat_policy(mode, None, None)?));
+            let args = ["replace"].into_iter().chain(replacement.iter().copied()).collect::<Vec<_>>();
+            let (next, message) = target_cycle_config_edit(cfg, key, control, &args, policy)?;
+            next.save(path)?;
+            Ok((format!("{message}; cycle repeat mode set to {mode}"), Some(next)))
+        }
+        ["cycle-config", key, control, "cycle", delay, interval, "replace", replacement @ ..] => {
+            let policy = Some(Some(cycle_repeat_policy("cycle", Some(delay), Some(interval))?));
+            let args = ["replace"].into_iter().chain(replacement.iter().copied()).collect::<Vec<_>>();
+            let (next, message) = target_cycle_config_edit(cfg, key, control, &args, policy)?;
+            next.save(path)?;
+            Ok((format!("{message}; cycle repeat enabled ({delay} ms delay, {interval} ms interval)"), Some(next)))
+        }
+        ["bind", key, control, value, "repeat", "keep"] => {
+            let next = target_binding_repeat_edit(cfg, key, control, value, None)?;
+            next.save(path)?;
+            Ok((format!("saved device binding {key} {control} {value} (repeat kept)"), Some(next)))
+        }
+        ["bind", key, control, value, "repeat", "inherit"] => {
+            let next = target_binding_repeat_edit(cfg, key, control, value, Some(None))?;
+            next.save(path)?;
+            Ok((format!("saved device binding {key} {control} {value} (repeat inherited)"), Some(next)))
+        }
+        ["bind", key, control, value, "repeat", "disable"] => {
+            let policy = crate::config::RepeatPolicy { repeat_enabled: false, repeat_delay_ms: 300, repeat_interval_ms: 100 };
+            let next = target_binding_repeat_edit(cfg, key, control, value, Some(Some(policy)))?;
+            next.save(path)?;
+            Ok((format!("saved device binding {key} {control} with repeat disabled"), Some(next)))
+        }
+        ["bind", key, control, value, "repeat", "enable", delay, interval] => {
+            let delay: u32 = delay.parse()?;
+            let interval: u32 = interval.parse()?;
+            let policy = crate::config::RepeatPolicy::enabled(delay, interval);
+            let next = target_binding_repeat_edit(cfg, key, control, value, Some(Some(policy)))?;
+            next.save(path)?;
+            Ok((format!("saved device binding {key} {control} with repeat ({delay} ms delay, {interval} ms interval)"), Some(next)))
+        }
+        ["disable-binding", key, control] => {
+            let next = target_binding_edit(cfg, key, control, Some("disabled"))?;
+            next.save(path)?;
+            Ok((format!("saved disabled device binding {key} {control}"), Some(next)))
+        }
+        ["unbind" | "inherit-binding", key, control] => {
+            let next = target_binding_edit(cfg, key, control, None)?;
+            next.save(path)?;
+            Ok((format!("saved inherited device binding {key} {control}"), Some(next)))
+        }
+        ["repeat", key, control, "inherit"] => {
+            let next = target_repeat_edit(cfg, key, control, None)?;
+            next.save(path)?;
+            Ok((format!("saved inherited repeat policy {key} {control}"), Some(next)))
+        }
+        ["repeat", key, control, "disable"] => {
+            let next = target_repeat_edit(
+                cfg,
+                key,
+                control,
+                Some(crate::config::RepeatPolicy {
+                    repeat_enabled: false,
+                    repeat_delay_ms: 300,
+                    repeat_interval_ms: 100,
+                }),
+            )?;
+            next.save(path)?;
+            Ok((format!("disabled repeat for {key} {control}"), Some(next)))
+        }
+        ["repeat", key, control, "enable"] => {
+            let next = target_repeat_edit(
+                cfg,
+                key,
+                control,
+                Some(crate::config::RepeatPolicy::enabled(300, 100)),
+            )?;
+            next.save(path)?;
+            Ok((format!("enabled repeat for {key} {control} (300 ms delay, 100 ms interval)"), Some(next)))
+        }
+        ["repeat", key, control, delay, interval] => {
+            let delay = delay.parse()?;
+            let interval = interval.parse()?;
+            let next = target_repeat_edit(
+                cfg,
+                key,
+                control,
+                Some(crate::config::RepeatPolicy::enabled(delay, interval)),
+            )?;
+            next.save(path)?;
+            Ok((format!("enabled repeat for {key} {control} ({delay} ms delay, {interval} ms interval)"), Some(next)))
+        }
+        [kind @ ("profile"|"group"|"dial"|"reversal-ms"),key,value]=>{
+            let next=target_edit(cfg,key,kind,value)?;
+            next.save(path)?;
+            Ok((format!("saved device {kind} {key} {value}"),Some(next)))
+        }
+        ["driver-mode", key, value @ ("standard-hid" | "standard" | "vendor")] => {
+            let next = target_remote_mode_edit(cfg, key, value)?;
+            next.save(path)?;
+            Ok((
+                format!(
+                    "saved {} driver mode for {key}; the active device session will be replaced safely",
+                    if *value == "vendor" { "Vendor Mode" } else { "Standard HID" }
+                ),
+                Some(next),
+            ))
+        }
+        ["preview",key]=>{
+            use crate::{engine::Engine,hardware::{inventory::{scan_sysfs,Input,Control},keyboard}};
+            let snapshot=scan_sysfs(root)?;
+            let device=lookup(&snapshot,key)?;
+            let prefix=if device.function.is_some(){"Receiver-bound stream only · "}else{""};
+
+            let effective=cfg.devices.iter().flatten().find(|p|p.id==*key).map_or_else(||cfg.clone(),|p|p.configuration(cfg));
+            if driver(device)?==RemoteDriver::BLUETOOTH_ID{
+                let engine=Engine::new(effective);
+                let (p,g,m)=engine.indices();
+                let profile=&engine.cfg.profiles[p];
+                let mode=&profile.modes[m];
+                let mut out=display::listing(cfg,&snapshot,Some(key),root)?;
+                out.push_str(&format!(
+                    "Preview only · profile={} group={} dial={} dial_ms={} center={} confirmations={}\n",
+                    profile.name,
+                    profile.groups[g].name,
+                    profile.modes[m].name,
+                    profile.dial_reversal_ms,
+                    profile.center,
+                    profile.dial_confirmations
+                ));
+                for n in 1..=10{
+                    let control=format!("K{n}");
+                    let binding=profile.groups[g].buttons.get(&control).map(String::as_str).unwrap_or("unbound");
+                    out.push_str(&format!("{control} -> {binding}\n"));
+                }
+                out.push_str(&format!("+ -> {}\n- -> {}\n",mode.clockwise,mode.counterclockwise));
+                return Ok((out,None));
+            }
+            if driver(device)?==Mouse::ID{return Ok((format!("{prefix}{}",display::mouse_preview(device,&effective)?),None));}
+            let interface=keyboard::interface(device)?.ok_or("preview requires an isolated USB keyboard or mouse")?;
+            let mut rows=vec![format!("{prefix}Synthetic preview of {} · no grab or execution · unmapped keys pass through",interface.node.display())];
+            for &control in interface.capabilities.keys_and_buttons.as_ref().unwrap(){
+                let Control::Key(n)=control else {continue};
+                let mut engine=Engine::new(effective.clone());
+                let (action,down)=engine.keyboard(Input::Press(control),0)?;
+                let (_,up)=engine.keyboard(Input::Release(control),1)?;
+                if let Some(action)=action {rows.push(format!("{:?} -> {action} {down:?} {up:?}",evdev::KeyCode(n)));}
+            }
+            Ok((rows.join("\n"),None))
+        }
+        [] | ["inspect", _] => Ok((
+            listing(
+                cfg,
+                &crate::hardware::inventory::scan_sysfs(root)?,
+                args.get(1).copied(),
+                root,
+            )?,
+            None,
+        )),
+        [op @ ("enable" | "disable" | "forget"), key]
+        | [op @ "enable", key, "--allow-location-identity"] => {
+            let snapshot = if *op == "enable" {
+                crate::hardware::inventory::scan_sysfs(root)?
+            } else {
+                Inventory::default()
+            };
+            let policy = if args.len() == 3 {
+                IdentityPolicy::Location
+            } else {
+                IdentityPolicy::Serial
+            };
+            let next = edit_with_policy(cfg, &snapshot, op, key, policy)?;
+            next.save(path)?;
+            Ok((format!("managed · {op} {key} saved"), Some(next)))
+        }
+        _ => Err(
+            "usage: afsun devices inspect|preview|enable|disable|forget ID; profile|group|dial ID VALUE; driver-mode ID standard-hid|vendor; reversal-ms ID VALUE|inherit; bind ID CONTROL ACTION; cycle ID CONTROL list|add|set|move|remove|replace|inherit|disable; disable-binding ID CONTROL; unbind ID CONTROL; repeat ID CONTROL enable|disable|inherit; or repeat ID CONTROL DELAY_MS INTERVAL_MS"
+                .into(),
+        ),
+    }
+}

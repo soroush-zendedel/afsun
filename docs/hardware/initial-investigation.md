@@ -4,7 +4,7 @@ Observed on 2026-12-23. This is discovery evidence, not a compatibility report.
 
 ## Host and repository
 
-- Ubuntu 24.04.3 LTS, x86_64; Linux `6.14.0-27-generic`.
+- Ubuntu 24.04 LTS, x86_64.
 - Original workspace contained README.md and AGENTS.md. Baseline commit:
   `bcbdacb`; development branch: `hardware-discovery`.
 - GCC/cc, lsusb, and udevadm are available. Rust, Cargo, and evtest were initially
@@ -102,8 +102,10 @@ The Rust remapper now selects the keyboard interface by its exact descriptor,
 USB ancestry and Z key capability. The read-only inspect command selected
 event10 on this host. It pairs this with the hidraw child on the same interface.
 See the [operator guide](../usage.md). Simulated output and recorded reports
-exercise software behavior only. Full physical remapping, mouse forwarding,
-reconnection and the remote center still require separate testing.
+exercise software behavior only. The later owner-confirmed USB/Bluetooth
+Vendor Mode center and dial evidence is recorded in
+[`stage6-transports.md`](stage6-transports.md); it is distinct from this
+Standard HID observation and does not establish every mode recovery path.
 
 ### Temporary live startup check
 

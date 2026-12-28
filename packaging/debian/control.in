@@ -1,0 +1,11 @@
+Package: afsun
+Version: @VERSION@
+Depends: libc6 (>= 2.35), libgcc-s1 (>= 3.0)
+Section: utils
+Priority: optional
+Architecture: @ARCH@
+Maintainer: Afsun Project
+Description: native Linux input remapper
+ Afsun remaps explicitly selected Linux input devices using evdev and uinput.
+ Device permissions are configured separately by the user; package installation
+ does not install udev rules, modify groups, or start a daemon.

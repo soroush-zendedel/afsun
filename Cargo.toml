@@ -1,7 +1,9 @@
 [package]
 name = "afsun"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 edition = "2024"
+rust-version = "1.89"
+license = "GPL-3.0-or-later"
 publish = false
 description = "Native Linux input remapper"
 
@@ -10,3 +12,4 @@ evdev = "0.13.2"
 libc = "0.2"
 toml = "0.8"
 serde = { version = "1", features = ["derive"] }
+zbus = { version = "5", features = ["blocking"] }
