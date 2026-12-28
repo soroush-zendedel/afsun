@@ -67,4 +67,6 @@ jobs:
         run: |
           make package
           make deb
-          tools/validate-packages.sh "$(cargo pkgid --locked | sed 's/.*@//')" "$(uname -m)" "$(dpkg --print-architecture)"
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          test -n "$version" || { echo "Could not read package version from Cargo.toml" >&2; exit 1; }
+          tools/validate-packages.sh "$version" "$(uname -m)" "$(dpkg --print-architecture)"

@@ -69,7 +69,8 @@ jobs:
           TAG_NAME: ${{ github.ref_name }}
           VERSION: ${{ steps.release_version.outputs.version }}
         run: |
-          manifest_version=$(cargo pkgid --locked | sed 's/.*@//')
+          manifest_version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          test -n "$manifest_version" || { echo "Could not read package version from Cargo.toml" >&2; exit 1; }
           test "$TAG_NAME" = "v$manifest_version"
           test "$VERSION" = "$manifest_version"
 
