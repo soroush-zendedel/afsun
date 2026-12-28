@@ -57,7 +57,7 @@ fn simulated_service_maps_reports_persists_edits_and_rejects_bad_reload() {
         }
         sleep(Duration::from_millis(10));
     }
-    assert!(s.ok("status").contains("simulation"));
+    assert!(s.ok("status").contains("Service: Running"));
     assert!(
         s.ok("report 06 01 1d 00 00 00 00 00")
             .contains("KEY_F13, true")
@@ -95,7 +95,11 @@ fn simulated_service_maps_reports_persists_edits_and_rejects_bad_reload() {
     s.ok("validate");
     fs::write(s.dir.join("config.toml"), "bad TOML").unwrap();
     assert!(!s.call("reload").status.success());
-    assert!(s.ok("status").contains("profile=second"));
+    let status = s.ok("status");
+    assert!(status.contains("second"), "{status}");
+    assert!(status.contains("extra"), "{status}");
+    assert!(status.contains("Saved configuration could not be read"));
+    assert!(!status.contains("\n  |"));
     s.ok("stop");
     assert!(s.child.as_mut().unwrap().wait().unwrap().success());
     assert!(!s.dir.join("afsun/control.sock").exists());
@@ -230,7 +234,8 @@ fn managed_ipc_retains_disconnected_entries_and_rejects_bad_reload_across_restar
             sleep(Duration::from_millis(10));
         }
         let status = service.ok("status");
-        assert!(status.contains("simulation managed 0 active") && status.contains("bash=false"));
+        assert!(status.contains("Service: Running"));
+        assert!(status.contains("Devices: 2 enrolled · 0 active"));
         let shown = Config::parse(&service.ok("show")).unwrap();
         let entry = &shown.devices.as_ref().unwrap()[0];
         let location = &shown.devices.as_ref().unwrap()[1];
@@ -321,7 +326,7 @@ fn stop_waits_for_cleanup_and_allows_immediate_daemon_restart() {
         }
         sleep(Duration::from_millis(10));
     }
-    assert!(service.ok("status").contains("simulation"));
+    assert!(service.ok("status").contains("Service: Running"));
     use std::os::unix::fs::PermissionsExt;
     assert_eq!(
         fs::metadata(service.dir.join("afsun/control.lock"))

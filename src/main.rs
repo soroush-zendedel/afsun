@@ -8,6 +8,7 @@ mod cli;
 mod control_test;
 mod daemon;
 mod permissions;
+mod status;
 mod tui;
 mod wheel;
 mod wizard;

@@ -43,6 +43,12 @@ start the daemon, or replace existing user configuration without confirmation.
 After setup, select and enable only the devices you want Afsun to manage, then
 use the binding wizard.
 
+Check the daemon and enrolled devices with `afsun status`. The default output
+uses short names and readable state labels; `afsun status --verbose` includes
+full device identities and configuration sources, while `afsun status --json`
+prints a versioned JSON report for scripts. Examples and the JSON fields are
+documented in [the operator guide](docs/usage.md#status-and-device-health).
+
 ## Install
 
 Binary archives and Debian packages are published on the
@@ -110,8 +116,9 @@ and their evidence status are under docs/hardware and docs/observations.
 
 The current release candidate notes are in
 [`docs/releases/v0.1.0-alpha.1.md`](docs/releases/v0.1.0-alpha.1.md). The
-alpha is not published yet. Stage 13.2 stabilization changes still require
-owner physical validation before release.
+alpha is not published yet. The
+[`validation report`](docs/releases/v0.1.0-alpha.1-validation.md) separates
+owner-confirmed hardware results from checks that remain pending.
 
 ## Build from source
 

@@ -1543,8 +1543,8 @@ pub fn start(option: Option<&str>) -> Result<()> {
                 .unwrap_or_else(|| format!("daemon exited during startup ({status})"));
             return Err(detail.into());
         }
-        if let Ok(status) = client("status") {
-            println!("{status}");
+        if client("status").is_ok() {
+            println!("Afsun daemon started.");
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(50));

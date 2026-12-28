@@ -79,6 +79,159 @@ Run `afsun` or `afsun tui` in a terminal to open the interactive dashboard.
 Quitting the TUI leaves the daemon running. Synthetic press, release, tap, disconnect and hex report commands are
 available only in simulation.
 
+## Status and device health
+
+`afsun status` is a read-only summary of daemon availability, enrolled device
+states, and effective settings. It uses concise display names; full saved
+hardware identities remain available from `afsun devices inspect ID` and the
+verbose status view. Active settings are read from the daemon session. Saved
+settings for disabled or disconnected devices are labelled as saved rather
+than presented as live runtime state.
+
+```sh
+afsun status
+afsun status --verbose
+afsun status --json
+```
+
+A wide terminal uses aligned columns. This is a representative example with
+illustrative device names and counts:
+
+```text
+Afsun status
+Service: Running
+Devices: 5 enrolled · 5 active · 0 paused · 0 disconnected · 0 disabled
+
+Devices
+DEVICE                          TRANSPORT     TYPE                 STATE
+HP Business Slim Keyboard       USB           Keyboard             Active
+HP USB Optical Mouse            USB           Mouse                Active
+MOSART keyboard                 USB receiver  Receiver keyboard    Active
+MOSART mouse                    USB receiver  Receiver mouse       Active
+Shortcut Remote — Bluetooth     Bluetooth     Shortcut remote      Active
+
+Effective configuration
+DEVICE                          PROFILE       GROUP         DIAL MODE   REVERSAL
+HP Business Slim Keyboard       personal      default       —           —
+HP USB Optical Mouse            personal      default       —           wheel 10 ms
+MOSART keyboard                 personal      default       —           —
+MOSART mouse                    personal      default       —           wheel 10 ms
+Shortcut Remote — Bluetooth     personal      drawing       scroll      dial 200 ms
+
+Shortcut remotes
+• Shortcut Remote — Bluetooth · Vendor Mode
+  Controls: K1–K11 (DIAL_PRESS) and dial turns
+  Center action: dial.next_mode
+```
+
+On a narrow terminal, the device list switches to one device per compact
+block. This excerpt shows the layout; configuration and remote summaries
+follow it in the command output:
+
+```text
+Afsun status
+Service: Running
+Devices: 2 enrolled · 1 active · 0 paused · 1 disconnected · 0 disabled
+
+Devices
+• Shortcut Remote — Bluetooth
+  Type: Shortcut remote
+  Transport: Bluetooth
+  State: Active
+• MOSART keyboard
+  Type: Receiver keyboard
+  Transport: USB receiver
+  State: Disconnected — no current inventory…
+```
+
+Verbose mode also prints source lines beneath applicable configuration rows
+and retains technical identities. For example:
+
+```text
+Effective configuration
+DEVICE                          PROFILE       GROUP         DIAL MODE   REVERSAL
+Shortcut Remote — Bluetooth     personal      drawing       scroll      dial 200 ms
+  Sources: profile active runtime; group active runtime; runtime active
+  Dial source: active runtime
+  Filter source: device override
+
+Technical details
+• Shortcut Remote — Bluetooth
+  ID: 0005-example-identity
+  Driver: bluetooth-28bd-0202
+  Identity policy: bluetooth
+  Permission: available
+  State: Active
+  Runtime capabilities: configured controls: K1–K11 (DIAL_PRESS) and dial turns
+```
+
+JSON mode is newline-terminated, has no terminal color codes, and is suitable
+for redirected output. The top-level `schema_version` is currently `1`.
+`daemon_running` and `managed_mode` describe the service; the counters
+summarize the saved device entries. `active_devices` is `null` in legacy
+single-remote mode, where managed-device counts are unavailable. Each item in
+`devices` includes its stable saved `id`, friendly `display_name`, transport,
+type, state and optional explanation. Its `settings.runtime` boolean tells
+scripts whether settings came from an active session; `remote` is present only
+for supported managed shortcut remotes. `global_settings` contains the active
+global profile, group, dial mode, dial reversal window, and whether the daemon
+is running when there are no saved device entries; otherwise it is `null`.
+
+Representative JSON (the identifier is illustrative):
+
+```json
+{
+  "schema_version": 1,
+  "daemon_running": true,
+  "managed_mode": true,
+  "enrolled_devices": 1,
+  "active_devices": 1,
+  "paused_devices": 0,
+  "disconnected_devices": 0,
+  "disabled_devices": 0,
+  "permission_required_devices": 0,
+  "activation_failed_devices": 0,
+  "warnings": [],
+  "global_settings": null,
+  "devices": [
+    {
+      "id": "0005-example-identity",
+      "name": "Shortcut Remote Keyboard",
+      "display_name": "Shortcut Remote — Bluetooth",
+      "identity_policy": "bluetooth",
+      "transport": "Bluetooth",
+      "device_type": "Shortcut remote",
+      "state": "active",
+      "detail": null,
+      "driver": "bluetooth-28bd-0202",
+      "runtime_capabilities": "configured controls: K1–K11 (DIAL_PRESS) and dial turns",
+      "permission_available": true,
+      "settings": {
+        "profile": "personal",
+        "profile_source": "active runtime",
+        "group": "drawing",
+        "group_source": "active runtime",
+        "dial_mode": "scroll",
+        "dial_source": "active runtime",
+        "reversal_control": "dial",
+        "reversal_ms": 200,
+        "reversal_source": "device override",
+        "runtime": true
+      },
+      "remote": {
+        "driver_mode": "vendor-mode",
+        "configured_controls": "K1–K11 (DIAL_PRESS) and dial turns",
+        "runtime_controls_available": true,
+        "center_action": "dial.next_mode"
+      }
+    }
+  ]
+}
+```
+
+Color is used only when stdout is a terminal, `TERM` is not `dumb`, and
+`NO_COLOR` is unset. Non-terminal output and JSON contain no ANSI escapes.
+
 ## Configure
 
 The default path is `$XDG_CONFIG_HOME/afsun/config.toml`, falling back to

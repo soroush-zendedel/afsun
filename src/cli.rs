@@ -37,7 +37,8 @@ const HELP: &str = r#"afsun • Linux input remapper
   --log [N]                        newest button actions first (default 33)
   log-limit N                      persist display count, 0 stops recording
   wheel hp|mosart [MILLISECONDS]   filter a mouse via uinput until Ctrl-C
-  status | show | save | reload | stop | tui
+  status [--verbose|--json]        readable status, technical details, or JSON
+  show | save | reload | stop | tui
   profile|group|dial list | next | previous | activate NAME | create NAME
   profile|group|dial rename OLD NEW | delete NAME
   bind BTN_SIDE|WHEEL_UP|KEY_A|K1..K10|DIAL_PRESS|+|- ACTION    e.g. bind K1 F13
@@ -233,8 +234,8 @@ pub(crate) fn doctor() -> Result<()> {
         }
     }
     let daemon_state = match daemon::status_readonly() {
-        Ok(status) => {
-            println!("Daemon: connected · {}", status.trim());
+        Ok(_) => {
+            println!("Daemon: running");
             true
         }
         Err(error) => {
@@ -424,6 +425,7 @@ pub fn run(args: &[String]) -> Result<()> {
         }
         ["check", ..] => return Err("usage: afsun check [mosart|hp]".into()),
         ["doctor"] => doctor()?,
+        ["status", options @ ..] => crate::status::run(options)?,
         ["inspect"] => {
             let nodes = afsun::hardware::remote_nodes()?;
             if nodes.is_empty() {
