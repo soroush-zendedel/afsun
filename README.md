@@ -52,8 +52,9 @@ documented in [the operator guide](docs/usage.md#status-and-device-health).
 ## Install
 
 Binary archives and Debian packages are published on the
-[Afsun GitHub Releases page](https://github.com/soroush-zendedel/afsun/releases)
-when a release is available. The first release is not published yet.
+[Afsun GitHub Releases page](https://github.com/soroush-zendedel/afsun/releases).
+The v0.1.0-alpha.1 assets include x86_64 and AArch64 Linux archives and Debian
+packages, plus SHA-256 checksums.
 
 For the user-local archive, download the matching x86_64 or AArch64 archive,
 verify it against SHA256SUMS, extract it, then run install.sh as your regular
