@@ -1357,6 +1357,12 @@ impl Session {
                 }
                 return Err(e.into());
             }
+            // A stop signal may interrupt or race with poll readiness. Once
+            // observed, do not consume another physical action or timer tick;
+            // teardown releases the engine's complete held-output state.
+            if stopping() {
+                break;
+            }
             if fds[1].revents != 0 {
                 let input = self.remote.as_mut().unwrap().next_input();
                 self.process_read(input, fds[1].revents)?;
@@ -1398,6 +1404,9 @@ impl Session {
                 };
                 self.emit(events)?;
             }
+            if stopping() {
+                break;
+            }
             if fds[0].revents & libc::POLLIN != 0 {
                 let (stream, _) = listener.accept()?;
                 if let Err(e) = self.request(stream, path) {
@@ -1417,6 +1426,9 @@ impl Session {
             }
             // Read ready releases and apply IPC changes before firing timers,
             // avoiding a repeat after a release already queued by the device.
+            if stopping() {
+                break;
+            }
             let now_us = self.since.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
             let mut repeated = self.engine.advance_time(now_us)?;
             repeated.extend(self.fleet.advance_time(now_us)?);
@@ -1605,13 +1617,18 @@ pub fn run(path: &Path, simulate: bool, allow_bash: bool) -> Result<()> {
     // Keep the exclusive lock and socket until every session has released its
     // resources. Status clients can distinguish this bounded cleanup phase.
     let _ = write_lock_marker(&mut lock, "shutting-down");
-    // Always attempt both layers of synthetic release. In particular, a
-    // failed fleet release must not skip cleanup of the legacy engine.
-    let releases = state.fleet.stop();
-    let managed_release_result = state.emit(releases);
+    // Release every synthetic control and cancel every timer before dropping
+    // hardware sessions. A session destructor may wait for a transport worker,
+    // and must never delay the user's keyboard or pointer recovery.
     let legacy_release_result = state.release();
-    serve_result.and(managed_release_result.map(|_| ()))?;
-    legacy_release_result.map(|_| ())
+    let managed_release_events = state.fleet.release_outputs();
+    let managed_release_result = state.emit(managed_release_events);
+    let removed_session_events = state.fleet.stop();
+    let session_cleanup_release_result = state.emit(removed_session_events);
+    serve_result
+        .and(legacy_release_result.map(|_| ()))
+        .and(managed_release_result.map(|_| ()))
+        .and(session_cleanup_release_result.map(|_| ()))
 }
 
 pub fn stop() -> Result<String> {

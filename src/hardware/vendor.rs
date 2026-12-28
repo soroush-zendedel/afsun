@@ -24,6 +24,7 @@ use std::{
 };
 use zbus::{
     blocking::{Connection, Proxy, fdo::ObjectManagerProxy},
+    proxy::CacheProperties,
     zvariant::{OwnedObjectPath, OwnedValue, Value},
 };
 
@@ -38,6 +39,10 @@ const BLE_READY_SECONDS: u64 = 12;
 // Every synchronous BlueZ request must be bounded so closing the connection
 // can let the worker reach its cleanup and join path.
 const BLUEZ_METHOD_TIMEOUT: Duration = Duration::from_secs(2);
+// zbus 5.19's lazy property-cache initialization issues GetAll using
+// call_method_raw, outside Connection::method_timeout. Do not let Connected
+// reads wait for that unbounded cache initialization during session teardown.
+const BLUEZ_PROXY_CACHE: CacheProperties = CacheProperties::No;
 
 const IFACE_DEVICE: &str = "org.bluez.Device1";
 const IFACE_SERVICE: &str = "org.bluez.GattService1";
@@ -1133,7 +1138,12 @@ fn property_proxy<'a>(
     path: &'a str,
     interface: &'a str,
 ) -> io::Result<Proxy<'a>> {
-    Proxy::new(connection, "org.bluez", path, interface)
+    zbus::blocking::proxy::Builder::<Proxy>::new(connection)
+        .destination("org.bluez")
+        .and_then(|builder| builder.path(path))
+        .and_then(|builder| builder.interface(interface))
+        .map(|builder| builder.cache_properties(BLUEZ_PROXY_CACHE))
+        .and_then(|builder| builder.build())
         .map_err(|e| io::Error::other(format!("BlueZ proxy failed: {e}")))
 }
 
@@ -1649,9 +1659,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn synchronous_bluez_calls_are_bounded_within_daemon_shutdown_budget() {
+    fn bluez_property_reads_bypass_unbounded_cache_and_use_method_timeout() {
         assert_eq!(BLUEZ_METHOD_TIMEOUT, Duration::from_secs(2));
         assert!(BLUEZ_METHOD_TIMEOUT < Duration::from_secs(10));
+        assert_eq!(BLUEZ_PROXY_CACHE, CacheProperties::No);
     }
 
     fn frame(low: u8, high: u8, dial: u8) -> [u8; 10] {

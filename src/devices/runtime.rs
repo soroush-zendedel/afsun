@@ -77,6 +77,18 @@ impl<R> Fleet<R> {
         ids.iter().flat_map(|id| self.remove(id)).collect()
     }
 
+    /// Cancel engine-held outputs and timers while keeping hardware sessions
+    /// alive. The daemon sends these releases before dropping sessions, since a
+    /// transport worker's destructor may have to join a blocked system call.
+    pub fn release_outputs(&mut self) -> Vec<Event> {
+        let mut releases = Vec::new();
+        for (id, slot) in &mut self.active {
+            let events = slot.engine.release_all();
+            releases.extend(self.owners.merge(id, events));
+        }
+        releases
+    }
+
     pub fn advance_time(&mut self, now_us: u64) -> crate::Result<Vec<Event>> {
         let ids: Vec<_> = self.active.keys().cloned().collect();
         let mut events = Vec::new();

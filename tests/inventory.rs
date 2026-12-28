@@ -1,4 +1,4 @@
-use afsun::hardware::inventory::{Control, Evidence, Identification, Inventory, scan_sysfs};
+use afsun::hardware::inventory::{Control, Evidence, Identification, Input, Inventory, scan_sysfs};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::{
     fs, io,
@@ -323,6 +323,120 @@ use afsun::{
     engine::Event,
 };
 use evdev::KeyCode;
+
+#[test]
+fn shutdown_releases_enter_and_keypad_enter_before_slow_session_drop() {
+    use std::{sync::Arc, thread, time::Duration};
+
+    struct SlowDrop(Arc<AtomicUsize>);
+    impl Drop for SlowDrop {
+        fn drop(&mut self) {
+            thread::sleep(Duration::from_millis(50));
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let tree = Tree::new();
+    managed_remote(&tree, "a", "event1", "hidraw5", "first");
+    let snapshot = tree.scan();
+    let id = devices::id(&snapshot.devices[0]).unwrap();
+    let cfg = devices::edit(&Config::initial().unwrap(), &snapshot, "enable", &id).unwrap();
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let mut fleet = Fleet::new();
+    fleet.reconcile(&cfg, &snapshot, |_| Ok(SlowDrop(Arc::clone(&dropped))));
+
+    for (code, key) in [(28, KeyCode::KEY_ENTER), (96, KeyCode::KEY_KPENTER)] {
+        let (_, press) = fleet
+            .active
+            .get_mut(&id)
+            .unwrap()
+            .engine
+            .keyboard(Input::Press(Control::Key(code)), 1)
+            .unwrap();
+        assert_eq!(fleet.owners.merge(&id, press), [Event::Key(key, true)]);
+    }
+
+    // Shutdown releases both controls and cancels engine state before any
+    // hardware session destructor is allowed to block on worker teardown.
+    assert_eq!(
+        fleet.release_outputs(),
+        [
+            Event::Key(KeyCode::KEY_KPENTER, false),
+            Event::Key(KeyCode::KEY_ENTER, false),
+        ]
+    );
+    assert_eq!(dropped.load(Ordering::SeqCst), 0);
+    assert_eq!(fleet.active.len(), 1);
+
+    // A physical release delivered during teardown is now harmless, and no
+    // stale repeat state can generate another key event.
+    for code in [28, 96] {
+        let (_, release) = fleet
+            .active
+            .get_mut(&id)
+            .unwrap()
+            .engine
+            .keyboard(Input::Release(Control::Key(code)), 2)
+            .unwrap();
+        assert!(fleet.owners.merge(&id, release).is_empty());
+    }
+    assert!(fleet.advance_time(u64::MAX).unwrap().is_empty());
+    assert!(fleet.stop().is_empty());
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn shutdown_cancels_repeat_deadline_before_transport_cleanup() {
+    let tree = Tree::new();
+    managed_remote(&tree, "a", "event1", "hidraw5", "first");
+    let snapshot = tree.scan();
+    let id = devices::id(&snapshot.devices[0]).unwrap();
+    let mut cfg = devices::edit(&Config::initial().unwrap(), &snapshot, "enable", &id).unwrap();
+    cfg.profiles[0].groups[0]
+        .buttons
+        .insert("KEY_A".into(), "KEY_B".into());
+    cfg.profiles[0].groups[0].repeat.insert(
+        "KEY_A".into(),
+        afsun::config::RepeatPolicy::enabled(300, 100),
+    );
+    cfg.validate().unwrap();
+    let mut fleet = Fleet::new();
+    fleet.reconcile(&cfg, &snapshot, |_| Ok("mock transport"));
+
+    let (_, first) = fleet
+        .active
+        .get_mut(&id)
+        .unwrap()
+        .engine
+        .keyboard(Input::Press(Control::Key(30)), 0)
+        .unwrap();
+    assert!(!fleet.owners.merge(&id, first).is_empty());
+    assert!(fleet.next_repeat_us().is_some());
+    let repeated = fleet.advance_time(300_000).unwrap();
+    assert_eq!(
+        repeated,
+        [
+            Event::Key(KeyCode::KEY_B, true),
+            Event::Key(KeyCode::KEY_B, false)
+        ]
+    );
+    assert!(!fleet.next_repeat_us().is_none());
+
+    let releases = fleet.release_outputs();
+    assert!(releases.is_empty(), "repeat taps must already be released");
+    assert_eq!(fleet.active.len(), 1);
+    assert_eq!(fleet.next_repeat_us(), None);
+    let (_, native_repeat) = fleet
+        .active
+        .get_mut(&id)
+        .unwrap()
+        .engine
+        .keyboard(Input::Repeat(Control::Key(30)), 400_000)
+        .unwrap();
+    assert!(native_repeat.is_empty());
+    assert!(fleet.advance_time(u64::MAX).unwrap().is_empty());
+    assert!(fleet.stop().is_empty());
+}
 
 fn managed_remote(tree: &Tree, hid: &str, event: &str, raw: &str, serial: &str) -> PathBuf {
     let dir = remote_fixture(tree, hid, event, serial);

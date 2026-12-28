@@ -83,6 +83,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shutdown_dispatch_releases_main_and_keypad_enter_in_separate_frames() {
+        let events = [
+            Event::Key(K::KEY_ENTER, true),
+            Event::Key(K::KEY_KPENTER, true),
+            Event::Key(K::KEY_KPENTER, false),
+            Event::Key(K::KEY_ENTER, false),
+        ];
+        let mut frames = Vec::new();
+        dispatch(&events, |keyboard, frame| {
+            assert!(keyboard);
+            frames.push(
+                frame
+                    .iter()
+                    .map(|event| (event.event_type().0, event.code(), event.value()))
+                    .collect::<Vec<_>>(),
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            frames,
+            vec![
+                vec![(1, 28, 1)],
+                vec![(1, 96, 1)],
+                vec![(1, 96, 0)],
+                vec![(1, 28, 0)],
+            ]
+        );
+    }
+
+    #[test]
     fn wheel_click_engine_output_has_press_and_release_sync_frames() {
         use crate::{config::Config, engine::Engine, hardware::inventory::Pointer};
 
