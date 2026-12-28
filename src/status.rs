@@ -158,7 +158,9 @@ fn collect_status() -> afsun::Result<StatusReport> {
         let live = live_by_id.get(saved_device.id.as_str()).copied();
         let (state, detail) = device_state(saved_device, live, daemon_running);
         let runtime = if state == DeviceState::Active {
-            match daemon::active_device_settings(&saved_device.id) {
+            let reversal_applicable =
+                saved_device.driver == afsun::hardware::mouse::Mouse::ID || is_remote(saved_device);
+            match daemon::active_device_settings(&saved_device.id, reversal_applicable) {
                 Ok(settings) => settings,
                 Err(error) => {
                     warnings.push(format!(
@@ -640,13 +642,11 @@ fn render(report: &StatusReport, width: usize, color: bool, verbose: bool) -> St
             .unwrap();
         }
     }
-    for warning in &report.warnings {
-        writeln!(
-            out,
-            "Warning: {}",
-            truncate(&single_line(warning), width.saturating_sub(9).max(8))
-        )
-        .unwrap();
+    if !report.warnings.is_empty() {
+        out.push_str("Warnings\n");
+        for warning in &report.warnings {
+            wrap_warning(&mut out, warning, width.max(24));
+        }
     }
     if report.devices.is_empty() {
         if let Some(settings) = &report.global_settings {
@@ -710,16 +710,10 @@ fn render(report: &StatusReport, width: usize, color: bool, verbose: bool) -> St
         return out;
     }
     out.push_str("\nDevices\n");
-    if width < 82 {
+    if width < 70 {
         for device in &report.devices {
-            let name = truncate(&device.display_name, width.saturating_sub(4).max(8));
+            let name = truncate_unique_name(&device.display_name, width.saturating_sub(4).max(8));
             writeln!(out, "• {name}").unwrap();
-            writeln!(
-                out,
-                "  Type: {}",
-                truncate(&device.device_type, width.saturating_sub(8).max(8))
-            )
-            .unwrap();
             writeln!(
                 out,
                 "  Transport: {}",
@@ -742,24 +736,28 @@ fn render(report: &StatusReport, width: usize, color: bool, verbose: bool) -> St
             writeln!(out, "  State: {state}").unwrap();
         }
     } else {
-        let state_width = 25.min(width.saturating_sub(45));
-        let name_width = width
-            .saturating_sub(12 + 19 + state_width + 6)
-            .clamp(12, 34);
+        let name_width = width.saturating_sub(12 + 24 + 16 + 6).max(12);
         writeln!(
             out,
-            "{:<name_width$}  {:<12}  {:<19}  STATE",
-            "DEVICE", "TRANSPORT", "TYPE"
+            "{:<name_width$}  {:<12}  {:<24}  {:<16}",
+            "DEVICE", "TRANSPORT", "STATE", "REVERSAL"
         )
         .unwrap();
         for device in &report.devices {
+            let reversal = match (
+                &device.settings.reversal_control,
+                device.settings.reversal_ms,
+            ) {
+                (Some(control), Some(ms)) => format!("{control} {ms} ms"),
+                _ => "—".into(),
+            };
             writeln!(
                 out,
-                "{}  {:<12}  {:<19}  {}",
-                pad_display(&device.display_name, name_width),
+                "{}  {:<12}  {:<24}  {:<16}",
+                pad_unique_display(&device.display_name, name_width),
                 device.transport,
-                device.device_type,
                 state_text(device, color),
+                reversal,
             )
             .unwrap();
             if let Some(detail) = &device.detail {
@@ -772,120 +770,122 @@ fn render(report: &StatusReport, width: usize, color: bool, verbose: bool) -> St
             }
         }
     }
-    out.push_str("\nEffective configuration\n");
-    let has_dial = report
-        .devices
-        .iter()
-        .any(|device| device.settings.dial_mode.is_some());
-    let has_filter = report
-        .devices
-        .iter()
-        .any(|device| device.settings.reversal_control.is_some());
-    let narrow = width < 82;
-    if narrow {
-        for device in &report.devices {
-            let settings = &device.settings;
-            write!(
-                out,
-                "• {}\n  Profile: {}\n  Group: {}",
-                truncate(&device.display_name, width.saturating_sub(2).max(8)),
-                truncate(&settings.profile, width.saturating_sub(11).max(8)),
-                truncate(&settings.group, width.saturating_sub(9).max(8))
-            )
-            .unwrap();
-            out.push('\n');
-            if let Some(dial) = settings.dial_mode.as_deref().filter(|_| has_dial) {
-                writeln!(
-                    out,
-                    "  Dial mode: {}",
-                    truncate(dial, width.saturating_sub(14).max(8))
-                )
-                .unwrap();
-            }
-            if has_filter
-                && let (Some(control), Some(ms)) =
-                    (&settings.reversal_control, settings.reversal_ms)
-            {
-                writeln!(out, "  {control} reversal: {ms} ms").unwrap();
-            }
-            if verbose {
-                writeln!(
-                    out,
-                    "  Sources: profile {}; group {}; runtime {}",
-                    settings.profile_source,
-                    settings.group_source,
-                    if settings.runtime {
-                        "active"
-                    } else {
-                        "saved only"
-                    }
-                )
-                .unwrap();
-                if has_dial && let Some(source) = &settings.dial_source {
-                    writeln!(out, "  Dial source: {source}").unwrap();
-                }
-                if has_filter && let Some(source) = &settings.reversal_source {
-                    writeln!(out, "  Filter source: {source}").unwrap();
-                }
-            }
-        }
-    } else {
-        let name_width = width.saturating_sub(56).clamp(12, 30);
-        let mut header = format!(
-            "{:<name_width$}  {:<12}  {:<12}",
-            "DEVICE", "PROFILE", "GROUP"
-        );
-        if has_dial {
-            header.push_str("  DIAL MODE  ");
-        }
-        if has_filter {
-            header.push_str("  REVERSAL");
-        }
-        writeln!(out, "{header}").unwrap();
-        for device in &report.devices {
-            let settings = &device.settings;
-            write!(
-                out,
-                "{}  {:<12.12}  {:<12.12}",
-                pad_display(&device.display_name, name_width),
-                truncate(&settings.profile, 12),
-                truncate(&settings.group, 12),
-            )
-            .unwrap();
-            if has_dial {
+    if verbose {
+        out.push_str("\nEffective configuration\n");
+        let has_dial = report
+            .devices
+            .iter()
+            .any(|device| device.settings.dial_mode.is_some());
+        let has_filter = report
+            .devices
+            .iter()
+            .any(|device| device.settings.reversal_control.is_some());
+        let narrow = width < 70;
+        if narrow {
+            for device in &report.devices {
+                let settings = &device.settings;
                 write!(
                     out,
-                    "  {:<10}",
-                    settings.dial_mode.as_deref().map_or("—", |dial| dial)
+                    "• {}\n  Profile: {}\n  Group: {}",
+                    truncate(&device.display_name, width.saturating_sub(2).max(8)),
+                    truncate(&settings.profile, width.saturating_sub(11).max(8)),
+                    truncate(&settings.group, width.saturating_sub(9).max(8))
                 )
                 .unwrap();
+                out.push('\n');
+                if let Some(dial) = settings.dial_mode.as_deref().filter(|_| has_dial) {
+                    writeln!(
+                        out,
+                        "  Dial mode: {}",
+                        truncate(dial, width.saturating_sub(14).max(8))
+                    )
+                    .unwrap();
+                }
+                if has_filter
+                    && let (Some(control), Some(ms)) =
+                        (&settings.reversal_control, settings.reversal_ms)
+                {
+                    writeln!(out, "  {control} reversal: {ms} ms").unwrap();
+                }
+                if verbose {
+                    writeln!(
+                        out,
+                        "  Sources: profile {}; group {}; runtime {}",
+                        settings.profile_source,
+                        settings.group_source,
+                        if settings.runtime {
+                            "active"
+                        } else {
+                            "saved only"
+                        }
+                    )
+                    .unwrap();
+                    if has_dial && let Some(source) = &settings.dial_source {
+                        writeln!(out, "  Dial source: {source}").unwrap();
+                    }
+                    if has_filter && let Some(source) = &settings.reversal_source {
+                        writeln!(out, "  Filter source: {source}").unwrap();
+                    }
+                }
+            }
+        } else {
+            let name_width = width.saturating_sub(56).clamp(12, 30);
+            let mut header = format!(
+                "{:<name_width$}  {:<12}  {:<12}",
+                "DEVICE", "PROFILE", "GROUP"
+            );
+            if has_dial {
+                header.push_str("  DIAL MODE  ");
             }
             if has_filter {
-                let filter = match (&settings.reversal_control, settings.reversal_ms) {
-                    (Some(control), Some(ms)) => format!("{control} {ms} ms"),
-                    _ => "—".into(),
-                };
-                write!(out, "  {filter}").unwrap();
+                header.push_str("  REVERSAL");
             }
-            out.push('\n');
-            if verbose {
-                writeln!(
+            writeln!(out, "{header}").unwrap();
+            for device in &report.devices {
+                let settings = &device.settings;
+                write!(
                     out,
-                    "  Sources: profile {}; group {}; runtime {}",
-                    settings.profile_source,
-                    settings.group_source,
-                    if settings.runtime {
-                        "active"
-                    } else {
-                        "saved only"
-                    }
+                    "{}  {:<12.12}  {:<12.12}",
+                    pad_display(&device.display_name, name_width),
+                    truncate(&settings.profile, 12),
+                    truncate(&settings.group, 12),
                 )
                 .unwrap();
-                if has_dial && let Some(source) = &settings.dial_source {
-                    writeln!(out, "  Dial source: {source}").unwrap();
+                if has_dial {
+                    write!(
+                        out,
+                        "  {:<10}",
+                        settings.dial_mode.as_deref().map_or("—", |dial| dial)
+                    )
+                    .unwrap();
                 }
-                if has_filter && let Some(source) = &settings.reversal_source {
-                    writeln!(out, "  Filter source: {source}").unwrap();
+                if has_filter {
+                    let filter = match (&settings.reversal_control, settings.reversal_ms) {
+                        (Some(control), Some(ms)) => format!("{control} {ms} ms"),
+                        _ => "—".into(),
+                    };
+                    write!(out, "  {filter}").unwrap();
+                }
+                out.push('\n');
+                if verbose {
+                    writeln!(
+                        out,
+                        "  Sources: profile {}; group {}; runtime {}",
+                        settings.profile_source,
+                        settings.group_source,
+                        if settings.runtime {
+                            "active"
+                        } else {
+                            "saved only"
+                        }
+                    )
+                    .unwrap();
+                    if has_dial && let Some(source) = &settings.dial_source {
+                        writeln!(out, "  Dial source: {source}").unwrap();
+                    }
+                    if has_filter && let Some(source) = &settings.reversal_source {
+                        writeln!(out, "  Filter source: {source}").unwrap();
+                    }
                 }
             }
         }
@@ -893,6 +893,7 @@ fn render(report: &StatusReport, width: usize, color: bool, verbose: bool) -> St
     let remotes = report
         .devices
         .iter()
+        .filter(|device| verbose || device.state == DeviceState::Active)
         .filter_map(|device| device.remote.as_ref().map(|remote| (device, remote)));
     let remotes = remotes.collect::<Vec<_>>();
     if !remotes.is_empty() {
@@ -912,27 +913,44 @@ fn render(report: &StatusReport, width: usize, color: bool, verbose: bool) -> St
                 },
                 |action| action.clone(),
             );
-            writeln!(
-                out,
-                "• {} · {}",
-                truncate(&device.display_name, width.saturating_sub(4).max(8)),
-                mode
-            )
-            .unwrap();
-            writeln!(
-                out,
-                "  Controls: {}",
-                truncate(&remote.configured_controls, width.saturating_sub(12).max(8))
-            )
-            .unwrap();
-            writeln!(
-                out,
-                "  Center action: {}",
-                truncate(&center, width.saturating_sub(17).max(8))
-            )
-            .unwrap();
-            if !remote.runtime_controls_available {
-                out.push_str("  (configured controls; runtime unavailable)\n");
+            if width < 96 {
+                writeln!(
+                    out,
+                    "• {} · {}\n  Dial: {} · Center: {}",
+                    truncate_unique_name(&device.display_name, width.saturating_sub(4).max(8)),
+                    mode,
+                    device.settings.dial_mode.as_deref().unwrap_or("active"),
+                    truncate(&center, width.saturating_sub(12).max(8))
+                )
+                .unwrap();
+            } else {
+                writeln!(
+                    out,
+                    "• {} · {} · dial {} · center {}",
+                    truncate_unique_name(&device.display_name, width.saturating_sub(4).max(8)),
+                    mode,
+                    device.settings.dial_mode.as_deref().unwrap_or("active"),
+                    center
+                )
+                .unwrap();
+            }
+            if verbose {
+                writeln!(
+                    out,
+                    "  Controls: {}",
+                    truncate(&remote.configured_controls, width.saturating_sub(12).max(8))
+                )
+                .unwrap();
+                if !remote.runtime_controls_available {
+                    out.push_str("  Configured controls; runtime unavailable\n");
+                }
+            } else {
+                writeln!(
+                    out,
+                    "  Controls: {}",
+                    truncate(&remote.configured_controls, width.saturating_sub(12).max(8))
+                )
+                .unwrap();
             }
         }
     }
@@ -999,8 +1017,54 @@ fn pad_display(value: &str, width: usize) -> String {
     format!("{value}{}", " ".repeat(width.saturating_sub(used)))
 }
 
+fn pad_unique_display(value: &str, width: usize) -> String {
+    let value = truncate_unique_name(value, width);
+    let used = UnicodeWidthStr::width(value.as_str());
+    format!("{value}{}", " ".repeat(width.saturating_sub(used)))
+}
+
 fn single_line(value: &str) -> String {
     value.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn truncate_unique_name(value: &str, width: usize) -> String {
+    if UnicodeWidthStr::width(value) <= width {
+        return value.to_owned();
+    }
+    if let Some((base, suffix)) = value.rsplit_once(" (")
+        && suffix.ends_with(')')
+    {
+        let suffix = format!(" ({suffix}");
+        let suffix_width = UnicodeWidthStr::width(suffix.as_str());
+        if suffix_width < width {
+            return format!("{}{}", truncate(base, width - suffix_width), suffix);
+        }
+    }
+    truncate(value, width)
+}
+
+fn wrap_warning(out: &mut String, warning: &str, width: usize) {
+    let prefix = "• ";
+    let continuation = "  ";
+    let text = single_line(warning);
+    let mut line = String::from(prefix);
+    let mut used = UnicodeWidthStr::width(prefix);
+    for word in text.split_whitespace() {
+        let word_width = UnicodeWidthStr::width(word);
+        if used > UnicodeWidthStr::width(continuation) && used + 1 + word_width > width {
+            out.push_str(&line);
+            out.push('\n');
+            line = String::from(continuation);
+            used = UnicodeWidthStr::width(continuation);
+        } else if used > UnicodeWidthStr::width(prefix) {
+            line.push(' ');
+            used += 1;
+        }
+        line.push_str(word);
+        used += word_width;
+    }
+    out.push_str(&line);
+    out.push('\n');
 }
 
 #[cfg(test)]
@@ -1076,7 +1140,6 @@ mod tests {
         assert!(!wide.contains("long-id-a"));
         let narrow = render(&report, 45, false, false);
         assert!(narrow.contains("Transport: USB"));
-        assert!(narrow.contains("Type: Keyboard"));
         assert!(narrow.contains("Disconnected"));
         assert!(!narrow.contains("long-id-b"));
         report.devices[0].display_name = "鍵盤 — Очень длинное device name".into();
@@ -1133,6 +1196,14 @@ mod tests {
             center_action: Some("dial.next_mode".into()),
         });
         disambiguate_names(&mut devices);
+        devices.sort_by_key(|device| match device.state {
+            DeviceState::Active => 0,
+            DeviceState::Paused
+            | DeviceState::PermissionRequired
+            | DeviceState::DriverActivationFailed => 1,
+            DeviceState::Disconnected => 2,
+            DeviceState::Disabled => 3,
+        });
         assert_ne!(devices[0].display_name, devices[1].display_name);
         assert!(devices[0].display_name.contains("USB"));
         assert!(devices[1].display_name.contains("Bluetooth"));
@@ -1155,6 +1226,62 @@ mod tests {
         assert!(text.contains("Standard HID"));
         assert!(text.contains("Vendor Mode"));
         assert!(text.contains("K1–K11 (DIAL_PRESS)"));
+    }
+
+    #[test]
+    fn compact_table_at_eighty_columns_preserves_duplicate_name_suffixes() {
+        let one = truncate_unique_name("Shortcut Remote — Bluetooth (1)", 22);
+        let two = truncate_unique_name("Shortcut Remote — Bluetooth (2)", 22);
+        assert_ne!(one, two);
+        assert!(one.ends_with("(1)"));
+        assert!(two.ends_with("(2)"));
+        assert!(pad_unique_display("Shortcut Remote — Bluetooth (1)", 22).ends_with("(1)"));
+        let mut devices = vec![
+            device("Shortcut Remote", "id-1", "remote-usb", DeviceState::Active),
+            device("Shortcut Remote", "id-2", "remote-usb", DeviceState::Active),
+        ];
+        for item in &mut devices {
+            item.transport = "Bluetooth".into();
+        }
+        disambiguate_names(&mut devices);
+        let report = StatusReport {
+            schema_version: 1,
+            daemon_running: true,
+            managed_mode: true,
+            enrolled_devices: 2,
+            active_devices: Some(2),
+            paused_devices: 0,
+            disconnected_devices: 0,
+            disabled_devices: 0,
+            permission_required_devices: 0,
+            activation_failed_devices: 0,
+            warnings: vec![],
+            global_settings: None,
+            devices,
+        };
+        let text = render(&report, 80, false, false);
+        assert!(text.contains("(1)"));
+        assert!(text.contains("(2)"));
+        assert!(text.contains("REVERSAL"));
+    }
+
+    #[test]
+    fn long_warnings_wrap_without_truncating_the_error() {
+        let mut output = String::new();
+        wrap_warning(
+            &mut output,
+            "keyboard access unavailable because permissions are missing",
+            32,
+        );
+        assert_eq!(
+            output.split_whitespace().collect::<Vec<_>>().join(" "),
+            "• keyboard access unavailable because permissions are missing"
+        );
+        assert!(
+            output
+                .lines()
+                .all(|line| UnicodeWidthStr::width(line) <= 32)
+        );
     }
 
     #[test]
@@ -1259,6 +1386,55 @@ mod tests {
         assert!(info.configured_controls.contains("K1–K11 (DIAL_PRESS)"));
         assert!(!info.runtime_controls_available);
         assert_eq!(remote.settings.reversal_ms, Some(200));
+    }
+
+    #[test]
+    fn active_keyboard_settings_come_from_runtime_and_have_no_filter() {
+        let config = Config::initial().unwrap();
+        for id in ["hp-keyboard", "mosart-keyboard"] {
+            let saved = SavedDevice {
+                id: id.into(),
+                identity_policy: Default::default(),
+                driver: afsun::hardware::keyboard::Keyboard::ID.into(),
+                remote_mode: RemoteMode::StandardHid,
+                name: id.into(),
+                enabled: true,
+                profile: config.active_profile.clone(),
+                group: None,
+                dial: None,
+                bindings: Default::default(),
+                repeat: Default::default(),
+                cycles: Default::default(),
+                cycle_repeat: Default::default(),
+                disabled_cycles: Default::default(),
+                reversal_ms: None,
+            };
+            let runtime = daemon::parse_runtime_device_settings(
+                &format!("{id}\tpersonal\tdrawing\tzoom\t"),
+                id,
+                false,
+            )
+            .unwrap()
+            .unwrap();
+            let shown = make_device(
+                &config,
+                &saved,
+                DeviceState::Active,
+                None,
+                Some("configured controls: keyboard keys".into()),
+                Some(runtime),
+            );
+            assert!(shown.settings.runtime);
+            assert_eq!(shown.settings.profile, "personal");
+            assert_eq!(shown.settings.group, "drawing");
+            assert_eq!(shown.settings.dial_mode, None);
+            assert_eq!(shown.settings.reversal_ms, None);
+            let value = serde_json::to_value(shown).unwrap();
+            assert_eq!(value["settings"]["runtime"], true);
+            assert_eq!(value["settings"]["profile"], "personal");
+            assert_eq!(value["settings"]["group"], "drawing");
+            assert_eq!(value["settings"]["reversal_ms"], serde_json::Value::Null);
+        }
     }
 
     #[test]

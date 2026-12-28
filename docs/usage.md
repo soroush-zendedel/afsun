@@ -94,39 +94,30 @@ afsun status --verbose
 afsun status --json
 ```
 
-A wide terminal uses aligned columns. This is a representative example with
-illustrative device names and counts:
+A terminal at 80 columns uses one compact device table. Names and counts below
+are illustrative:
 
 ```text
 Afsun status
 Service: Running
-Devices: 5 enrolled · 5 active · 0 paused · 0 disconnected · 0 disabled
+Devices: 5 enrolled · 5 active
+Paused: 0 · disconnected: 0 · disabled: 0
 
 Devices
-DEVICE                          TRANSPORT     TYPE                 STATE
-HP Business Slim Keyboard       USB           Keyboard             Active
-HP USB Optical Mouse            USB           Mouse                Active
-MOSART keyboard                 USB receiver  Receiver keyboard    Active
-MOSART mouse                    USB receiver  Receiver mouse       Active
-Shortcut Remote — Bluetooth     Bluetooth     Shortcut remote      Active
-
-Effective configuration
-DEVICE                          PROFILE       GROUP         DIAL MODE   REVERSAL
-HP Business Slim Keyboard       personal      default       —           —
-HP USB Optical Mouse            personal      default       —           wheel 10 ms
-MOSART keyboard                 personal      default       —           —
-MOSART mouse                    personal      default       —           wheel 10 ms
-Shortcut Remote — Bluetooth     personal      drawing       scroll      dial 200 ms
+DEVICE                  TRANSPORT     STATE                     REVERSAL
+HP Business Slim Key…   USB           Active                    —
+HP USB Optical Mouse    USB           Active                    wheel 10 ms
+MOSART keyboard         USB receiver  Active                    —
+MOSART mouse            USB receiver  Active                    wheel 10 ms
+Shortcut Remote — Blu…  Bluetooth     Active                    dial 200 ms
 
 Shortcut remotes
 • Shortcut Remote — Bluetooth · Vendor Mode
+  Dial: scroll · Center: dial.next_mode
   Controls: K1–K11 (DIAL_PRESS) and dial turns
-  Center action: dial.next_mode
 ```
 
-On a narrow terminal, the device list switches to one device per compact
-block. This excerpt shows the layout; configuration and remote summaries
-follow it in the command output:
+Terminals narrower than 70 columns use stacked device rows. Example:
 
 ```text
 Afsun status
@@ -135,11 +126,9 @@ Devices: 2 enrolled · 1 active · 0 paused · 1 disconnected · 0 disabled
 
 Devices
 • Shortcut Remote — Bluetooth
-  Type: Shortcut remote
   Transport: Bluetooth
   State: Active
 • MOSART keyboard
-  Type: Receiver keyboard
   Transport: USB receiver
   State: Disconnected — no current inventory…
 ```

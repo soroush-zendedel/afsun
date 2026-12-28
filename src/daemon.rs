@@ -127,28 +127,43 @@ pub(crate) fn managed_device_states() -> Result<Vec<ManagedDeviceState>> {
     parse_managed_device_states(&response)
 }
 
-pub(crate) fn active_device_settings(id: &str) -> Result<Option<RuntimeDeviceSettings>> {
+pub(crate) fn active_device_settings(
+    id: &str,
+    reversal_applicable: bool,
+) -> Result<Option<RuntimeDeviceSettings>> {
     let response = read_only_request(&format!("wizard runtime {id}"))?;
-    parse_runtime_device_settings(&response, id)
+    parse_runtime_device_settings(&response, id, reversal_applicable)
 }
 
-fn parse_runtime_device_settings(
+pub(crate) fn parse_runtime_device_settings(
     response: &str,
     expected_id: &str,
+    reversal_applicable: bool,
 ) -> Result<Option<RuntimeDeviceSettings>> {
     if response.trim() == "unavailable" {
         return Ok(None);
     }
-    let fields = response.trim_end().split('\t').collect::<Vec<_>>();
-    if fields.len() != 5 {
+    // The final reversal field is deliberately empty for keyboard sessions.
+    // Strip line terminators only; trim_end() also removes the tab delimiter.
+    let fields = response
+        .trim_end_matches(['\r', '\n'])
+        .split('\t')
+        .collect::<Vec<_>>();
+    if !(4..=5).contains(&fields.len()) {
         return Err("malformed active-device settings response".into());
+    }
+    if reversal_applicable && (fields.len() != 5 || fields[4].is_empty()) {
+        return Err("active device is missing its effective reversal window".into());
+    }
+    if !reversal_applicable && fields.get(4).is_some_and(|value| !value.is_empty()) {
+        return Err("non-filter device returned a reversal window".into());
     }
     let settings = RuntimeDeviceSettings {
         id: fields[0].into(),
         profile: fields[1].into(),
         group: fields[2].into(),
         dial: fields[3].into(),
-        reversal_ms: if fields[4].is_empty() {
+        reversal_ms: if fields.get(4).is_none_or(|value| value.is_empty()) {
             None
         } else {
             Some(fields[4].parse()?)
@@ -1577,12 +1592,12 @@ mod tests {
     #[test]
     fn runtime_device_state_protocol_distinguishes_active_and_unavailable_settings() {
         assert!(
-            parse_runtime_device_settings("unavailable", "id-1")
+            parse_runtime_device_settings("unavailable", "id-1", true)
                 .unwrap()
                 .is_none()
         );
         let settings =
-            parse_runtime_device_settings("id-1\tpersonal\tdrawing\tscroll\t200", "id-1")
+            parse_runtime_device_settings("id-1\tpersonal\tdrawing\tscroll\t200", "id-1", true)
                 .unwrap()
                 .unwrap();
         assert_eq!(settings.id, "id-1");
@@ -1590,10 +1605,26 @@ mod tests {
         assert_eq!(settings.group, "drawing");
         assert_eq!(settings.dial, "scroll");
         assert_eq!(settings.reversal_ms, Some(200));
-        assert!(parse_runtime_device_settings("id-1\tpersonal", "id-1").is_err());
+        for response in [
+            "keyboard-id\tpersonal\tmain\tzoom",
+            "keyboard-id\tpersonal\tmain\tzoom\t",
+            "keyboard-id\tpersonal\tmain\tzoom\t\n",
+        ] {
+            let keyboard = parse_runtime_device_settings(response, "keyboard-id", false).unwrap();
+            assert_eq!(keyboard.unwrap().reversal_ms, None);
+        }
+        assert!(parse_runtime_device_settings("id-1\tpersonal", "id-1", true).is_err());
         assert!(
-            parse_runtime_device_settings("different\tpersonal\tdrawing\tscroll\t200", "id-1")
-                .is_err()
+            parse_runtime_device_settings("id-1\tpersonal\tmain\tzoom\tbad", "id-1", true).is_err()
+        );
+        assert!(parse_runtime_device_settings("id-1\tpersonal\tmain\tzoom", "id-1", true).is_err());
+        assert!(
+            parse_runtime_device_settings(
+                "different\tpersonal\tdrawing\tscroll\t200",
+                "id-1",
+                true
+            )
+            .is_err()
         );
     }
 

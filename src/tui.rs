@@ -437,7 +437,14 @@ fn binding_label(row: &BindingRow, width: usize) -> String {
 }
 
 fn device_overview(row: &DeviceRow, cfg: &Config) -> Result<String> {
-    let runtime = daemon::active_device_settings(&row.id).ok().flatten();
+    let reversal_applicable = row.driver.as_deref().is_some_and(|driver| {
+        driver == afsun::hardware::mouse::Mouse::ID
+            || driver == afsun::hardware::RemoteDriver::ID
+            || driver == afsun::hardware::RemoteDriver::BLUETOOTH_ID
+    });
+    let runtime = daemon::active_device_settings(&row.id, reversal_applicable)
+        .ok()
+        .flatten();
     device_overview_data(row, cfg, runtime.as_ref())
 }
 
