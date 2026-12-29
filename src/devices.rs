@@ -1424,12 +1424,15 @@ pub fn target_shared_binding_repeat_edit(
             group.cycles.remove(control);
             group.cycle_repeat.remove(control);
             group.macros.remove(control);
-            for mode in &mut profile.modes {
-                if control == "+" {
-                    mode.clockwise = value.into();
-                } else {
-                    mode.counterclockwise = value.into();
-                }
+            let mode = profile
+                .modes
+                .iter_mut()
+                .find(|mode| mode.name == profile.mode)
+                .ok_or("active profile dial mode is unavailable")?;
+            if control == "+" {
+                mode.clockwise = value.into();
+            } else {
+                mode.counterclockwise = value.into();
             }
         } else {
             let group = profile

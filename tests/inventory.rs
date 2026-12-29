@@ -2339,7 +2339,8 @@ fn dial_device_profile_bindings_persist_and_follow_the_selected_mode() {
 #[test]
 fn shared_dial_bindings_update_modes_without_becoming_group_buttons() {
     let mut cfg = Config::initial().unwrap();
-    let original = cfg.profiles[0].modes[0].clone();
+    let active_mode = cfg.profiles[0].mode.clone();
+    let original_modes = cfg.profiles[0].modes.clone();
     cfg = devices::target_shared_binding_repeat_edit(
         &cfg,
         "personal",
@@ -2361,17 +2362,21 @@ fn shared_dial_bindings_update_modes_without_becoming_group_buttons() {
     let profile = &cfg.profiles[0];
     assert!(!profile.groups[0].buttons.contains_key("+"));
     assert!(!profile.groups[0].buttons.contains_key("-"));
-    assert!(profile.modes.iter().all(|mode| mode.clockwise == "KEY_A"));
-    assert!(
-        profile
-            .modes
-            .iter()
-            .all(|mode| mode.counterclockwise == "KEY_B")
-    );
-    assert_ne!(original.clockwise, profile.modes[0].clockwise);
+    for mode in &profile.modes {
+        if mode.name == active_mode {
+            assert_eq!(mode.clockwise, "KEY_A");
+            assert_eq!(mode.counterclockwise, "KEY_B");
+        } else {
+            let original = original_modes
+                .iter()
+                .find(|original| original.name == mode.name)
+                .unwrap();
+            assert_eq!(mode.clockwise, original.clockwise);
+            assert_eq!(mode.counterclockwise, original.counterclockwise);
+        }
+    }
 
     let mut engine = afsun::engine::Engine::new(cfg);
-    engine.select("dial", "zoom").unwrap();
     assert_eq!(
         engine.press("+", 10_000).unwrap(),
         [
