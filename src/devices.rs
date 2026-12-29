@@ -584,7 +584,9 @@ impl SavedDevice {
                     group.cycles.remove(binding.0);
                     group.cycle_repeat.remove(binding.0);
                     group.macros.remove(binding.0);
-                    group.buttons.insert(binding.0.clone(), binding.1.clone());
+                    if !matches!(binding.0.as_str(), "+" | "-") {
+                        group.buttons.insert(binding.0.clone(), binding.1.clone());
+                    }
                 }
                 if binding.0 == "DIAL_PRESS" {
                     profile.center = binding.1.clone();
@@ -663,7 +665,9 @@ impl SavedDevice {
                     group.cycles.remove(binding.0);
                     group.cycle_repeat.remove(binding.0);
                     group.macros.remove(binding.0);
-                    group.buttons.insert(binding.0.clone(), binding.1.clone());
+                    if !matches!(binding.0.as_str(), "+" | "-") {
+                        group.buttons.insert(binding.0.clone(), binding.1.clone());
+                    }
                 }
                 match binding.0.as_str() {
                     "DIAL_PRESS" => profile.center = binding.1.clone(),
@@ -1384,34 +1388,76 @@ pub fn target_shared_binding_repeat_edit(
 ) -> Result<Config> {
     let mut next = cfg.clone();
     let profile_name = profile.to_owned();
+    let dial_control = matches!(control, "+" | "-");
+    if dial_control
+        && next.devices.iter().flatten().any(|device| {
+            device.enabled
+                && (device.profile == profile_name || device.profile_order.contains(&profile_name))
+                && !binding_control_supported(&device.driver, control)
+        })
+    {
+        return Err(format!(
+            "control {control} is not supported by every enabled device using profile {profile_name}"
+        )
+        .into());
+    }
     {
         let profile = next
             .profiles
             .iter_mut()
             .find(|candidate| candidate.name == profile_name)
             .ok_or("unknown profile")?;
-        let group = profile
-            .groups
-            .iter_mut()
-            .find(|candidate| candidate.name == group)
-            .ok_or("unknown group")?;
-        if let Some(value) = value.filter(|value| *value != "inherit") {
+        if dial_control {
+            let group = profile
+                .groups
+                .iter_mut()
+                .find(|candidate| candidate.name == group)
+                .ok_or("unknown group")?;
+            if repeat.is_some() {
+                return Err("dial directions do not support repeat policies".into());
+            }
+            let value = value
+                .filter(|value| *value != "inherit")
+                .ok_or("dial directions are profile-mode bindings and cannot inherit")?;
             crate::engine::action(value)?;
-            group.cycles.remove(control);
-            group.cycle_repeat.remove(control);
-            group.macros.remove(control);
-            group.buttons.insert(control.into(), value.into());
-        } else {
             group.buttons.remove(control);
             group.cycles.remove(control);
             group.cycle_repeat.remove(control);
             group.macros.remove(control);
-        }
-        if let Some(policy) = repeat {
-            if let Some(policy) = policy {
-                group.repeat.insert(control.into(), policy);
+            let mode = profile
+                .modes
+                .iter_mut()
+                .find(|mode| mode.name == profile.mode)
+                .ok_or("active profile dial mode is unavailable")?;
+            if control == "+" {
+                mode.clockwise = value.into();
             } else {
-                group.repeat.remove(control);
+                mode.counterclockwise = value.into();
+            }
+        } else {
+            let group = profile
+                .groups
+                .iter_mut()
+                .find(|candidate| candidate.name == group)
+                .ok_or("unknown group")?;
+            if let Some(value) = value.filter(|value| *value != "inherit") {
+                crate::engine::action(value)?;
+                group.cycles.remove(control);
+                group.cycle_repeat.remove(control);
+                group.macros.remove(control);
+                group.buttons.insert(control.into(), value.into());
+            } else {
+                group.buttons.remove(control);
+                group.cycles.remove(control);
+                group.cycle_repeat.remove(control);
+                group.macros.remove(control);
+            }
+            if let Some(policy) = repeat {
+                if let Some(policy) = policy {
+                    group.repeat.insert(control.into(), policy);
+                } else {
+                    group.repeat.remove(control);
+                }
             }
         }
     }

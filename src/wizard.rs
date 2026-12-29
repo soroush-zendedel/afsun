@@ -23,6 +23,9 @@ pub(crate) fn capture_candidate(input: &Input) -> Option<String> {
         Input::Turn(Control::Dial, direction) if *direction != 0 => {
             Some(if *direction > 0 { "+" } else { "-" }.into())
         }
+        Input::TurnAt(Control::Dial, direction, _) if *direction != 0 => {
+            Some(if *direction > 0 { "+" } else { "-" }.into())
+        }
         Input::PointerFrame(frame) => {
             if let Some(Pointer::Button { code, down: true }) = frame
                 .iter()
@@ -39,7 +42,11 @@ pub(crate) fn capture_candidate(input: &Input) -> Option<String> {
                 .max_by_key(|(code, _)| u8::from(matches!(code, 11 | 12)))
                 .map(|(code, value)| afsun::engine::mouse::direction(code, value).to_owned())
         }
-        Input::Press(_) | Input::Release(_) | Input::Repeat(_) | Input::Turn(_, _) => None,
+        Input::Press(_)
+        | Input::Release(_)
+        | Input::Repeat(_)
+        | Input::Turn(_, _)
+        | Input::TurnAt(_, _, _) => None,
     }
 }
 

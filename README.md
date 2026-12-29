@@ -1,4 +1,4 @@
-# Afsun — Make every button programmable.
+# Afsun v0.1.0-beta.1 — Make every button programmable.
 
 A programmable input remapper and automation engine for Linux.
 
@@ -8,12 +8,17 @@ backwards, repeat an action while a control is held, or run a short input
 sequence from one press. Afsun is terminal-first and runs as an ordinary user
 after explicit device permission setup.
 
-[**Download Afsun v0.1.0-alpha.3**](https://github.com/soroush-zendedel/afsun/releases/tag/v0.1.0-alpha.3)
+[**Download Afsun v0.1.0-beta.1**](https://github.com/soroush-zendedel/afsun/releases/tag/v0.1.0-beta.1)
+
+The first beta brings Afsun's Linux input remapping and automation features
+together with independent device profiles, macros, cycles, repeat, named
+command execution, and optional native notifications. Hardware-bound external
+keyboard access remains explicitly experimental.
 
 **Physical presence. Programmable access.**
 
-Alpha.3 adds optional experimental hardware-bound external keyboard access
-for explicitly authorized local applications. Removing the selected device
+Optional experimental hardware-bound external keyboard access is available to
+explicitly authorized local applications. Removing the selected device
 revokes that access after disconnection detection.
 
 ## What it supports
@@ -116,10 +121,10 @@ documented in [the operator guide](docs/usage.md#status-and-device-health).
 
 Binary archives and Debian packages are published on the
 [Afsun GitHub Releases page](https://github.com/soroush-zendedel/afsun/releases).
-The v0.1.0-alpha.3 release provides x86_64 and AArch64 Linux archives and
+The v0.1.0-beta.1 release provides x86_64 and AArch64 Linux archives and
 Debian packages, plus SHA-256 checksums. See the
-[alpha.3 release notes](docs/releases/v0.1.0-alpha.3.md) and
-[validation record](docs/releases/v0.1.0-alpha.3-validation.md).
+[beta.1 release notes](docs/releases/v0.1.0-beta.1.md) and
+[validation record](docs/releases/v0.1.0-beta.1-validation.md).
 
 For the user-local archive, download the matching x86_64 or AArch64 archive,
 verify it against SHA256SUMS, extract it, then run install.sh as your regular
@@ -174,6 +179,15 @@ center edges. The Bluetooth remote's preferred 200 ms dial filter is a
 device-specific owner setting; the default remains 10 ms. USB remote filter
 settings are independent. These reports do not establish behavior on all
 hardware revisions or unrestricted simultaneous-button rollover.
+
+For the dial correction on the beta branch, the owner confirmed that
+profile-specific `+` and `-` binding configuration now works and that
+direction reversal accuracy improved. Normal and rapid rotation are
+satisfactory in daily use. Extremely rapid reversals may still occasionally
+be missed; this beta does not claim that all reversal issues are eliminated.
+Bluetooth Vendor Mode dial reports retain their monotonic notification receipt
+timestamps through batching so the configured filter can evaluate observed
+report spacing. Afsun does not infer a direction absent from hardware reports.
 
 For Stage 16, the owner also reported physically validating one sequential
 macro that typed `clear` character by character and then pressed Enter. That
@@ -291,12 +305,17 @@ can indirectly enter shell commands. Use an empty editor, never a sensitive
 application. Read the [security and downgrade guidance](docs/releases/v0.1.0-alpha.3.md)
 before opting in.
 
-## Alpha.2 release notes
+## Earlier release notes
 
-The [v0.1.0-alpha.2 release notes](docs/releases/v0.1.0-alpha.2.md) summarize
-the changes, compatibility, security behavior, and limitations. The
-[validation report](docs/releases/v0.1.0-alpha.2-validation.md) separates
-owner-confirmed hardware observations from automated checks.
+The [v0.1.0-beta.1 release notes](docs/releases/v0.1.0-beta.1.md) summarize
+this first beta. Earlier releases remain available:
+
+- [v0.1.0-alpha.3](docs/releases/v0.1.0-alpha.3.md)
+- [v0.1.0-alpha.2](docs/releases/v0.1.0-alpha.2.md)
+- [v0.1.0-alpha.1](docs/releases/v0.1.0-alpha.1.md)
+
+The alpha.2 release notes and validation report preserve the compatibility
+details and evidence status for that release.
 
 ## Build from source
 

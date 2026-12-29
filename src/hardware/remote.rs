@@ -307,6 +307,8 @@ pub fn binding(input: Input) -> io::Result<(&'static str, bool)> {
         }
         Input::Turn(Control::Dial, 1) => Ok(("+", true)),
         Input::Turn(Control::Dial, -1) => Ok(("-", true)),
+        Input::TurnAt(Control::Dial, direction, _) if direction > 0 => Ok(("+", true)),
+        Input::TurnAt(Control::Dial, direction, _) if direction < 0 => Ok(("-", true)),
         _ => Err(io::ErrorKind::InvalidData.into()),
     }
 }

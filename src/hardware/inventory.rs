@@ -1,7 +1,7 @@
 //! Metadata-only discovery. No device nodes are opened here.
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::{fs, io};
+use std::{fs, io, time::Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Identity {
@@ -114,6 +114,8 @@ pub enum Input {
     Press(Control),
     Release(Control),
     Turn(Control, i32),
+    /// Dial turn timestamped when a queued transport report was received.
+    TurnAt(Control, i32, Instant),
 }
 
 /// Verification must be metadata-only. Open must revalidate the selected

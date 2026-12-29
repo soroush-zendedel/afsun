@@ -91,8 +91,11 @@ Mouse wheel filtering remains 10 ms on that setup. These are owner-selected
 device values, not universal defaults: the application and profile default
 remain 10 ms. The two remote transport enrollments can share the same profile
 while the Bluetooth device has its own `reversal_ms = 200` override. Bluetooth
-host timestamps are taken when reports are dispatched, so delivery batching
-can make the observed interval differ from physical encoder timing.
+Vendor Mode captures a monotonic host timestamp when each GATT notification is
+received and preserves it through the session queue, so draining a batch does
+not collapse the spacing between reports. This remains a host receipt time,
+not an encoder or radio hardware timestamp; BlueZ scheduling can still affect
+it. Direct-read paths continue to use dispatch-time timestamps.
 
 ## More cautious direction confirmation
 
