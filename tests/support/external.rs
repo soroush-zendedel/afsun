@@ -506,3 +506,18 @@ fn bounded_socket_round_trips_with_inventory_revalidation() {
     assert!(state[0].last_cleanup.is_some());
     assert_eq!(state[0].virtual_keyboard, "absent");
 }
+
+#[test]
+fn pending_approval_cannot_be_replayed_on_a_new_connection() {
+    let mut h = Harness::new(false);
+    let old = h.open();
+    h.server.revoke(&h.id).unwrap();
+    h.socket = Harness::connect(&h.tree);
+    Harness::pump(&mut h.server, &h.cfg);
+    let fresh = h.open();
+    assert_ne!(old, fresh);
+    assert!(h.server.approve(&h.cfg, &h.id, &old).is_err());
+    assert_eq!(h.trace.borrow().created, 0);
+    h.server.approve(&h.cfg, &h.id, &fresh).unwrap();
+    assert_eq!(h.read()["ok"], true);
+}

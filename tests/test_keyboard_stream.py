@@ -78,7 +78,7 @@ class StreamingTests(unittest.TestCase):
                 k.positive(value)
 
     def test_fake_endpoint_lifecycle(self):
-        for mode in ['eof', 'delay-revoke', 'stream-revoke', 'reject', 'disconnect', 'interrupt']:
+        for mode in ['eof', 'delay-revoke', 'stream-revoke', 'reject', 'disconnect', 'interrupt', 'terminate']:
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as root:
                 listener = socket.socket(socket.AF_UNIX)
                 path = root + '/external.sock'
@@ -125,9 +125,9 @@ class StreamingTests(unittest.TestCase):
                                             'device', '--socket', path, '--start-delay',
                                             '2' if mode == 'delay-revoke' else '0'],
                                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                if mode == 'interrupt':
+                if mode in ['interrupt', 'terminate']:
                     self.assertTrue(ready.wait(2))
-                    process.send_signal(__import__('signal').SIGINT)
+                    process.send_signal(__import__('signal').SIGINT if mode == 'interrupt' else __import__('signal').SIGTERM)
                     out, err = process.communicate(timeout=3)
                 else:
                     out, err = process.communicate(b'abc', timeout=4)
@@ -142,6 +142,8 @@ class StreamingTests(unittest.TestCase):
                 else:
                     self.assertNotEqual(process.returncode, 0)
                     self.assertLessEqual(operations.count('tap'), 1)
+                    if mode in ['interrupt', 'terminate']:
+                        self.assertEqual(operations[-2:], ['release_all', 'close'])
                 self.assertEqual(operations.count('open'), 1)
 
     def test_dry_run_never_connects(self):
@@ -153,3 +155,18 @@ class StreamingTests(unittest.TestCase):
         result = subprocess.run([sys.executable, '-B', str(ROOT / 'examples/keyboard_stream.py'),
                                  'device', '--dry-run'], input=b'', capture_output=True)
         self.assertEqual(result.stdout, b'')
+
+    def test_idle_wait_has_no_input_deadline(self):
+        api = object.__new__(k.API)
+        api.sock = object()
+        api.buffer = b''
+        with patch.object(k.select, 'select', return_value=([9], [], [])) as select_call:
+            api.wait(3600, 9)
+        self.assertIsNone(select_call.call_args.args[3])
+
+    def test_non_object_reply_fails_cleanly(self):
+        api = object.__new__(k.API)
+        api.buffer = b'[]\n'
+        api.reply_timeout = .1
+        with self.assertRaises(RuntimeError):
+            api.receive()

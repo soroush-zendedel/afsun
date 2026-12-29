@@ -72,7 +72,9 @@ class API:
                 raise RuntimeError('oversized API reply')
         line, self.buffer = self.buffer.split(b'\n', 1)
         reply = json.loads(line)
-        if reply.get('v') != 1 or not reply.get('ok'):
+        if not isinstance(reply, dict):
+            raise RuntimeError('invalid API reply')
+        if reply.get('v') != 1 or reply.get('ok') is not True:
             raise RuntimeError(reply.get('error', 'invalid API reply'))
         return reply
 
@@ -80,7 +82,7 @@ class API:
         deadline = time.monotonic() + seconds
         while True:
             ready = select.select([self.sock] + ([] if input_fd is None else [input_fd]),
-                                  [], [], max(0, deadline - time.monotonic()))[0]
+                                  [], [], None if input_fd is not None else max(0, deadline - time.monotonic()))[0]
             if self.buffer or self.sock in ready:
                 self.receive()  # unsolicited revocation or EOF must stop the stream
                 raise RuntimeError('unexpected API message')

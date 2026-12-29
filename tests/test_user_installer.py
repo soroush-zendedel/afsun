@@ -22,6 +22,10 @@ class UserInstallerTests(unittest.TestCase):
         (bundle / "THIRD_PARTY_NOTICES.md").write_text("third-party notice test\n")
         shutil.copy2(ROOT / "packaging/install-user.sh", bundle / "install.sh")
         shutil.copy2(ROOT / "packaging/uninstall-user.sh", bundle / "uninstall.sh")
+        for file in ["examples/llm_stream_producer.py", "releases/v0.1.0-alpha.3.md"]:
+            target = bundle / "docs" / file
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("optional release documentation\n")
         return bundle
 
     def test_user_install_and_remove_preserve_user_configuration(self) -> None:
@@ -51,6 +55,8 @@ class UserInstallerTests(unittest.TestCase):
             self.assertEqual((home / ".local/share/afsun/config.toml").read_text(), "version = 1\n")
             self.assertTrue((home / ".local/share/doc/afsun/LICENSE").is_file())
             self.assertTrue((home / ".local/share/doc/afsun/THIRD_PARTY_NOTICES.md").is_file())
+            self.assertTrue((home / ".local/share/doc/afsun/examples/llm_stream_producer.py").is_file())
+            self.assertTrue((home / ".local/share/doc/afsun/docs/releases/v0.1.0-alpha.3.md").is_file())
             self.assertEqual(config.read_text(), "owner configuration sentinel\n")
             self.assertFalse(config.stat().st_mode & 0o077)
 
@@ -63,6 +69,8 @@ class UserInstallerTests(unittest.TestCase):
             )
             self.assertEqual(remove.returncode, 0, remove.stderr)
             self.assertFalse(binary.exists())
+            self.assertFalse((home / ".local/share/doc/afsun/examples/llm_stream_producer.py").exists())
+            self.assertFalse((home / ".local/share/doc/afsun/docs/releases/v0.1.0-alpha.3.md").exists())
             self.assertFalse((home / ".local/share/afsun/config.toml").exists())
             self.assertFalse((home / ".local/share/doc/afsun/LICENSE").exists())
             self.assertFalse((home / ".local/share/doc/afsun/THIRD_PARTY_NOTICES.md").exists())

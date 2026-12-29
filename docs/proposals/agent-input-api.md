@@ -1,6 +1,6 @@
 # Afsun — Agent-Controlled Input and Automation API
 
-**Status — Experimental keyboard subset on the Stage 18 branch**
+**Status — Experimental keyboard subset implemented in alpha.3**
 
 [Decision 0021](../architecture/0021-hardware-bound-external-input.md)
 defines the implemented v1 wire protocol, access model and limitations.

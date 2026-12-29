@@ -17,6 +17,6 @@ esac
 
 rm -f "$prefix/bin/afsun" "$prefix/share/afsun/config.toml"
 rm -f "$prefix/share/doc/afsun/README.md" "$prefix/share/doc/afsun/usage.md" "$prefix/share/doc/afsun/LICENSE" "$prefix/share/doc/afsun/THIRD_PARTY_NOTICES.md"
-rm -f "$prefix/share/doc/afsun/architecture/0021-hardware-bound-external-input.md" "$prefix/share/doc/afsun/examples/external_keyboard.py" "$prefix/share/doc/afsun/examples/keyboard_stream.py" "$prefix/share/doc/afsun/examples/demo_text_producer.py"
-rmdir "$prefix/share/doc/afsun/architecture" "$prefix/share/doc/afsun/examples" "$prefix/share/doc/afsun" "$prefix/share/afsun" 2>/dev/null || true
+rm -f "$prefix/share/doc/afsun/architecture/0021-hardware-bound-external-input.md" "$prefix/share/doc/afsun/examples/external_keyboard.py" "$prefix/share/doc/afsun/examples/keyboard_stream.py" "$prefix/share/doc/afsun/examples/demo_text_producer.py" "$prefix/share/doc/afsun/examples/llm_stream_producer.py" "$prefix/share/doc/afsun/docs/releases/v0.1.0-alpha.3.md" "$prefix/share/doc/afsun/docs/releases/v0.1.0-alpha.3-validation.md"
+rmdir "$prefix/share/doc/afsun/docs/releases" "$prefix/share/doc/afsun/docs" "$prefix/share/doc/afsun/architecture" "$prefix/share/doc/afsun/examples" "$prefix/share/doc/afsun" "$prefix/share/afsun" 2>/dev/null || true
 echo "Removed Afsun user-local program files. User configuration, state, and permissions were not changed."

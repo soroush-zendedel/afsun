@@ -2098,7 +2098,7 @@ devices unless each listed interface is intended for Afsun.
 
 ## External Access
 
-This experimental feature is available on the Stage 18 branch. It defaults
+This experimental feature is available in alpha.3. It defaults
 to disabled. Only use it with a client you trust to operate the entire
 desktop. Virtual keyboard input reaches whichever application has focus
 and can type shell commands. Denying command execution in the API cannot
@@ -2273,8 +2273,7 @@ not affect ordering. Next use a long producer, disconnect the authorization
 device during streaming and during the focus delay, and confirm a nonzero
 exit, no further input, no stuck keys and zero sessions. Reconnect and verify
 nothing resumes. Start a new operation and manually authorize it. Test Ctrl+C,
-SIGTERM, empty input, rejected newline and normal EOF separately. Stage 19
-physical results have not been collected.
+SIGTERM, empty input, rejected newline and normal EOF separately. Owner-reported Stage 19 results are recorded in the alpha.3 validation record.
 
 Development measurements on the x86_64 host used simulated endpoints only.
 The streaming script is 7,941 bytes with no added dependencies. An idle
@@ -2290,3 +2289,76 @@ emitted actions and no reconnect. This single sample includes process-wait
 measurement overhead and does not measure physical disconnect detection.
 Input buffering is bounded by the 256-byte read and decoder state described
 in decision 0021. Live hardware throughput remains unmeasured.
+
+
+## Local language model producer
+
+Python remains optional. `examples/llm_stream_producer.py` uses standard-library
+HTTP and SSE to request text from a separately installed local OpenAI-compatible
+server. It downloads no models, runs no inference and accesses no Afsun socket.
+Afsun executes authorized input, keyboard_stream.py maps text to actions, and
+the external model generates content. Each can be replaced independently.
+The [owner's experiment](releases/v0.1.0-alpha.3-validation.md) used Qwen 2.5
+0.5B GGUF with llama.cpp llama-server on CPU and these server options
+
+```sh
+llama-server -m /path/to/your/model.gguf --host 127.0.0.1 --port 8089 -t 6 -c 1024 -ngl 0
+```
+
+The command assumes an existing authorized local model and llama.cpp install.
+Choose a verified DEVICE_ID using `afsun discover`. Enable external access
+explicitly and start the live daemon using the existing workflow. In terminal A
+
+```sh
+python3 examples/llm_stream_producer.py \
+    --endpoint http://127.0.0.1:8089/v1/chat/completions \
+    --model local --timeout 30 --wait-for-start --start-delay 10 \
+    --prompt 'Write one short ASCII sentence about a quiet garden. No newline.' | \
+    python3 examples/keyboard_stream.py DEVICE_ID
+```
+
+The producer waits without making an HTTP request and prints its PID to stderr.
+The keyboard client independently requests authorization. In terminal B compare
+the actual client code with the pending request, approve it and inspect state
+
+```sh
+afsun external status DEVICE_ID
+afsun external approve DEVICE_ID CODE
+afsun external status DEVICE_ID
+```
+
+After authorization is active, send `kill -USR1 PRODUCER_PID` using the exact
+PID printed by your producer. Focus an empty text editor within ten seconds.
+Generation starts only after this manual signal and delay. Do not send the
+signal before approval. Pending keyboard requests expire in 60 seconds.
+Use `--allow-newline` on keyboard_stream.py only if generated newlines should
+be Enter events. Model output may include unsupported Unicode regardless of
+the prompt, which stops the keyboard client. Dry-run can inspect output first.
+No example automatically selects a focus target or types into a terminal.
+
+HTTP destination defaults to 127.0.0.1:8089 and accepts only HTTP loopback
+addresses or localhost. Set --model to an alias accepted by your own server.
+Network inactivity timeout is finite and configurable up to 300 seconds.
+SSE lines/events are capped at 64 KiB, prompts at 64 KiB and generation requests
+at 256 tokens. EOF is accepted without inventing a completion marker. Timeouts,
+invalid responses, cancellation and closed downstream pipes exit with a generic
+stderr diagnostic. Prompts/content are not logged by the producer, although
+command-line prompts are visible to local process inspection and shell history.
+The separate server has its own logging policy. BrokenPipe cleanup does not
+promise to stop server inference. Revocation controls Afsun keyboard output
+and cannot recall text already delivered. Cancel the upstream job separately
+if required.
+
+## Alpha.3 upgrade and downgrade
+
+Existing alpha.2 version 1 configurations remain valid, with external access
+disabled by default. Installation never grants a session. Before opting in,
+make a mode-0600 backup of your actual configuration (respect AFSUN_CONFIG).
+Stop Afsun before changing executable versions. For downgrade preserve a copy
+of the alpha.3 file, then restore your backup or remove only the root
+external_keyboard field from a reviewed copy. Alpha.2 may reject that field.
+Do not overwrite your only copy or delete device/profile settings. Running
+`afsun external disable ID` for each permission saves without the field when
+empty. Neither permission edits nor package installation automatically approve
+clients. Historical physical and performance observations are preserved in
+the [alpha.3 validation record](releases/v0.1.0-alpha.3-validation.md).

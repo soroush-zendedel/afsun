@@ -1,6 +1,6 @@
 # 0021. Hardware-bound external input
 
-Experimental development branch, outside v0.1.0-alpha.2.
+Experimental API introduced in v0.1.0-alpha.3. The alpha.2 release is unchanged.
 
 **Physical presence is required to maintain hardware-bound external input
 authorization. Physical absence revokes that authorization.** Afsun also
@@ -224,3 +224,15 @@ incomplete UTF-8 bytes), one decoded chunk, one API request and a bounded
 storage. Already emitted text cannot be recalled after an error.
 External language models may later pipe UTF-8 into the same client. Generation,
 tokens, provider APIs and decisions remain outside Afsun and this adapter.
+
+
+## Alpha.3 stabilization
+
+Owner-reported Stage 19 streaming and local Qwen/llama.cpp integration evidence
+is preserved in [the release validation record](../releases/v0.1.0-alpha.3-validation.md).
+The optional local SSE producer is independent of the keyboard client and
+requires neither model downloads nor inference inside Afsun. A manual SIGUSR1
+start gate allows approval before the HTTP request begins. The audit, remaining
+physical checks, historical measurements and test coverage are in that record.
+The mechanism revokes the specific controlled input capability. It provides
+neither a universal AI kill switch nor comprehensive sandboxing.
