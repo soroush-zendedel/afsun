@@ -1,9 +1,26 @@
 # Afsun — Agent-Controlled Input and Automation API
 
-**Status: Proposed — Not Implemented**
+**Status — Experimental keyboard subset on the Stage 18 branch**
 
-This document describes a possible future API. It does not specify a released
-interface, grant authority to clients, or change current Afsun behavior.
+[Decision 0021](../architecture/0021-hardware-bound-external-input.md)
+defines the implemented v1 wire protocol, access model and limitations.
+Physical presence is required to maintain hardware-bound external input
+authorization. Physical absence revokes that authorization.
+
+The branch uses a separate local client socket and reserves approval and
+revocation for administrative IPC. It reuses managed verification, the
+keyboard action parser and uinput implementation. One approved connection
+has its own disposable keyboard so revocation can remove the device and
+release its keys independently of ordinary remapping. No queued sequence
+or approval survives disconnect. The operator must compare the pending
+code and approve each new connection. Only keyboard operations are exposed.
+
+The remaining design questions below describe the original proposal.
+Streaming adapters, musical performance clients and composition remain
+outside Afsun. Pointer and virtual stylus capabilities, simultaneous
+sessions and RaviOS capability management remain future work.
+
+The published alpha.2 release has no external session endpoint.
 
 ## Motivation
 
@@ -60,8 +77,9 @@ AI agent / external application
 ```
 
 The API should submit validated normalized actions to existing execution and
-output infrastructure. It should not create a second remapping engine,
-synthetic output device, macro scheduler, or command runner. A future client
+output infrastructure. The implementation shares the output code and uses a separate keyboard
+instance with an independent lifetime. It adds no remapping engine, macro
+scheduler or command runner. A future client
 must not gain access to physical input streams merely because it can request
 synthetic output.
 
@@ -72,7 +90,7 @@ limits; they are not a versioned general-purpose structured API. Access to the
 private socket is a local user boundary, not by itself a per-agent identity or
 capability grant. A design review must decide whether to extend this socket
 with a separately versioned protocol or introduce a distinct local endpoint.
-Neither choice is settled here.
+Stage 18 chose a distinct endpoint so the control socket can stay private.
 
 Any design should prefer local communication, minimal dependencies, small
 resource use, versioned structured messages, explicit capability negotiation,

@@ -35,12 +35,14 @@ install: release
 	install -Dm644 docs/architecture/0018-sequential-macros.md "$(DESTDIR)$(PREFIX)/share/doc/afsun/architecture/0018-sequential-macros.md"
 	install -Dm644 docs/architecture/0019-command-script-manager.md "$(DESTDIR)$(PREFIX)/share/doc/afsun/architecture/0019-command-script-manager.md"
 	install -Dm644 docs/architecture/0020-native-notifications.md "$(DESTDIR)$(PREFIX)/share/doc/afsun/architecture/0020-native-notifications.md"
+	install -Dm644 docs/architecture/0021-hardware-bound-external-input.md "$(DESTDIR)$(PREFIX)/share/doc/afsun/architecture/0021-hardware-bound-external-input.md"
+	install -Dm644 examples/external_keyboard.py "$(DESTDIR)$(PREFIX)/share/doc/afsun/examples/external_keyboard.py"
 	install -Dm644 docs/releases/v0.1.0-alpha.2.md "$(DESTDIR)$(PREFIX)/share/doc/afsun/docs/releases/v0.1.0-alpha.2.md"
 uninstall:
 	@if [ "$(shell id -u)" = "0" ]; then echo "make uninstall is user-local; run it without sudo" >&2; exit 1; fi
 	rm -f "$(DESTDIR)$(PREFIX)/bin/afsun" "$(DESTDIR)$(PREFIX)/share/afsun/config.toml"
-	rm -f "$(DESTDIR)$(PREFIX)/share/doc/afsun/usage.md" "$(DESTDIR)$(PREFIX)/share/doc/afsun/LICENSE" "$(DESTDIR)$(PREFIX)/share/doc/afsun/THIRD_PARTY_NOTICES.md" "$(DESTDIR)$(PREFIX)/share/doc/afsun/architecture/0012-rootless-permissions.md" "$(DESTDIR)$(PREFIX)/share/doc/afsun/architecture/0013-first-run-installation.md" "$(DESTDIR)$(PREFIX)/share/doc/afsun/architecture/0017-per-device-profiles.md" "$(DESTDIR)$(PREFIX)/share/doc/afsun/architecture/0018-sequential-macros.md" "$(DESTDIR)$(PREFIX)/share/doc/afsun/architecture/0019-command-script-manager.md" "$(DESTDIR)$(PREFIX)/share/doc/afsun/architecture/0020-native-notifications.md" "$(DESTDIR)$(PREFIX)/share/doc/afsun/docs/releases/v0.1.0-alpha.2.md"
-	rmdir "$(DESTDIR)$(PREFIX)/share/doc/afsun/docs/releases" "$(DESTDIR)$(PREFIX)/share/doc/afsun/docs" "$(DESTDIR)$(PREFIX)/share/doc/afsun/architecture" "$(DESTDIR)$(PREFIX)/share/doc/afsun" "$(DESTDIR)$(PREFIX)/share/afsun" 2>/dev/null || true
+	rm -f "$(DESTDIR)$(PREFIX)/share/doc/afsun/usage.md" "$(DESTDIR)$(PREFIX)/share/doc/afsun/LICENSE" "$(DESTDIR)$(PREFIX)/share/doc/afsun/THIRD_PARTY_NOTICES.md" "$(DESTDIR)$(PREFIX)/share/doc/afsun/architecture/0012-rootless-permissions.md" "$(DESTDIR)$(PREFIX)/share/doc/afsun/architecture/0013-first-run-installation.md" "$(DESTDIR)$(PREFIX)/share/doc/afsun/architecture/0017-per-device-profiles.md" "$(DESTDIR)$(PREFIX)/share/doc/afsun/architecture/0018-sequential-macros.md" "$(DESTDIR)$(PREFIX)/share/doc/afsun/architecture/0019-command-script-manager.md" "$(DESTDIR)$(PREFIX)/share/doc/afsun/architecture/0020-native-notifications.md" "$(DESTDIR)$(PREFIX)/share/doc/afsun/docs/releases/v0.1.0-alpha.2.md" "$(DESTDIR)$(PREFIX)/share/doc/afsun/architecture/0021-hardware-bound-external-input.md" "$(DESTDIR)$(PREFIX)/share/doc/afsun/examples/external_keyboard.py"
+	rmdir "$(DESTDIR)$(PREFIX)/share/doc/afsun/examples" "$(DESTDIR)$(PREFIX)/share/doc/afsun/docs/releases" "$(DESTDIR)$(PREFIX)/share/doc/afsun/docs" "$(DESTDIR)$(PREFIX)/share/doc/afsun/architecture" "$(DESTDIR)$(PREFIX)/share/doc/afsun" "$(DESTDIR)$(PREFIX)/share/afsun" 2>/dev/null || true
 package: release
 	python3 tools/generate-third-party-notices.py "$(CARGO_TARGET_DIR)/THIRD_PARTY_NOTICES.md"
 	install -Dm755 $(CARGO_TARGET_DIR)/release/afsun $(CARGO_TARGET_DIR)/$(PACKAGE)/afsun
@@ -55,11 +57,13 @@ package: release
 	install -Dm644 docs/architecture/0018-sequential-macros.md $(CARGO_TARGET_DIR)/$(PACKAGE)/docs/architecture/0018-sequential-macros.md
 	install -Dm644 docs/architecture/0019-command-script-manager.md $(CARGO_TARGET_DIR)/$(PACKAGE)/docs/architecture/0019-command-script-manager.md
 	install -Dm644 docs/architecture/0020-native-notifications.md $(CARGO_TARGET_DIR)/$(PACKAGE)/docs/architecture/0020-native-notifications.md
+	install -Dm644 docs/architecture/0021-hardware-bound-external-input.md $(CARGO_TARGET_DIR)/$(PACKAGE)/docs/architecture/0021-hardware-bound-external-input.md
+	install -Dm644 examples/external_keyboard.py $(CARGO_TARGET_DIR)/$(PACKAGE)/docs/examples/external_keyboard.py
 	install -Dm644 docs/hardware/stage10-rootless-udev-proposal.md $(CARGO_TARGET_DIR)/$(PACKAGE)/docs/hardware/stage10-rootless-udev-proposal.md
 	install -Dm644 docs/releases/v0.1.0-alpha.2.md $(CARGO_TARGET_DIR)/$(PACKAGE)/docs/releases/v0.1.0-alpha.2.md
 	install -Dm755 packaging/install-user.sh $(CARGO_TARGET_DIR)/$(PACKAGE)/install.sh
 	install -Dm755 packaging/uninstall-user.sh $(CARGO_TARGET_DIR)/$(PACKAGE)/uninstall.sh
-	tar -C $(CARGO_TARGET_DIR) -czf $(CARGO_TARGET_DIR)/$(PACKAGE).tar.gz $(PACKAGE)/afsun $(PACKAGE)/README.md $(PACKAGE)/LICENSE $(PACKAGE)/THIRD_PARTY_NOTICES.md $(PACKAGE)/usage.md $(PACKAGE)/config.toml $(PACKAGE)/install.sh $(PACKAGE)/uninstall.sh $(PACKAGE)/docs/architecture/0012-rootless-permissions.md $(PACKAGE)/docs/architecture/0013-first-run-installation.md $(PACKAGE)/docs/architecture/0017-per-device-profiles.md $(PACKAGE)/docs/architecture/0018-sequential-macros.md $(PACKAGE)/docs/architecture/0019-command-script-manager.md $(PACKAGE)/docs/architecture/0020-native-notifications.md $(PACKAGE)/docs/hardware/stage10-rootless-udev-proposal.md $(PACKAGE)/docs/releases/v0.1.0-alpha.2.md
+	tar -C $(CARGO_TARGET_DIR) -czf $(CARGO_TARGET_DIR)/$(PACKAGE).tar.gz $(PACKAGE)/afsun $(PACKAGE)/README.md $(PACKAGE)/LICENSE $(PACKAGE)/THIRD_PARTY_NOTICES.md $(PACKAGE)/usage.md $(PACKAGE)/config.toml $(PACKAGE)/install.sh $(PACKAGE)/uninstall.sh $(PACKAGE)/docs/architecture/0012-rootless-permissions.md $(PACKAGE)/docs/architecture/0013-first-run-installation.md $(PACKAGE)/docs/architecture/0017-per-device-profiles.md $(PACKAGE)/docs/architecture/0018-sequential-macros.md $(PACKAGE)/docs/architecture/0019-command-script-manager.md $(PACKAGE)/docs/architecture/0020-native-notifications.md $(PACKAGE)/docs/hardware/stage10-rootless-udev-proposal.md $(PACKAGE)/docs/releases/v0.1.0-alpha.2.md $(PACKAGE)/docs/architecture/0021-hardware-bound-external-input.md $(PACKAGE)/docs/examples/external_keyboard.py
 deb: release
 	@command -v dpkg-deb >/dev/null 2>&1 || { echo "make deb requires dpkg-deb; use make package for a Linux archive" >&2; exit 1; }
 	@test -n "$(DEB_ARCH)" || { echo "could not detect Debian architecture; set DEB_ARCH explicitly" >&2; exit 1; }
@@ -77,6 +81,8 @@ deb: release
 	install -Dm644 docs/architecture/0018-sequential-macros.md $(DEB_STAGE)/usr/share/doc/afsun/architecture/0018-sequential-macros.md
 	install -Dm644 docs/architecture/0019-command-script-manager.md $(DEB_STAGE)/usr/share/doc/afsun/architecture/0019-command-script-manager.md
 	install -Dm644 docs/architecture/0020-native-notifications.md $(DEB_STAGE)/usr/share/doc/afsun/architecture/0020-native-notifications.md
+	install -Dm644 docs/architecture/0021-hardware-bound-external-input.md $(DEB_STAGE)/usr/share/doc/afsun/architecture/0021-hardware-bound-external-input.md
+	install -Dm644 examples/external_keyboard.py $(DEB_STAGE)/usr/share/doc/afsun/examples/external_keyboard.py
 	install -Dm644 docs/releases/v0.1.0-alpha.2.md $(DEB_STAGE)/usr/share/doc/afsun/docs/releases/v0.1.0-alpha.2.md
 	mkdir -p $(DEB_STAGE)/DEBIAN
 	sed -e 's/@VERSION@/$(DEB_VERSION)/g' -e 's/@ARCH@/$(DEB_ARCH)/g' packaging/debian/control.in > $(DEB_STAGE)/DEBIAN/control

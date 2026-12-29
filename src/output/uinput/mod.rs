@@ -1,20 +1,40 @@
 use crate::{Result, engine::Event};
 use evdev::{AttributeSet, InputEvent, KeyCode as K, RelativeAxisCode as R, uinput::VirtualDevice};
 
-pub struct Output {
-    keyboard: VirtualDevice,
-    mouse: VirtualDevice,
-}
-impl Output {
-    pub fn open() -> Result<Self> {
+/// Independently owned keyboard. Closing this handle destroys only this device.
+pub struct Keyboard(VirtualDevice);
+
+impl Keyboard {
+    pub fn open(name: &str) -> Result<Self> {
         let mut keys = AttributeSet::<K>::new();
         for n in 1..=255 {
             keys.insert(K(n))
         }
-        let keyboard = VirtualDevice::builder()?
-            .name("Afsun keyboard")
-            .with_keys(&keys)?
-            .build()?;
+        Ok(Self(
+            VirtualDevice::builder()?
+                .name(name)
+                .with_keys(&keys)?
+                .build()?,
+        ))
+    }
+
+    pub fn send(&mut self, events: &[Event]) -> std::io::Result<()> {
+        dispatch(events, |keyboard, frame| {
+            if !keyboard {
+                return Err(std::io::ErrorKind::InvalidInput.into());
+            }
+            self.0.emit(frame)
+        })
+    }
+}
+
+pub struct Output {
+    keyboard: Keyboard,
+    mouse: VirtualDevice,
+}
+impl Output {
+    pub fn open() -> Result<Self> {
+        let keyboard = Keyboard::open("Afsun keyboard")?;
         let mut buttons = AttributeSet::<K>::new();
         for k in (272..=279).map(K) {
             buttons.insert(k)
@@ -40,7 +60,7 @@ impl Output {
     pub fn send(&mut self, events: &[Event]) -> Result<()> {
         dispatch(events, |keyboard, frame| {
             if keyboard {
-                self.keyboard.emit(frame)
+                self.keyboard.0.emit(frame)
             } else {
                 self.mouse.emit(frame)
             }

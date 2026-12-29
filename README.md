@@ -218,6 +218,13 @@ freedesktop notification service. Notifications are disabled by default and
 do not install or start a desktop service. See the
 [usage guide](docs/usage.md#optional-native-notifications).
 
+## Experimental external keyboard access
+
+On the Stage 18 feature branch, a local client can request a session bound
+to verified physical hardware. Access defaults to disabled and requires
+approval for each connection. Read the [operator guide](docs/usage.md#external-access)
+before enabling global keyboard output. This feature is outside alpha.2.
+
 ## Alpha.2 release notes
 
 The [v0.1.0-alpha.2 release notes](docs/releases/v0.1.0-alpha.2.md) summarize

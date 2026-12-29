@@ -17,6 +17,11 @@ const HELP: &str = r#"afsun • Linux input remapper
   check --replay LOG              preview a saved raw dial trace offline
   inspect | doctor                 verify interface or check current access
   discover [--raw]                 input inventory or original USB remote paths
+  external enable ID [--allow-location-identity]   allow keyboard approval without a grab
+  external disable ID              disable external access and end the session
+  external status [ID]             inspect presence, requests and virtual keyboard
+  external approve ID CODE         approve one pending global keyboard session
+  external revoke ID               end a pending or active authorization
   devices [inspect|preview|enable|disable|forget ID]   saved device management
   devices profile|group|dial ID VALUE                  device selection override
   devices profiles ID list|add NAME|remove NAME|move FROM TO  device profile sequence
@@ -260,6 +265,10 @@ pub(crate) fn doctor() -> Result<()> {
         }
     };
     ok &= daemon_state;
+    match external_status(None) {
+        Ok(rows) => println!("{}", daemon::external::summary(&rows)),
+        Err(error) => println!("External access unavailable · {error}"),
+    }
 
     let uinput = Path::new("/dev/uinput");
     let uinput_access = access(uinput, libc::R_OK | libc::W_OK);
@@ -463,6 +472,41 @@ pub(crate) fn notification_config_change(
     }
 }
 
+pub(crate) fn external_status(id: Option<&str>) -> Result<Vec<daemon::external::Status>> {
+    let path = path()?;
+    let cfg = if path.exists() {
+        Config::load(&path)?
+    } else {
+        Config::initial()?
+    };
+    let live = match daemon::lifecycle()? {
+        daemon::Lifecycle::Running => true,
+        daemon::Lifecycle::Stopped => false,
+        _ => return Err("daemon status unavailable".into()),
+    };
+    daemon::external::inspect(&cfg, live, id)
+}
+
+pub(crate) fn external(args: &[&str]) -> Result<String> {
+    if args
+        .iter()
+        .any(|a| a.is_empty() || a.chars().any(char::is_whitespace))
+    {
+        return Err("invalid external access argument".into());
+    }
+    match args {
+        ["enable", id] => daemon::device_command(&path()?, &["external-enable", id]),
+        ["enable", id, "--allow-location-identity"] => {
+            eprintln!("{}", afsun::devices::LOCATION_WARNING);
+            daemon::device_command(&path()?, &["external-enable", id, "--allow-location-identity"])
+        }
+        ["disable", id] => daemon::device_command(&path()?, &["external-disable", id]),
+        ["status"] | ["status", _] => Ok(daemon::external::summary(&external_status(args.get(1).copied())?)),
+        ["approve", _, _] | ["revoke", _] => daemon::client(&format!("external {}",args.join(" "))),
+        _ => Err("usage: afsun external status [ID] | enable ID [--allow-location-identity] | disable ID | approve ID CODE | revoke ID".into()),
+    }
+}
+
 pub fn run(args: &[String]) -> Result<()> {
     let parts: Vec<_> = args.iter().map(String::as_str).collect();
     match parts.as_slice() {
@@ -476,6 +520,7 @@ pub fn run(args: &[String]) -> Result<()> {
                 .map(|part| (*part).to_owned())
                 .collect::<Vec<_>>(),
         )?,
+        ["external", rest @ ..] => println!("{}", external(rest)?),
         ["devices", rest @ ..] => {
             if matches!(rest, ["enable", _, "--allow-location-identity"]) {
                 eprintln!("{}", afsun::devices::LOCATION_WARNING);

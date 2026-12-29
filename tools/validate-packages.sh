@@ -57,7 +57,7 @@ trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 bundle="$tmp/afsun-v${version}-linux-${machine_arch}"
 run_or_fail "extract archive $archive" tar -xzf "$archive" -C "$tmp"
 
-for path in afsun README.md usage.md config.toml LICENSE THIRD_PARTY_NOTICES.md install.sh uninstall.sh docs/architecture/0018-sequential-macros.md docs/architecture/0019-command-script-manager.md docs/architecture/0020-native-notifications.md docs/releases/v0.1.0-alpha.2.md; do
+for path in afsun README.md usage.md config.toml LICENSE THIRD_PARTY_NOTICES.md install.sh uninstall.sh docs/architecture/0018-sequential-macros.md docs/architecture/0019-command-script-manager.md docs/architecture/0020-native-notifications.md docs/architecture/0021-hardware-bound-external-input.md docs/examples/external_keyboard.py docs/releases/v0.1.0-alpha.2.md; do
     check_file "archive member $path" "$bundle/$path"
 done
 for path in afsun install.sh uninstall.sh; do
@@ -94,6 +94,8 @@ for path in "./usr/bin/afsun" "./usr/share/afsun/config.toml" \
     "./usr/share/doc/afsun/THIRD_PARTY_NOTICES.md" \
     "./usr/share/doc/afsun/architecture/0018-sequential-macros.md" \
     "./usr/share/doc/afsun/architecture/0019-command-script-manager.md" \
+    "./usr/share/doc/afsun/architecture/0021-hardware-bound-external-input.md" \
+    "./usr/share/doc/afsun/examples/external_keyboard.py" \
     "./usr/share/doc/afsun/architecture/0020-native-notifications.md" \
     "./usr/share/doc/afsun/docs/releases/v0.1.0-alpha.2.md" \
     "./usr/share/doc/afsun/copyright"; do

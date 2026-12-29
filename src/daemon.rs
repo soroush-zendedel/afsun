@@ -1,3 +1,4 @@
+pub(crate) mod external;
 use afsun::{
     Result,
     config::{Config, button},
@@ -367,6 +368,7 @@ pub fn device_command(path: &Path, args: &[&str]) -> Result<String> {
 }
 
 struct Session {
+    external: external::Server,
     persisted: Config,
     fleet: Fleet<Managed>,
     commands: crate::activity::Commands,
@@ -860,6 +862,13 @@ impl Session {
         let p = &mut cfg.profiles[i];
         let mut save = false;
         match words.as_slice() {
+            ["external", "status"] | ["external", "status", _] => {
+                return Ok(serde_json::to_string(
+                    &self.external.status(&cfg, words.get(2).copied()),
+                )?);
+            }
+            ["external", "approve", id, code] => return self.external.approve(&cfg, id, code),
+            ["external", "revoke", id] => return self.external.revoke(id),
             ["command", "status"] => {
                 let (enabled, running) = self.commands.status_fields();
                 return Ok(format!(
@@ -940,6 +949,8 @@ impl Session {
                     [
                         "enable"
                             | "disable"
+                            | "external-enable"
+                            | "external-disable"
                             | "forget"
                             | "profile"
                             | "group"
@@ -1418,6 +1429,7 @@ impl Session {
         if self.engine.cfg.devices.is_some() && cfg.devices.is_none() {
             return Err("restart explicitly to return to legacy mode".into());
         }
+        self.external.configure(&cfg, self.output.is_some());
         if self.engine.cfg.devices.is_none() || self.output.is_none() {
             self.release()?;
         }
@@ -1573,6 +1585,7 @@ impl Session {
                 next = Instant::now() + Duration::from_secs(1);
                 let releases = match inventory::scan() {
                     Ok(snapshot) => {
+                        self.external.check(&self.engine.cfg, Some(&snapshot));
                         self.detail = "live".into();
                         let previously_active = self
                             .fleet
@@ -1625,6 +1638,7 @@ impl Session {
                         releases
                     }
                     Err(e) => {
+                        self.external.check(&self.engine.cfg, None);
                         self.detail = format!("inventory unavailable: {e}");
                         self.fleet.stop()
                     }
@@ -1691,6 +1705,10 @@ impl Session {
                     events: libc::POLLIN,
                     revents: 0,
                 });
+            }
+            let external_start = fds.len();
+            if !self.engine.cfg.external_keyboard.is_empty() {
+                fds.extend(self.external.polls());
             }
             // SAFETY: all entries remain live for the bounded poll.
             if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, poll_timeout) } < 0
@@ -1795,6 +1813,7 @@ impl Session {
                         continue;
                     }
                     Err(e) => {
+                        self.external.lost(id);
                         self.wizard_disconnected(id, &e.to_string());
                         self.fleet.waiting.insert(id.clone(), e.to_string());
                         self.fleet.remove(id)
@@ -1821,6 +1840,13 @@ impl Session {
                 if stopping() {
                     break;
                 }
+            }
+            if fds.len() > external_start && !stopping() {
+                self.external
+                    .service(&self.engine.cfg, &fds[external_start..]);
+            }
+            if let Some(body) = self.external.notice.take() {
+                self.notifications.event("external", "Afsun", body, true);
             }
             // Read ready releases and apply IPC changes before firing timers,
             // avoiding a repeat after a release already queued by the device.
@@ -2075,6 +2101,7 @@ pub fn run(path: &Path, simulate: bool, allow_bash: bool) -> Result<()> {
         Some(out)
     };
     let mut state = Session {
+        external: external::Server::default(),
         fleet: Fleet::new(),
         commands,
         notifications: crate::notifications::Notifier::new(cfg.notifications.clone()),
@@ -2088,6 +2115,7 @@ pub fn run(path: &Path, simulate: bool, allow_bash: bool) -> Result<()> {
         wizard_capture: None,
         wizard_serial: 0,
     };
+    state.external.configure(&state.persisted, !simulate);
     write_lock_marker(&mut lock, "running")?;
     let serve_result = state.serve(listener, path);
     // Keep the exclusive lock and socket until every session has released its
@@ -2096,6 +2124,7 @@ pub fn run(path: &Path, simulate: bool, allow_bash: bool) -> Result<()> {
     // Release every synthetic control and cancel every timer before dropping
     // hardware sessions. A session destructor may wait for a transport worker,
     // and must never delay the user's keyboard or pointer recovery.
+    state.external.shutdown();
     let legacy_release_result = state.release();
     let managed_release_events = state.fleet.release_outputs();
     let managed_release_result = state.emit(managed_release_events);
@@ -2361,6 +2390,7 @@ mod tests {
             Config::parse(&DEFAULT.replace("K4 = \"Space\"", "K4 = \"Mouse.LeftClick\"")).unwrap();
         cfg.log_limit = 0;
         Session {
+            external: external::Server::default(),
             fleet: Fleet::new(),
             commands: crate::activity::Commands::new(false).unwrap(),
             notifications: crate::notifications::Notifier::new(
