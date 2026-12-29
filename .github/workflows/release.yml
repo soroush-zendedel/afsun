@@ -108,6 +108,13 @@ jobs:
       actions: read
       contents: write
     steps:
+      - name: Check out tagged release notes
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.release_tag || github.ref }}
+          path: release-source
+          persist-credentials: false
+
       - name: Download validated packages
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
         with:
@@ -125,7 +132,12 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG_NAME: ${{ inputs.release_tag || github.ref_name }}
         run: |
-          set -- --verify-tag --generate-notes
+          notes_file="release-source/docs/releases/${TAG_NAME}.md"
+          if [ -f "$notes_file" ]; then
+            set -- --verify-tag --notes-file "$notes_file"
+          else
+            set -- --verify-tag --generate-notes
+          fi
           case "$TAG_NAME" in
             *-alpha*|*-beta*|*-rc*) set -- "$@" --prerelease ;;
           esac

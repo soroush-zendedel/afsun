@@ -1,9 +1,14 @@
-# Afsun
+# Afsun — Make every button programmable.
 
-Afsun is a native Linux input remapper for people who want to make each
-keyboard, mouse, shortcut remote, and verified receiver function behave the
-way they work. It runs as a normal user after a one-time, explicit device
-permission setup. It does not need a desktop environment or systemd.
+A programmable input remapper and automation engine for Linux.
+
+Change what a keyboard key, mouse button, wheel direction, or shortcut-remote
+button does. Give devices independent profiles, correct a dial that scrolls
+backwards, repeat an action while a control is held, or run a short input
+sequence from one press. Afsun is terminal-first and runs as an ordinary user
+after explicit device permission setup.
+
+[**Download Afsun from GitHub Releases**](https://github.com/soroush-zendedel/afsun/releases/latest)
 
 ## What it supports
 
@@ -28,6 +33,55 @@ must be identifiable and safely isolated before Afsun can manage it. Tablet,
 pen, touch, system-control, and unknown sibling interfaces are left alone.
 Some ACK05 firmware combinations may omit held bits when several buttons are
 held simultaneously.
+
+## Make each control work your way
+
+- **Bindings** map one physical control to one action. Unmapped controls keep
+  their native behavior. Device-specific bindings can differ while devices
+  share profiles.
+- **Profiles** collect a workflow's bindings and settings. Each device can
+  switch through its own ordered profile list, such as Terminal and Firefox.
+- **Cycles** run the next action on each activation and wrap to the first.
+  Cycle Repeat advances through the cycle while an eligible control is held.
+- **Hold-to-Repeat** repeats one eligible action after a configurable delay
+  and interval.
+- **Sequential macros** run a bounded ordered sequence of input actions, text
+  entry, and delays from one press. They generate input events; they do not
+  run shell commands.
+- **Named commands** asynchronously launch user-owned shell, Bash, Python, or
+  executable definitions. Bindings require explicit `--allow-bash`
+  authorization for that daemon session.
+
+Use the terminal dashboard and Binding Wizard to configure devices, or use
+the CLI for direct operations and scripts. Afsun has no mandatory graphical
+desktop dependency. Portable Profile import/export is not implemented;
+profiles remain local to the user's configuration.
+
+The verified XP-Pen/HANVON ACK05 works through Standard HID or, after explicit
+per-device selection, Vendor Mode. Standard HID exposes K1–K10 and dial
+directions on the tested hardware. Vendor Mode exposes K1–K11, including the
+physical dial-center `DIAL_PRESS`, and dial directions. Vendor Mode is not
+activated automatically. Standard HID does not provide a reliable center
+button event.
+
+For example, one remote can use separate Terminal and Firefox profiles while
+a global K9 binding remains `profile.next` across profiles. Profile setup and
+editing are available in the TUI and Wizard; see the
+[profile workflow](docs/usage.md#per-device-profile-workflows).
+Wheel and dial reversal filters are independently configurable for applicable
+devices. The default remains 10 ms; a device can use another saved value, for
+example a 200 ms dial window on a particular Bluetooth remote.
+
+For example, a named application launcher can be bound to a remote button
+after the daemon is explicitly authorized for saved commands:
+
+    afsun command set open-firefox 'firefox'
+    afsun start --allow-bash
+    afsun devices bind DEVICE_ID K1 bash:open-firefox
+
+The macro editor can likewise build a key sequence such as `clear`, a short
+delay, then Enter. Macro text produces keyboard input, while the named command
+above launches a process; neither is run during binding preview or capture.
 
 ## Quick start
 
@@ -56,8 +110,10 @@ documented in [the operator guide](docs/usage.md#status-and-device-health).
 
 Binary archives and Debian packages are published on the
 [Afsun GitHub Releases page](https://github.com/soroush-zendedel/afsun/releases).
-The v0.1.0-alpha.1 assets include x86_64 and AArch64 Linux archives and Debian
-packages, plus SHA-256 checksums.
+The v0.1.0-alpha.2 release provides x86_64 and AArch64 Linux archives and
+Debian packages, plus SHA-256 checksums. See the
+[alpha.2 release notes](docs/releases/v0.1.0-alpha.2.md) and
+[validation record](docs/releases/v0.1.0-alpha.2-validation.md).
 
 For the user-local archive, download the matching x86_64 or AArch64 archive,
 verify it against SHA256SUMS, extract it, then run install.sh as your regular
@@ -120,6 +176,20 @@ owner observation is distinct from automated macro regression tests.
 See docs/usage.md for full workflows and recovery steps. Hardware observations
 and their evidence status are under docs/hardware and docs/observations.
 
+An illustrative 80-column status view looks like this (device names and
+settings depend on the enrolled hardware):
+
+    Afsun status
+    Service: Running
+    Devices: 2 enrolled · 2 active
+
+    DEVICE                  TRANSPORT     STATE    REVERSAL
+    HP Business Slim Key…   USB           Active   —
+    Shortcut Remote — Blu…  Bluetooth     Active   dial 200 ms
+
+Use `afsun status --verbose` for identities and setting sources, or
+`afsun status --json` for scriptable structured output.
+
 ## Per-device profiles
 
 Managed devices can have an independent ordered profile sequence while sharing
@@ -148,13 +218,12 @@ freedesktop notification service. Notifications are disabled by default and
 do not install or start a desktop service. See the
 [usage guide](docs/usage.md#optional-native-notifications).
 
-## Draft alpha release notes
+## Alpha.2 release notes
 
-The current release candidate notes are in
-[`docs/releases/v0.1.0-alpha.1.md`](docs/releases/v0.1.0-alpha.1.md). The
-alpha is not published yet. The
-[`validation report`](docs/releases/v0.1.0-alpha.1-validation.md) separates
-owner-confirmed hardware results from checks that remain pending.
+The [v0.1.0-alpha.2 release notes](docs/releases/v0.1.0-alpha.2.md) summarize
+the changes, compatibility, security behavior, and limitations. The
+[validation report](docs/releases/v0.1.0-alpha.2-validation.md) separates
+owner-confirmed hardware observations from automated checks.
 
 ## Build from source
 
