@@ -269,6 +269,7 @@ isolation, connection types, and recovery behavior have been verified.
   pen and pointer streams?
 - Should per-device actions inherit a shared profile with explicit overrides?
 - How should users safely manage their only keyboard?
+- Which wireless receiver implementations expose paired-device identities?
 
 ## Stage 15 implementation note
 
@@ -279,4 +280,10 @@ Existing device-wide overrides remain global across profiles. Profile
 switching is manual and device-local; automatic application detection remains
 out of scope. See the operator guide for CLI examples and the Terminal/Firefox
 workflow.
-- Which wireless receiver implementations expose paired-device identities?
+
+## Future agent input API proposal
+
+An authorized local API that reuses Afsun's input and scheduling facilities is
+described in the [Agent-Controlled Input and Automation API
+proposal](../proposals/agent-input-api.md). This is a future proposal only;
+v0.1.0-alpha.2 does not expose a general-purpose agent-control API.
