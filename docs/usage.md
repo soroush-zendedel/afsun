@@ -355,6 +355,10 @@ scripts whether settings came from an active session; `remote` is present only
 for supported managed shortcut remotes. `global_settings` contains the active
 global profile, group, dial mode, dial reversal window, and whether the daemon
 is running when there are no saved device entries; otherwise it is `null`.
+`command_execution` is either `null` when the daemon does not answer, or an
+object containing `enabled_for_session`, `running_commands`, and `simulated`.
+This reports authorization and direct children only, never command source or
+output.
 
 Representative JSON (the identifier is illustrative):
 
@@ -463,43 +467,92 @@ configuration compatibility. New sequential macros use the typed `macros`
 binding described above, with delays, text steps, and per-device/profile
 scope. Named Bash actions are separate from both forms.
 
-## Run a named Bash command from a button
+## Commands and scripts
 
-The following example appends a timestamp when K1 is pressed in the active
-group. Run the setup as your regular user. Check `afsun doctor` first for
-live access. In managed mode, enable the intended remote and check its
-assigned profile first. If a daemon is already running, stop it before changing startup
-options. Once started, the daemon works with the terminal closed.
+The **Commands & Scripts** screen in `afsun` and the `afsun command` CLI use
+the same private command store. `afsun command create NAME KIND` opens the
+terminal editor selected by `$VISUAL` or `$EDITOR` (default `vi`). Supported
+kinds are `shell`, `bash`, `python`, and `program`. Python is optional and is
+looked up as `python3` only when that named command is run. `program` uses a
+small quoted-argument parser and invokes the executable directly; it does not
+interpret shell operators, substitutions, or pipelines.
+
+For example, save a shell command that opens Firefox and bind it to a button:
 
 ```sh
-afsun command set stamp 'date -Is >> "$HOME/afsun-presses.txt"'
+afsun command set open-firefox 'firefox'
 afsun start --allow-bash
-afsun bind K1 bash:stamp
+afsun bind K1 bash:open-firefox
 afsun status
 ```
 
-This replaces the K1 binding. Use `afsun bind K1 F13` to restore the
-shipped drawing binding. Any K1–K10 button, +, - or DIAL_PRESS accepts a
-named action. Standard HID does not expose a distinct verified center signal;
-explicitly selected ACK05 Vendor Mode exposes it as DIAL_PRESS. Rotation can
-launch many commands. At most eight direct Bash children may
-run at once. A held key triggers once until released.
+This replaces the K1 binding. A profile-scoped binding can use
+`afsun devices profile-bind DEVICE_ID Firefox K1 bash:open-firefox`; the
+usual resolution precedence and viewed-profile destination rules still
+apply. The Wizard's **Execute a command or script** action category and the
+TUI binding editor select or create named commands, then use the existing
+binding-scope confirmation. Binding rows show `Run: NAME` and `Command`.
 
-`afsun command run stamp` explicitly executes the saved command once without
-a device and waits for completion. Bash runs with HOME as its working
-directory, without a terminal, with standard streams discarded. Redirect
-output to a file if needed. A graphical application needs the appropriate
-session environment when the daemon starts. Scripts run with your account's
-permissions. Do not put secrets in command-line arguments.
+`afsun command create stamp bash` opens a multiline Bash script editor. For
+Python, use `afsun command create report python` and enter Python source; no
+Python interpreter is required to install or run Afsun itself. A direct
+executable example is `afsun command create docker-up program`, with editor
+contents `/usr/bin/docker compose up -d`. This runs Docker as the current
+user and uses only that user's existing Docker permissions. A shell command
+such as `date -Is >> "$HOME/afsun-presses.txt"` can also be saved with
+`afsun command set stamp 'date -Is >> "$HOME/afsun-presses.txt"'`.
 
-The local script store is `$XDG_CONFIG_HOME/afsun/commands/` (default
-`~/.config/afsun/commands/`) even with AFSUN_CONFIG set. The set command
-creates or replaces a private script. Only its name appears in the TOML.
-Review scripts and bindings before enabling Bash. The opt-in authorizes
-all local named scripts for that session. Normal startup blocks them,
-simulation never executes them and privileged Bash execution is refused.
-Use `afsun daemon --allow-bash` for foreground diagnostics. No live hardware
-permissions are necessary to create a command or test it with command run.
+Useful management operations:
+
+```sh
+afsun command list
+afsun command show stamp
+afsun command edit stamp
+afsun command duplicate stamp stamp-copy
+afsun command references stamp
+afsun command run stamp
+afsun command status
+```
+
+`rename` and `delete` refuse commands that are referenced by shared, global
+device, or device-profile bindings. Remove or change the bindings first.
+Editing a command changes the private command body but does not execute it or
+change its binding scope.
+
+`afsun command run stamp` (or `test`) is an explicit one-shot execution as
+the current user and waits for completion. Daemon-launched commands are
+asynchronous and do not block other devices or IPC. At most eight direct
+children are tracked, and one command name is rate limited to one launch per
+200 ms to guard against rapid wheel/control events. Launch output is not
+captured or displayed; direct scripts should redirect output to a file when
+needed. A process that outlives its parent can continue after daemon shutdown;
+Afsun does not kill unrelated applications or their descendants. A graphical
+application needs the appropriate session environment when the daemon starts.
+Scripts and programs run with your account's permissions. Do not put secrets
+in command-line arguments.
+
+The owner reported a successful physical Stage 16 macro test: a macro typed
+`clear` character by character and then pressed Enter. This owner observation
+is separate from offline automated regression evidence.
+
+The local store is `$XDG_CONFIG_HOME/afsun/commands/` (default
+`~/.config/afsun/commands/`) even with AFSUN_CONFIG set. Files are private
+mode 0600 and must be owned by the current user. Create, edit, inspect,
+discovery, preview, binding capture, and simulation never execute the saved
+body. `command run` is the explicit CLI test operation. For button execution,
+normal startup remains disabled and the daemon must be explicitly restarted:
+
+```sh
+afsun stop
+afsun start --allow-bash
+afsun command status
+```
+
+The TUI offers the same restart after confirmation. The option authorizes
+every saved named command for the whole daemon session, not only commands
+currently bound. Afsun refuses privileged/root command execution and never
+requests sudo to run a command. No hardware permissions are needed to create
+or inspect definitions.
 
 ## Recent button history
 

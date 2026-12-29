@@ -13,6 +13,7 @@ const DASHBOARD: &[&str] = &[
     "Bindings",
     "Permissions",
     "Service Management",
+    "Commands & Scripts",
     "Diagnostics",
     "Settings",
     "Exit",
@@ -631,7 +632,11 @@ fn binding_rows_for_profile(
             } else {
                 "Application default".into()
             };
-            let kind = if cycle_active {
+            let command_binding = action.starts_with("bash:");
+            let action = command_display(&action).unwrap_or(action);
+            let kind = if command_binding {
+                "Command".into()
+            } else if cycle_active {
                 format!(
                     "Cycle · {}",
                     match cycle_repeat.mode {
@@ -659,6 +664,12 @@ fn binding_rows_for_profile(
             }
         })
         .collect())
+}
+
+fn command_display(action: &str) -> Option<String> {
+    action
+        .strip_prefix("bash:")
+        .map(|name| format!("Run: {name}"))
 }
 
 fn binding_label(row: &BindingRow, width: usize) -> String {
@@ -2986,6 +2997,97 @@ fn macro_editor(
     }
 }
 
+fn select_command_action() -> Result<Option<String>> {
+    loop {
+        let definitions = crate::activity::list()?;
+        let mut choices = definitions
+            .iter()
+            .map(|definition| format!("Select {} · {:?}", definition.name, definition.kind))
+            .collect::<Vec<_>>();
+        choices.extend([
+            "Create a new command or script".into(),
+            "Inspect or test an existing command".into(),
+            "Cancel".into(),
+        ]);
+        let Some(selection) = menu(
+            "Execute a command or script",
+            command_execution_status(),
+            &choices,
+        )?
+        else {
+            return Ok(None);
+        };
+        if selection < definitions.len() {
+            return Ok(Some(format!("bash:{}", definitions[selection].name)));
+        }
+        if selection == definitions.len() {
+            let kinds = vec![
+                "Shell command".into(),
+                "Bash script".into(),
+                "Python script (python3 required to run)".into(),
+                "Executable/program with arguments".into(),
+                "Cancel".into(),
+            ];
+            let Some(kind_choice) = menu(
+                "Create command",
+                "The editor opens in this terminal. Nothing is executed while creating or binding a command.",
+                &kinds,
+            )?
+            else {
+                continue;
+            };
+            if kind_choice == kinds.len() - 1 {
+                continue;
+            }
+            let Some(name) = line("Command name: ")? else {
+                continue;
+            };
+            let kind = match kind_choice {
+                0 => crate::activity::CommandKind::Shell,
+                1 => crate::activity::CommandKind::Bash,
+                2 => crate::activity::CommandKind::Python,
+                _ => crate::activity::CommandKind::Program,
+            };
+            match crate::activity::edit(name.trim(), kind, None) {
+                Ok(()) => return Ok(Some(format!("bash:{}", name.trim()))),
+                Err(error) => show("Command not saved", error.to_string()),
+            }
+            continue;
+        }
+        if selection == definitions.len() + 1 {
+            if definitions.is_empty() {
+                show("No saved commands", "Create a command first.");
+                continue;
+            }
+            let names = definitions
+                .iter()
+                .map(|definition| format!("{} · {:?}", definition.name, definition.kind))
+                .collect::<Vec<_>>();
+            let Some(index) = menu(
+                "Inspect or test command",
+                "Inspection does not execute. Testing requires explicit confirmation.",
+                &names,
+            )?
+            else {
+                continue;
+            };
+            let definition = &definitions[index];
+            show(&format!("Command / {}", definition.name), &definition.body);
+            if confirm(&format!(
+                "Run {} once as your current user?",
+                definition.name
+            ))? {
+                match crate::activity::Commands::run_once(&definition.name) {
+                    Ok(()) => show("Command completed", "The command exited successfully."),
+                    Err(error) => show("Command failed", error.to_string()),
+                }
+            }
+            continue;
+        }
+        return Ok(None);
+    }
+}
+
 fn binding_editor(
     device: &DeviceRow,
     binding: &BindingRow,
@@ -3079,17 +3181,42 @@ fn binding_editor(
             return Ok(());
         }
         if choice == "Edit action" {
-            let include_dial = matches!(
-                device.driver.as_deref(),
-                Some(afsun::hardware::RemoteDriver::ID)
-                    | Some(afsun::hardware::RemoteDriver::BLUETOOTH_ID)
-            );
-            let internal_actions = afsun::engine::internal_action_names(include_dial).join(", ");
-            let Some(action) = line(&format!(
-                "Action (key, shortcut, mouse action, disabled; internal: {internal_actions}): "
-            ))?
+            let categories = vec![
+                "Key, shortcut, mouse action, or internal action".into(),
+                "Execute a command or script".into(),
+                "Cancel".into(),
+            ];
+            let Some(category) = menu(
+                "Binding action",
+                "Command bindings use the existing bash:NAME syntax and remain disabled unless the daemon was started with --allow-bash.",
+                &categories,
+            )?
             else {
                 continue;
+            };
+            if category == 2 {
+                continue;
+            }
+            let action = if category == 1 {
+                let Some(action) = select_command_action()? else {
+                    continue;
+                };
+                action
+            } else {
+                let include_dial = matches!(
+                    device.driver.as_deref(),
+                    Some(afsun::hardware::RemoteDriver::ID)
+                        | Some(afsun::hardware::RemoteDriver::BLUETOOTH_ID)
+                );
+                let internal_actions =
+                    afsun::engine::internal_action_names(include_dial).join(", ");
+                let Some(action) = line(&format!(
+                    "Action (key, shortcut, mouse action, disabled; internal: {internal_actions}): "
+                ))?
+                else {
+                    continue;
+                };
+                action
             };
             let action = action.trim();
             if action.is_empty() {
@@ -4516,6 +4643,326 @@ fn service() -> Result<()> {
     }
 }
 
+fn command_config() -> Result<Config> {
+    let path = cli::path()?;
+    match daemon::lifecycle()? {
+        daemon::Lifecycle::Running => Config::parse(&daemon::client("show")?),
+        daemon::Lifecycle::Stopped => {
+            if path.exists() {
+                Config::load(&path)
+            } else {
+                Config::initial()
+            }
+        }
+        daemon::Lifecycle::Starting | daemon::Lifecycle::ShuttingDown => Err(
+            "cannot inspect command references while the daemon is starting or shutting down".into(),
+        ),
+        daemon::Lifecycle::Unresponsive { pid } => Err(format!(
+            "cannot inspect command references: daemon process {pid} holds the lifecycle lock but does not answer IPC"
+        ).into()),
+    }
+}
+
+fn command_reference_text(name: &str) -> Result<String> {
+    let references = crate::activity::references(&command_config()?, name);
+    if references.is_empty() {
+        return Ok("No saved binding references this command.".into());
+    }
+    Ok(references
+        .into_iter()
+        .map(|reference| {
+            format!(
+                "{} · profile {} · group {} · {} · {}",
+                reference.device,
+                reference.profile,
+                reference.group,
+                reference.control,
+                reference.scope
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n"))
+}
+
+fn command_execution_status() -> String {
+    match daemon::client("command status") {
+        Ok(fields) => {
+            let mut parts = fields.trim().split('\t');
+            let enabled = parts.next().unwrap_or("unknown");
+            let running = parts.next().unwrap_or("?");
+            let simulated = parts.next() == Some("simulation");
+            format!(
+                "Command execution: {} for this session\nRunning commands: {running}{}",
+                if enabled == "enabled" {
+                    "enabled"
+                } else {
+                    "disabled"
+                },
+                if simulated {
+                    " · daemon is in simulation mode"
+                } else {
+                    ""
+                }
+            )
+        }
+        Err(_) => "Command execution: unavailable (daemon is stopped or IPC is unavailable)".into(),
+    }
+}
+
+fn command_manager() -> Result<()> {
+    loop {
+        let definitions = match crate::activity::list() {
+            Ok(definitions) => definitions,
+            Err(error) => {
+                show("Command store unavailable", error.to_string());
+                return Ok(());
+            }
+        };
+        let cfg = command_config()?;
+        let mut items = definitions
+            .iter()
+            .map(|definition| {
+                let refs = crate::activity::references(&cfg, &definition.name).len();
+                format!(
+                    "{} · {:?} · {} reference{}",
+                    definition.name,
+                    definition.kind,
+                    refs,
+                    if refs == 1 { "" } else { "s" }
+                )
+            })
+            .collect::<Vec<_>>();
+        items.push("Create command or script".into());
+        items.push("Command authorization…".into());
+        items.push("Back".into());
+        let Some(selection) = menu("Commands & Scripts", command_execution_status(), &items)?
+        else {
+            return Ok(());
+        };
+        if selection == items.len() - 1 {
+            return Ok(());
+        }
+        if selection == items.len() - 2 {
+            command_authorization()?;
+            continue;
+        }
+        if selection == definitions.len() {
+            let kinds = vec![
+                "Shell command".into(),
+                "Bash script".into(),
+                "Python script (python3 required to run)".into(),
+                "Executable/program with arguments".into(),
+                "Cancel".into(),
+            ];
+            let Some(kind_choice) = menu(
+                "Commands & Scripts / Create",
+                "The editor opens in the current terminal. Saving stores a private definition; it does not execute it.",
+                &kinds,
+            )?
+            else {
+                continue;
+            };
+            if kind_choice == kinds.len() - 1 {
+                continue;
+            }
+            let Some(name) = line("Command name (letters, digits, _ or -): ")? else {
+                continue;
+            };
+            let kind = match kind_choice {
+                0 => crate::activity::CommandKind::Shell,
+                1 => crate::activity::CommandKind::Bash,
+                2 => crate::activity::CommandKind::Python,
+                _ => crate::activity::CommandKind::Program,
+            };
+            match crate::activity::edit(name.trim(), kind, None) {
+                Ok(()) => show("Command saved", "Saved privately. Nothing was executed."),
+                Err(error) => show("Command not saved", error.to_string()),
+            }
+            continue;
+        }
+        let definition = &definitions[selection];
+        let options = vec![
+            "View contents".into(),
+            "Edit contents".into(),
+            "Rename".into(),
+            "Duplicate".into(),
+            "Test command (explicit execution)".into(),
+            "Show binding references".into(),
+            "Delete".into(),
+            "Back".into(),
+        ];
+        let Some(operation) = menu(
+            &format!("Commands & Scripts / {}", definition.name),
+            format!(
+                "Type: {:?}\n{}",
+                definition.kind,
+                command_execution_status()
+            ),
+            &options,
+        )?
+        else {
+            continue;
+        };
+        match operation {
+            0 => show(&format!("Command / {}", definition.name), &definition.body),
+            1 => match crate::activity::edit(
+                &definition.name,
+                definition.kind,
+                Some(&definition.body),
+            ) {
+                Ok(()) => show(
+                    "Command updated",
+                    "Saved privately. The edit did not execute.",
+                ),
+                Err(error) => show("Command unchanged", error.to_string()),
+            },
+            2 => {
+                let uses = crate::activity::references(&cfg, &definition.name);
+                if !uses.is_empty() {
+                    show(
+                        "Rename blocked",
+                        format!(
+                            "This command is referenced by:\n{}\nRemove or update the bindings before renaming.",
+                            command_reference_text(&definition.name)?
+                        ),
+                    );
+                } else if let Some(new_name) = line("New command name: ")?
+                    && confirm(&format!(
+                        "Rename {} to {}?",
+                        definition.name,
+                        new_name.trim()
+                    ))?
+                {
+                    match crate::activity::rename(&definition.name, new_name.trim()) {
+                        Ok(()) => show("Command renamed", "No binding references needed updating."),
+                        Err(error) => show("Rename failed", error.to_string()),
+                    }
+                }
+            }
+            3 => {
+                if let Some(new_name) = line("New command name for the copy: ")? {
+                    match crate::activity::duplicate(&definition.name, new_name.trim()) {
+                        Ok(()) => show(
+                            "Command duplicated",
+                            "The copy is saved but not bound or executed.",
+                        ),
+                        Err(error) => show("Duplicate failed", error.to_string()),
+                    }
+                }
+            }
+            4 => {
+                let state = command_execution_status();
+                if state.contains("disabled for this session") {
+                    show(
+                        "Command testing unavailable",
+                        "Restart Afsun with command execution enabled before testing a command. Testing requires explicit confirmation.",
+                    );
+                } else if confirm(&format!(
+                    "Run {} once as your current user? Saved commands can access files and services available to your account.",
+                    definition.name
+                ))? {
+                    match crate::activity::Commands::run_once(&definition.name) {
+                        Ok(()) => show(
+                            "Command completed",
+                            "The process completed successfully. Its standard output and error are not displayed by the saved-command runner.",
+                        ),
+                        Err(error) => show("Command failed", error.to_string()),
+                    }
+                }
+            }
+            5 => show(
+                &format!("References / {}", definition.name),
+                command_reference_text(&definition.name)?,
+            ),
+            6 => {
+                let uses = crate::activity::references(&cfg, &definition.name);
+                if !uses.is_empty() {
+                    show(
+                        "Delete blocked",
+                        format!(
+                            "This command is referenced by:\n{}\nRemove or change the bindings first.",
+                            command_reference_text(&definition.name)?
+                        ),
+                    );
+                } else if confirm(&format!(
+                    "Permanently delete {}? This cannot be undone.",
+                    definition.name
+                ))? {
+                    match crate::activity::delete(&definition.name) {
+                        Ok(()) => show("Command deleted", "The private command file was removed."),
+                        Err(error) => show("Delete failed", error.to_string()),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn command_authorization() -> Result<()> {
+    let active_status = daemon::client("command status").ok();
+    if active_status
+        .as_deref()
+        .is_some_and(|fields| fields.trim_start().starts_with("enabled\t"))
+    {
+        show(
+            "Command execution enabled",
+            "Named commands are authorized for this daemon session.",
+        );
+        return Ok(());
+    }
+    let simulation_notice = if active_status
+        .as_deref()
+        .is_some_and(|fields| fields.trim_end().ends_with("simulation"))
+    {
+        " The current daemon is simulated; continuing switches to live management and may open enabled devices."
+    } else {
+        ""
+    };
+    if !confirm(&format!(
+        "Restart Afsun with named command execution enabled? This authorizes every saved named command for the entire daemon session. Commands still run as your unprivileged user; none are run now.{simulation_notice}"
+    ))? {
+        return Ok(());
+    }
+    let lifecycle = daemon::lifecycle()?;
+    if matches!(lifecycle, daemon::Lifecycle::Running) {
+        daemon::stop()?;
+    }
+    match daemon::start(Some("--allow-bash")) {
+        Ok(()) => show(
+            "Command execution enabled",
+            "Afsun restarted with named commands authorized for this session.",
+        ),
+        Err(error) => show(
+            "Could not restart Afsun",
+            format!(
+                "{error}\nSaved commands were not executed. Start Afsun normally to keep command execution disabled."
+            ),
+        ),
+    }
+    Ok(())
+}
+
+fn commands_screen() -> Result<()> {
+    loop {
+        let items = vec![
+            "Manage saved commands and scripts".into(),
+            "Command execution status".into(),
+            "Restart daemon with command execution enabled".into(),
+            "Back".into(),
+        ];
+        let Some(index) = menu("Commands & Scripts", command_execution_status(), &items)? else {
+            return Ok(());
+        };
+        match index {
+            0 => command_manager()?,
+            1 => show("Command execution", command_execution_status()),
+            2 => command_authorization()?,
+            _ => return Ok(()),
+        }
+    }
+}
+
 fn diagnostics() -> Result<()> {
     loop {
         let options = vec![
@@ -4652,8 +5099,9 @@ pub fn run() -> Result<()> {
             2 => bindings()?,
             3 => permissions_screen()?,
             4 => service()?,
-            5 => diagnostics()?,
-            6 => settings()?,
+            5 => commands_screen()?,
+            6 => diagnostics()?,
+            7 => settings()?,
             _ => return Ok(()),
         }
     }
@@ -4802,11 +5250,21 @@ mod tests {
             "Bindings",
             "Permissions",
             "Service Management",
+            "Commands & Scripts",
             "Diagnostics",
             "Settings",
         ] {
             assert!(DASHBOARD.contains(&required));
         }
+    }
+
+    #[test]
+    fn named_command_binding_has_human_readable_command_label() {
+        assert_eq!(
+            command_display("bash:open-firefox").as_deref(),
+            Some("Run: open-firefox")
+        );
+        assert_eq!(command_display("Ctrl+L"), None);
     }
 
     #[test]

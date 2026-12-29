@@ -91,8 +91,9 @@ device or shared profile scope for broader changes.
 ## Evidence
 
 Stage 15 and 15.1 profile switching and profile-scoped binding editing were
-owner-reported as physically validated before this stage. Macro behavior in
-this document is covered by offline tests only; Stage 16 has not received
-physical validation. In particular, text/layout results, wheel timing,
-simultaneous ownership conflicts, long sequences, hotplug cancellation, and
-the user's intended multi-device workflows still require physical testing.
+owner-reported as physically validated before this stage. The owner also
+reported a successful physical Stage 16 test: the sequential macro typed
+`clear` character by character and then pressed Enter. That report is
+separate from offline regression evidence and does not validate every text
+layout, wheel timing, simultaneous ownership conflict, long sequence, hotplug
+cancellation, or multi-device macro workflow.

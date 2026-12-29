@@ -824,6 +824,18 @@ impl Session {
         let p = &mut cfg.profiles[i];
         let mut save = false;
         match words.as_slice() {
+            ["command", "status"] => {
+                let (enabled, running) = self.commands.status_fields();
+                return Ok(format!(
+                    "{}\t{running}\t{}",
+                    if enabled { "enabled" } else { "disabled" },
+                    if self.output.is_none() {
+                        "simulation"
+                    } else {
+                        "live"
+                    }
+                ));
+            }
             ["wizard", "list"] => return Ok(self.wizard_devices(&cfg)),
             ["wizard", "runtime", id] => return Ok(self.wizard_runtime(id, &cfg)),
             ["wizard", "capture", id] => return self.start_wizard_capture(id),
@@ -2199,6 +2211,16 @@ mod tests {
                 .is_err()
         );
         assert!(state.wizard_capture.is_none());
+    }
+
+    #[test]
+    fn command_authorization_status_reports_current_session_without_launching() {
+        let mut state = simulated();
+        assert_eq!(
+            state.handle("command status", Path::new("unused")).unwrap(),
+            "disabled\t0\tsimulation"
+        );
+        assert_eq!(state.commands.status_fields(), (false, 0));
     }
 
     #[test]

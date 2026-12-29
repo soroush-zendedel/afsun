@@ -46,8 +46,9 @@ const HELP: &str = r#"afsun • Linux input remapper
   monitor SECONDS                  USB remote diagnostics (shortcuts stay active)
   init [--legacy] | validate       create or check the user TOML configuration
   daemon | start [--simulate | --allow-bash]   foreground or detached service
-  command set NAME 'BASH SCRIPT'   save a local command, then bind K1 bash:NAME
-  command run NAME                explicitly test a saved command as this user
+  command list|show NAME|set NAME 'SCRIPT'|create NAME KIND|edit NAME
+  command rename OLD NEW|duplicate OLD NEW|delete NAME|references NAME|run NAME
+                                  manage/test private named commands; KIND is bash|shell|python|program
   --log [N]                        newest button actions first (default 33)
   log-limit N                      persist display count, 0 stops recording
   wheel hp|mosart [MILLISECONDS]   filter a mouse via uinput until Ctrl-C
@@ -391,6 +392,25 @@ fn should_open_tui(stdin_is_terminal: bool, stdout_is_terminal: bool) -> bool {
     stdin_is_terminal && stdout_is_terminal
 }
 
+fn command_reference_config(path: &Path) -> Result<Config> {
+    match daemon::lifecycle()? {
+        daemon::Lifecycle::Running => Config::parse(&daemon::client("show")?),
+        daemon::Lifecycle::Stopped => {
+            if path.exists() {
+                Config::load(path)
+            } else {
+                Config::initial()
+            }
+        }
+        daemon::Lifecycle::Starting | daemon::Lifecycle::ShuttingDown => Err(
+            "cannot safely inspect command references while the daemon is starting or shutting down".into(),
+        ),
+        daemon::Lifecycle::Unresponsive { pid } => Err(format!(
+            "cannot safely inspect command references: daemon process {pid} holds the lifecycle lock but does not answer IPC"
+        ).into()),
+    }
+}
+
 pub fn run(args: &[String]) -> Result<()> {
     let parts: Vec<_> = args.iter().map(String::as_str).collect();
     match parts.as_slice() {
@@ -470,8 +490,68 @@ pub fn run(args: &[String]) -> Result<()> {
             crate::activity::define(name, body)?;
             println!("Saved bash:{name}")
         }
-        ["command", "run", name] => crate::activity::Commands::run_once(name)?,
-        ["command", ..] => return Err("usage: afsun command set NAME 'SCRIPT'".into()),
+        ["command", "create", name, kind] => {
+            let kind = crate::activity::CommandKind::parse(kind)?;
+            crate::activity::edit(name, kind, None)?;
+            println!("Saved {kind:?} command {name}; it was not executed")
+        }
+        ["command", "edit", name] => {
+            let definition = crate::activity::definition(name)?;
+            crate::activity::edit(name, definition.kind, Some(&definition.body))?;
+            println!("Saved command {name}; it was not executed")
+        }
+        ["command", "list"] => {
+            for definition in crate::activity::list()? {
+                println!("{}\t{:?}", definition.name, definition.kind);
+            }
+        }
+        ["command", "show", name] => {
+            let definition = crate::activity::definition(name)?;
+            println!("{} ({:?})\n{}", definition.name, definition.kind, definition.body);
+        }
+        ["command", "references", name] => {
+            let config_path = path()?;
+            let config = command_reference_config(&config_path)?;
+            let references = crate::activity::references(&config, name);
+            if references.is_empty() { println!("No binding references command {name}"); }
+            for reference in references {
+                println!("{}\t{}\t{}\t{}\t{}", reference.device, reference.profile, reference.group, reference.control, reference.scope);
+            }
+        }
+        ["command", "rename", old, new] => {
+            let config_path = path()?;
+            let config = command_reference_config(&config_path)?;
+            crate::activity::ensure_unreferenced(&config, old)?;
+            crate::activity::rename(old, new)?;
+            println!("Renamed command {old} to {new}");
+        }
+        ["command", "duplicate", old, new] => {
+            crate::activity::duplicate(old, new)?;
+            println!("Duplicated command {old} as {new}");
+        }
+        ["command", "delete", name] => {
+            let config_path = path()?;
+            let config = command_reference_config(&config_path)?;
+            crate::activity::ensure_unreferenced(&config, name)?;
+            crate::activity::delete(name)?;
+            println!("Deleted command {name}");
+        }
+        ["command", "run" | "test", name] => crate::activity::Commands::run_once(name)?,
+        ["command", "status"] => match daemon::client("command status") {
+            Ok(fields) => {
+                let mut fields = fields.trim().split('\t');
+                let enabled = fields.next().unwrap_or("unknown");
+                let running = fields.next().unwrap_or("?");
+                let simulated = fields.next() == Some("simulation");
+                println!(
+                    "Command execution: {} for this session\nRunning commands: {running}{}",
+                    if enabled == "enabled" { "enabled" } else { "disabled" },
+                    if simulated { " · simulation mode" } else { "" }
+                );
+            }
+            Err(_) => println!("Command execution: unavailable (daemon stopped or IPC unavailable)"),
+        },
+        ["command", ..] => return Err("usage: afsun command list|show NAME|set NAME SCRIPT|create NAME KIND|edit NAME|rename OLD NEW|duplicate OLD NEW|delete NAME|references NAME|run NAME|status".into()),
         ["--log"] | ["--log", _] => {
             let count = if parts.len() == 2 {
                 parts[1].parse()?

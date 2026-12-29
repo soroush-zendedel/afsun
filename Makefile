@@ -33,10 +33,11 @@ install: release
 	install -Dm644 docs/architecture/0013-first-run-installation.md "$(DESTDIR)$(PREFIX)/share/doc/afsun/architecture/0013-first-run-installation.md"
 	install -Dm644 docs/architecture/0017-per-device-profiles.md "$(DESTDIR)$(PREFIX)/share/doc/afsun/architecture/0017-per-device-profiles.md"
 	install -Dm644 docs/architecture/0018-sequential-macros.md "$(DESTDIR)$(PREFIX)/share/doc/afsun/architecture/0018-sequential-macros.md"
+	install -Dm644 docs/architecture/0019-command-script-manager.md "$(DESTDIR)$(PREFIX)/share/doc/afsun/architecture/0019-command-script-manager.md"
 uninstall:
 	@if [ "$(shell id -u)" = "0" ]; then echo "make uninstall is user-local; run it without sudo" >&2; exit 1; fi
 	rm -f "$(DESTDIR)$(PREFIX)/bin/afsun" "$(DESTDIR)$(PREFIX)/share/afsun/config.toml"
-	rm -f "$(DESTDIR)$(PREFIX)/share/doc/afsun/usage.md" "$(DESTDIR)$(PREFIX)/share/doc/afsun/LICENSE" "$(DESTDIR)$(PREFIX)/share/doc/afsun/THIRD_PARTY_NOTICES.md" "$(DESTDIR)$(PREFIX)/share/doc/afsun/architecture/0012-rootless-permissions.md" "$(DESTDIR)$(PREFIX)/share/doc/afsun/architecture/0013-first-run-installation.md" "$(DESTDIR)$(PREFIX)/share/doc/afsun/architecture/0017-per-device-profiles.md" "$(DESTDIR)$(PREFIX)/share/doc/afsun/architecture/0018-sequential-macros.md"
+	rm -f "$(DESTDIR)$(PREFIX)/share/doc/afsun/usage.md" "$(DESTDIR)$(PREFIX)/share/doc/afsun/LICENSE" "$(DESTDIR)$(PREFIX)/share/doc/afsun/THIRD_PARTY_NOTICES.md" "$(DESTDIR)$(PREFIX)/share/doc/afsun/architecture/0012-rootless-permissions.md" "$(DESTDIR)$(PREFIX)/share/doc/afsun/architecture/0013-first-run-installation.md" "$(DESTDIR)$(PREFIX)/share/doc/afsun/architecture/0017-per-device-profiles.md" "$(DESTDIR)$(PREFIX)/share/doc/afsun/architecture/0018-sequential-macros.md" "$(DESTDIR)$(PREFIX)/share/doc/afsun/architecture/0019-command-script-manager.md"
 	rmdir "$(DESTDIR)$(PREFIX)/share/doc/afsun/architecture" "$(DESTDIR)$(PREFIX)/share/doc/afsun" "$(DESTDIR)$(PREFIX)/share/afsun" 2>/dev/null || true
 package: release
 	python3 tools/generate-third-party-notices.py "$(CARGO_TARGET_DIR)/THIRD_PARTY_NOTICES.md"
@@ -50,10 +51,11 @@ package: release
 	install -Dm644 docs/architecture/0013-first-run-installation.md $(CARGO_TARGET_DIR)/$(PACKAGE)/docs/architecture/0013-first-run-installation.md
 	install -Dm644 docs/architecture/0017-per-device-profiles.md $(CARGO_TARGET_DIR)/$(PACKAGE)/docs/architecture/0017-per-device-profiles.md
 	install -Dm644 docs/architecture/0018-sequential-macros.md $(CARGO_TARGET_DIR)/$(PACKAGE)/docs/architecture/0018-sequential-macros.md
+	install -Dm644 docs/architecture/0019-command-script-manager.md $(CARGO_TARGET_DIR)/$(PACKAGE)/docs/architecture/0019-command-script-manager.md
 	install -Dm644 docs/hardware/stage10-rootless-udev-proposal.md $(CARGO_TARGET_DIR)/$(PACKAGE)/docs/hardware/stage10-rootless-udev-proposal.md
 	install -Dm755 packaging/install-user.sh $(CARGO_TARGET_DIR)/$(PACKAGE)/install.sh
 	install -Dm755 packaging/uninstall-user.sh $(CARGO_TARGET_DIR)/$(PACKAGE)/uninstall.sh
-	tar -C $(CARGO_TARGET_DIR) -czf $(CARGO_TARGET_DIR)/$(PACKAGE).tar.gz $(PACKAGE)/afsun $(PACKAGE)/README.md $(PACKAGE)/LICENSE $(PACKAGE)/THIRD_PARTY_NOTICES.md $(PACKAGE)/usage.md $(PACKAGE)/config.toml $(PACKAGE)/install.sh $(PACKAGE)/uninstall.sh $(PACKAGE)/docs/architecture/0012-rootless-permissions.md $(PACKAGE)/docs/architecture/0013-first-run-installation.md $(PACKAGE)/docs/architecture/0017-per-device-profiles.md $(PACKAGE)/docs/architecture/0018-sequential-macros.md $(PACKAGE)/docs/hardware/stage10-rootless-udev-proposal.md
+	tar -C $(CARGO_TARGET_DIR) -czf $(CARGO_TARGET_DIR)/$(PACKAGE).tar.gz $(PACKAGE)/afsun $(PACKAGE)/README.md $(PACKAGE)/LICENSE $(PACKAGE)/THIRD_PARTY_NOTICES.md $(PACKAGE)/usage.md $(PACKAGE)/config.toml $(PACKAGE)/install.sh $(PACKAGE)/uninstall.sh $(PACKAGE)/docs/architecture/0012-rootless-permissions.md $(PACKAGE)/docs/architecture/0013-first-run-installation.md $(PACKAGE)/docs/architecture/0017-per-device-profiles.md $(PACKAGE)/docs/architecture/0018-sequential-macros.md $(PACKAGE)/docs/architecture/0019-command-script-manager.md $(PACKAGE)/docs/hardware/stage10-rootless-udev-proposal.md
 deb: release
 	@command -v dpkg-deb >/dev/null 2>&1 || { echo "make deb requires dpkg-deb; use make package for a Linux archive" >&2; exit 1; }
 	@test -n "$(DEB_ARCH)" || { echo "could not detect Debian architecture; set DEB_ARCH explicitly" >&2; exit 1; }
@@ -69,6 +71,7 @@ deb: release
 	install -Dm644 docs/architecture/0013-first-run-installation.md $(DEB_STAGE)/usr/share/doc/afsun/architecture/0013-first-run-installation.md
 	install -Dm644 docs/architecture/0017-per-device-profiles.md $(DEB_STAGE)/usr/share/doc/afsun/architecture/0017-per-device-profiles.md
 	install -Dm644 docs/architecture/0018-sequential-macros.md $(DEB_STAGE)/usr/share/doc/afsun/architecture/0018-sequential-macros.md
+	install -Dm644 docs/architecture/0019-command-script-manager.md $(DEB_STAGE)/usr/share/doc/afsun/architecture/0019-command-script-manager.md
 	mkdir -p $(DEB_STAGE)/DEBIAN
 	sed -e 's/@VERSION@/$(DEB_VERSION)/g' -e 's/@ARCH@/$(DEB_ARCH)/g' packaging/debian/control.in > $(DEB_STAGE)/DEBIAN/control
 	dpkg-deb --build --root-owner-group $(DEB_STAGE) $(CARGO_TARGET_DIR)/$(DEB_PACKAGE)

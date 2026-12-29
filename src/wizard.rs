@@ -475,7 +475,8 @@ fn action_prompt_with(
         println!("  6. Remove this override and inherit from the profile");
         println!("  7. Create or edit a cycle for this control");
         println!("  8. Create or edit a sequential macro");
-        println!("  9. Cancel");
+        println!("  9. Execute a command or script");
+        println!("  10. Cancel");
         let Some(choice) = read_line("Choice: ")? else {
             return Ok(None);
         };
@@ -506,9 +507,13 @@ fn action_prompt_with(
             "6" => return Ok(Some("<inherit>".into())),
             "7" => return Ok(Some("<cycle-editor>".into())),
             "8" => return Ok(Some("<macro-editor>".into())),
-            "9" => return Ok(None),
+            "9" => match command_action_prompt(&mut read_line)? {
+                Some(action) => action,
+                None => continue,
+            },
+            "10" => return Ok(None),
             _ => {
-                println!("Choose an option from 1 to 9, or press Escape to cancel.");
+                println!("Choose an option from 1 to 10, or press Escape to cancel.");
                 continue;
             }
         };
@@ -524,12 +529,109 @@ fn action_prompt_with(
     }
 }
 
+fn command_action_prompt(
+    read_line: &mut impl FnMut(&str) -> io::Result<Option<String>>,
+) -> io::Result<Option<String>> {
+    loop {
+        let definitions = match crate::activity::list() {
+            Ok(definitions) => definitions,
+            Err(error) => {
+                println!("Command store unavailable: {error}");
+                return Ok(None);
+            }
+        };
+        println!("\nExecute a command or script:");
+        for (index, definition) in definitions.iter().enumerate() {
+            println!(
+                "  {}. {} ({:?})",
+                index + 1,
+                definition.name,
+                definition.kind
+            );
+        }
+        let create_index = definitions.len() + 1;
+        let inspect_index = definitions.len() + 2;
+        println!("  {create_index}. Create a command");
+        println!("  {inspect_index}. Inspect or test an existing command");
+        println!("  0. Cancel");
+        let Some(choice) = read_line("Choice: ")? else {
+            return Ok(None);
+        };
+        let Ok(number) = choice.trim().parse::<usize>() else {
+            println!("Enter a listed number.");
+            continue;
+        };
+        if number == 0 {
+            return Ok(None);
+        }
+        if (1..=definitions.len()).contains(&number) {
+            let name = &definitions[number - 1].name;
+            return Ok(Some(format!("bash:{name}")));
+        }
+        if number == create_index {
+            let Some(name) = read_line("New command name: ")? else {
+                return Ok(None);
+            };
+            println!(
+                "Type: 1 shell command, 2 Bash script, 3 Python script, 4 executable with arguments"
+            );
+            let Some(kind) = read_line("Type: ")? else {
+                return Ok(None);
+            };
+            let kind = match kind.trim() {
+                "1" => crate::activity::CommandKind::Shell,
+                "2" => crate::activity::CommandKind::Bash,
+                "3" => crate::activity::CommandKind::Python,
+                "4" => crate::activity::CommandKind::Program,
+                _ => {
+                    println!("Choose 1, 2, 3, or 4.");
+                    continue;
+                }
+            };
+            match crate::activity::edit(name.trim(), kind, None) {
+                Ok(()) => return Ok(Some(format!("bash:{}", name.trim()))),
+                Err(error) => {
+                    println!("Command not saved: {error}");
+                    continue;
+                }
+            }
+        }
+        if number == inspect_index {
+            let Some(name) = read_line("Command name to inspect/test: ")? else {
+                return Ok(None);
+            };
+            match crate::activity::definition(name.trim()) {
+                Ok(definition) => {
+                    println!(
+                        "\n{} ({:?})\n{}",
+                        definition.name, definition.kind, definition.body
+                    );
+                    let Some(test) = read_line("Run this command once as your user? [y/N]: ")?
+                    else {
+                        return Ok(None);
+                    };
+                    if matches!(test.trim(), "y" | "Y" | "yes" | "YES") {
+                        match crate::activity::Commands::run_once(&definition.name) {
+                            Ok(()) => println!("Command completed successfully."),
+                            Err(error) => println!("Command failed: {error}"),
+                        }
+                    }
+                }
+                Err(error) => println!("Cannot inspect command: {error}"),
+            }
+            continue;
+        }
+        println!("Choose one of the listed numbers, or 0 to cancel.");
+    }
+}
+
 fn validate_action_for_transport(action: &str, transport: &str) -> std::result::Result<(), String> {
     if action.starts_with("bash:") {
-        return Err(
-            "command actions are not offered by the wizard; use an existing explicitly authorized device command"
-                .into(),
-        );
+        let name = action.strip_prefix("bash:").unwrap_or_default();
+        if !afsun::engine::command_name(name) {
+            return Err("invalid named command".into());
+        }
+        return Ok(());
     }
     afsun::engine::action(action).map_err(|error| error.to_string())?;
     if afsun::engine::internal_action_requires_dial(action) && !supports_dial_actions(transport) {
@@ -2066,7 +2168,11 @@ mod tests {
             Ok(())
         );
         assert!(validate_action_for_transport("dial.next_mode", "USB receiver").is_err());
-        assert!(validate_action_for_transport("bash:open", "Bluetooth").is_err());
+        assert_eq!(
+            validate_action_for_transport("bash:open", "Bluetooth"),
+            Ok(())
+        );
+        assert!(validate_action_for_transport("bash:../open", "Bluetooth").is_err());
         let advertised = afsun::engine::internal_action_names(true);
         assert!(advertised.contains(&"dial.next_mode"));
         assert!(!advertised.contains(&"dial.next"));

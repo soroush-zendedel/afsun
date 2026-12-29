@@ -20,6 +20,8 @@ permission setup. It does not need a desktop environment or systemd.
   terminal dashboard.
 - Canonical internal actions shared by the CLI, TUI and binding wizard;
   dial switching uses `dial.next_mode` and `dial.previous_mode`.
+- Private named shell, Bash, Python, and executable commands, with explicit
+  daemon-session authorization and a TUI command manager.
 
 Afsun does not claim universal Linux input compatibility. An input function
 must be identifiable and safely isolated before Afsun can manage it. Tablet,
@@ -111,6 +113,10 @@ device-specific owner setting; the default remains 10 ms. USB remote filter
 settings are independent. These reports do not establish behavior on all
 hardware revisions or unrestricted simultaneous-button rollover.
 
+For Stage 16, the owner also reported physically validating one sequential
+macro that typed `clear` character by character and then pressed Enter. That
+owner observation is distinct from automated macro regression tests.
+
 See docs/usage.md for full workflows and recovery steps. Hardware observations
 and their evidence status are under docs/hardware and docs/observations.
 
@@ -123,6 +129,16 @@ Existing `devices.bindings` entries keep their global-device meaning. New
 devices start with the currently active profile; adding another profile is an
 explicit operation. See the “Per-device profile workflows” section in
 [`docs/usage.md`](docs/usage.md) for a Terminal/Firefox shortcut-remote example.
+
+## Commands and scripts
+
+Named commands can be managed with `afsun command` or from the TUI's
+**Commands & Scripts** screen. They run as the ordinary user, are never
+executed by discovery, preview, capture, or simulation, and bindings remain
+blocked unless the daemon was explicitly started with `afsun start
+--allow-bash`. That option authorizes every saved named command for that
+daemon session. See the [command and script guide](docs/usage.md#commands-and-scripts)
+for shell, Python, executable, and binding examples.
 
 ## Draft alpha release notes
 

@@ -130,8 +130,16 @@ struct StatusReport {
     permission_required_devices: usize,
     activation_failed_devices: usize,
     warnings: Vec<String>,
+    command_execution: Option<CommandExecutionStatus>,
     global_settings: Option<LegacySettings>,
     devices: Vec<StatusDevice>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct CommandExecutionStatus {
+    enabled_for_session: bool,
+    running_commands: usize,
+    simulated: bool,
 }
 
 pub(crate) fn run(args: &[&str]) -> afsun::Result<()> {
@@ -192,6 +200,42 @@ fn collect_status() -> afsun::Result<StatusReport> {
         }
     } else {
         Vec::new()
+    };
+    let command_execution = if daemon_running {
+        match daemon::client("command status") {
+            Ok(value) => {
+                let mut fields = value.trim().split('\t');
+                let enabled = fields.next();
+                let running = fields.next().and_then(|field| field.parse::<usize>().ok());
+                let simulated = fields.next().map(|field| field == "simulation");
+                match (enabled, running, simulated, fields.next()) {
+                    (Some("enabled"), Some(running_commands), Some(simulated), None) => {
+                        Some(CommandExecutionStatus {
+                            enabled_for_session: true,
+                            running_commands,
+                            simulated,
+                        })
+                    }
+                    (Some("disabled"), Some(running_commands), Some(simulated), None) => {
+                        Some(CommandExecutionStatus {
+                            enabled_for_session: false,
+                            running_commands,
+                            simulated,
+                        })
+                    }
+                    _ => {
+                        warnings.push("Command execution status response was malformed; status is unavailable.".into());
+                        None
+                    }
+                }
+            }
+            Err(error) => {
+                warnings.push(format!("Command execution status unavailable: {error}"));
+                None
+            }
+        }
+    } else {
+        None
     };
     let live_by_id = live_states
         .iter()
@@ -319,6 +363,7 @@ fn collect_status() -> afsun::Result<StatusReport> {
             .filter(|device| device.state == DeviceState::DriverActivationFailed)
             .count(),
         warnings,
+        command_execution,
         global_settings,
         devices,
     })
@@ -690,6 +735,49 @@ fn render(report: &StatusReport, width: usize, color: bool, verbose: bool) -> St
         status.to_owned()
     };
     writeln!(out, "Afsun status\nService: {status}").unwrap();
+    if let Some(commands) = &report.command_execution {
+        if width < 60 {
+            writeln!(
+                out,
+                "Commands: {} · running {}",
+                if commands.enabled_for_session {
+                    "enabled"
+                } else {
+                    "disabled"
+                },
+                commands.running_commands
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                out,
+                "Command execution: {} for this session · Running commands: {}{}",
+                if commands.enabled_for_session {
+                    "enabled"
+                } else {
+                    "disabled"
+                },
+                commands.running_commands,
+                if commands.simulated {
+                    " · simulation"
+                } else {
+                    ""
+                }
+            )
+            .unwrap();
+        }
+    } else {
+        writeln!(
+            out,
+            "{}",
+            if width < 60 {
+                "Commands: unavailable"
+            } else {
+                "Command execution: unavailable (daemon is not responding)"
+            }
+        )
+        .unwrap();
+    }
     if report.managed_mode {
         if width < 82 {
             if let Some(active) = report.active_devices {
@@ -1252,6 +1340,7 @@ mod tests {
             permission_required_devices: 0,
             activation_failed_devices: 0,
             warnings: vec![],
+            command_execution: None,
             global_settings: None,
             devices: vec![
                 device(
@@ -1356,6 +1445,7 @@ mod tests {
             permission_required_devices: 0,
             activation_failed_devices: 0,
             warnings: vec![],
+            command_execution: None,
             global_settings: None,
             devices,
         };
@@ -1383,6 +1473,7 @@ mod tests {
             warnings: vec![
                 "Daemon process 4669 holds the lifecycle lock but does not answer IPC; do not remove the lock file.".into(),
             ],
+            command_execution: None,
             global_settings: None,
             devices: Vec::new(),
         };
@@ -1426,6 +1517,7 @@ mod tests {
             permission_required_devices: 0,
             activation_failed_devices: 0,
             warnings: vec![],
+            command_execution: None,
             global_settings: None,
             devices,
         };
@@ -1707,6 +1799,11 @@ mod tests {
             permission_required_devices: 0,
             activation_failed_devices: 0,
             warnings: vec!["daemon stopped".into()],
+            command_execution: Some(CommandExecutionStatus {
+                enabled_for_session: true,
+                running_commands: 2,
+                simulated: false,
+            }),
             global_settings: None,
             devices: vec![device(
                 "Mouse",
@@ -1724,6 +1821,8 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(value["schema_version"], 1);
         assert_eq!(value["devices"][0]["state"], "disconnected");
+        assert_eq!(value["command_execution"]["enabled_for_session"], true);
+        assert_eq!(value["command_execution"]["running_commands"], 2);
         assert!(!json.contains("\\u001b"));
     }
 }
