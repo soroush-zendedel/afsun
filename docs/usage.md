@@ -2095,3 +2095,270 @@ devices unless each listed interface is intended for Afsun.
 10. Upgrade the archive or `.deb` and confirm configuration and permission
     files remain untouched. Uninstall the package and verify it removes only
     the executable and package documentation, not user data or permissions.
+
+## External Access
+
+This experimental feature is available in alpha.3. It defaults
+to disabled. Only use it with a client you trust to operate the entire
+desktop. Virtual keyboard input reaches whichever application has focus
+and can type shell commands. Denying command execution in the API cannot
+prevent that. There is no application targeting.
+
+Use a normal user account and a managed configuration. Choose a verified
+device from `afsun discover`. Replace ID throughout with its exact
+identity. Treat IDs as private. External enrollment saves new devices
+with remapping off. Existing remapping stays as configured. First enrollment
+in a legacy file switches to managed mode and ends legacy automatic
+selection. Keep a separate copy of the old configuration for alpha.2.
+
+```sh
+afsun discover
+afsun external enable ID
+afsun external status ID
+afsun start
+python3 examples/external_keyboard.py ID
+```
+
+Skip start if the live daemon is already running. A location-only USB
+device requires `afsun external enable ID --allow-location-identity`.
+That choice accepts the risk that a same-model replacement on that port
+can be indistinguishable. A USB receiver represents the receiver itself.
+Bluetooth requires the verified remote topology and a connected matching
+BlueZ device. Missing or ambiguous evidence prevents approval.
+
+In a second terminal inspect the request. Compare the code to the one
+printed by the intended client **before** approving. Use the actual code
+for CODE. A pending request expires after 60 seconds.
+
+```sh
+afsun external status ID
+afsun external approve ID CODE
+```
+
+Immediately focus an empty text editor. The example waits eight seconds,
+then sends A, B and Shift+C, releases all keys and closes. On a US layout
+with Caps Lock off, expect `abC`. No Enter is sent. The optional
+`--wait-for-revocation` variant waits after releasing the keys. Disconnect
+the device to see the terminal error `authorization_revoked`.
+The example uses only the Python standard library. Python is optional.
+Archive users can find the example at `docs/examples/external_keyboard.py`
+and installed users under `share/doc/afsun/examples/`.
+
+```sh
+afsun external status
+afsun status --verbose
+afsun status --json
+afsun doctor
+afsun external revoke ID
+afsun external disable ID
+```
+
+Revoke ends the pending or active request. Disable also removes saved
+permission. Neither changes ordinary remapping. Conversely, disabling
+ordinary remapping leaves external permission in place. Forgetting the
+device removes both. A configuration file edit takes effect on successful
+reload. Use revoke or disable for immediate administrative action.
+
+In the TUI open **Devices → device → External Access**. Enable the
+keyboard and use **Refresh state** to inspect presence, the virtual
+keyboard, pending code, client PID and session count. Select **Authorize
+client** only after comparing codes. **Revoke access** and **Disable
+external access** have the same behavior as their CLI equivalents.
+The dedicated device name is `Afsun external keyboard`. It exists only
+during an approved session. Native notifications, when enabled, can report
+authorization and session end.
+
+For request examples, same-user isolation limits and timing definitions,
+see [decision 0021](architecture/0021-hardware-bound-external-input.md).
+
+### Physical validation checklist
+
+Perform these checks separately from automated tests in a disposable
+desktop session, with a second trusted input device for recovery. Use an
+empty editor, no sensitive windows, and only harmless key choices. Keep
+measurement records outside the repository. No permission or pairing
+changes are needed for this procedure on an already configured machine.
+
+1. With external access disabled, confirm normal input and remapping work.
+   Check the external keyboard is absent. Enable only the external role
+   on a verified USB keyboard and verify its physical keys still work
+   normally before, during and after a client request.
+2. Start the example. Inspect pending state, try an incorrect code and
+   verify that no keyboard appears. Compare the correct code and approve.
+   Verify one session, one dedicated keyboard and the expected editor
+   events. After close, verify zero sessions and removal of that keyboard.
+3. Repeat with the revocation option. Record the physical disconnect time,
+   the daemon detection time, authorization invalidation and cleanup
+   separately using the monotonic fields described in decision 0021.
+   Check the error and absence of the keyboard. Repeat while a test client
+   holds Shift and while a tap is in flight. Confirm subsequent typing
+   has no stuck modifier. A completed key operation cannot be undone.
+4. Reconnect quickly and after a delay. Confirm no replay or automatic
+   approval. Test a new request with the old code and confirm rejection.
+   Test a changed port for location identity and a missing or ambiguous
+   identity where safe. Confirm no transfer to a different device.
+5. Repeat with the verified Bluetooth remote, including power-off and
+   ordinary reconnect. Record detection latency independently from USB.
+   Radio and battery loss may be reported late. Check for fresh approval
+   after reconnect and fail-closed behavior on changed evidence.
+6. With an unrelated remapped device active, test manual revocation,
+   client exit, cancellation, disable and daemon stop while holding Shift.
+   Confirm cleanup every time, normal remapping through external-only
+   failures, and safe restart after stop. Confirm notifications reveal
+   neither keys nor identifiers. Restore the original external permissions.
+
+### Development measurements
+
+On the development x86_64 host, comparing commit `d22f668` to Stage 18,
+stripped locked release size was 7,390,528 versus 7,700,288 bytes.
+A fresh isolated managed configuration with no devices and
+`daemon --simulate` used 5,192 versus 5,552 KiB VmRSS. Both recorded
+zero user plus system ticks over ten idle seconds at 100 Hz. This is a
+single sample below the CPU measurement resolution. No dependency changed.
+For 500 local simulated `tap K4` control socket round trips after ten
+warmups, median/p95 were 45.0/71.1 versus 45.5/63.4 microseconds.
+These samples do not establish an improvement. The new external socket
+had no baseline. A release test with one synthetic USB device, real Unix
+socket, inventory revalidation and mock output measured 167.7/183.3
+microseconds median/p95 over 30 taps. It excludes actual uinput, BlueZ
+and desktop delivery. Live idle cost and physical timings remain unmeasured.
+
+## Streaming keyboard client (Stage 19)
+
+The standalone standard-library adapter converts text into authorized Afsun
+keyboard actions. Afsun owns input execution and physical lifecycle. A text
+producer owns content generation. Each component remains independently
+replaceable. No model integration or runtime is included.
+
+Select a verified ID with `afsun discover`, enable external permission through
+the established workflow, and run in a disposable desktop with an empty editor.
+Approve the printed code in a separate trusted CLI or the TUI. Diagnostics are
+on stderr. The client never enables permissions or accesses administrative IPC.
+
+```sh
+printf 'Hello from Afsun!' | python3 examples/keyboard_stream.py DEVICE_ID
+python3 examples/demo_text_producer.py | python3 examples/keyboard_stream.py DEVICE_ID
+python3 examples/keyboard_stream.py DEVICE_ID --chars-per-second 5 --start-delay 10 < message.txt
+printf 'Hello\n' | python3 examples/keyboard_stream.py DEVICE_ID --allow-newline
+printf 'Ctrl+C' | python3 examples/keyboard_stream.py DEVICE_ID --dry-run
+```
+
+The default speed is 10 characters/s and focus delay is eight seconds after
+approval. Maximum configurable speed is 20 characters/s. Each character uses
+one tap or Shift shortcut operation. Protocol operations are separately paced
+at no more than 20/s, below the daemon's 32/s bound. Every request waits for its
+reply. Monotonic pacing applies backpressure with no catch-up burst.
+
+All printable ASCII maps explicitly to US-QWERTY. Letters, digits, spaces and
+punctuation are supported, including shifted symbols. Newline (LF) and tab are
+rejected unless `--allow-newline` or `--allow-tab` is selected. No Enter is added
+at EOF. Other control characters, invalid UTF-8 and Unicode fail with an error.
+Persian and other Unicode input remain future work. Literal `Ctrl+C` is text.
+Actual output depends on focus, layout, Caps Lock and physical modifiers.
+Do not use terminals, authentication prompts or sensitive applications.
+
+Input reads are capped at 256 bytes with incremental UTF-8 decoding. One
+bounded chunk is converted in order, without reading ahead during pacing.
+Unsent input is discarded on any error. The socket is monitored while waiting
+for stdin, focus or pacing. Revocation exits nonzero, closes stdin and the
+session, and never reconnects or replays text. SIGINT and SIGTERM attempt
+release_all and close. Afsun remains responsible for authoritative cleanup.
+Closing the pipe may notify a producer of its stopped consumer. It does not
+terminate an independent model's inference. Dry-run prints action JSON to
+stdout without connecting, delay or output events. Live mode logs no text.
+
+For physical validation, first run the uneven demo into an empty editor and
+confirm output begins while the producer still runs and chunk boundaries do
+not affect ordering. Next use a long producer, disconnect the authorization
+device during streaming and during the focus delay, and confirm a nonzero
+exit, no further input, no stuck keys and zero sessions. Reconnect and verify
+nothing resumes. Start a new operation and manually authorize it. Test Ctrl+C,
+SIGTERM, empty input, rejected newline and normal EOF separately. Owner-reported Stage 19 results are recorded in the alpha.3 validation record.
+
+Development measurements on the x86_64 host used simulated endpoints only.
+The streaming script is 7,941 bytes with no added dependencies. An idle
+Python dry-run process used 13,876 KiB RSS and zero CPU ticks over two seconds
+at 100 Hz. Its first action after a pipe write took 1.49 ms; processing a
+10,000-character burst to a discarded dry-run output measured 112,613
+characters/s. These dry-run values exclude API authorization and pacing.
+With a fake Unix endpoint, zero focus delay and speed 20, first character
+latency including Python startup and simulated grant was 135 ms. Thirty
+characters from a 256-byte burst sustained 19.77 characters/s. Revocation
+after the thirtieth action caused nonzero exit in 18.6 ms with exactly thirty
+emitted actions and no reconnect. This single sample includes process-wait
+measurement overhead and does not measure physical disconnect detection.
+Input buffering is bounded by the 256-byte read and decoder state described
+in decision 0021. Live hardware throughput remains unmeasured.
+
+
+## Local language model producer
+
+Python remains optional. `examples/llm_stream_producer.py` uses standard-library
+HTTP and SSE to request text from a separately installed local OpenAI-compatible
+server. It downloads no models, runs no inference and accesses no Afsun socket.
+Afsun executes authorized input, keyboard_stream.py maps text to actions, and
+the external model generates content. Each can be replaced independently.
+The [owner's experiment](releases/v0.1.0-alpha.3-validation.md) used Qwen 2.5
+0.5B GGUF with llama.cpp llama-server on CPU and these server options
+
+```sh
+llama-server -m /path/to/your/model.gguf --host 127.0.0.1 --port 8089 -t 6 -c 1024 -ngl 0
+```
+
+The command assumes an existing authorized local model and llama.cpp install.
+Choose a verified DEVICE_ID using `afsun discover`. Enable external access
+explicitly and start the live daemon using the existing workflow. In terminal A
+
+```sh
+python3 examples/llm_stream_producer.py \
+    --endpoint http://127.0.0.1:8089/v1/chat/completions \
+    --model local --timeout 30 --wait-for-start --start-delay 10 \
+    --prompt 'Write one short ASCII sentence about a quiet garden. No newline.' | \
+    python3 examples/keyboard_stream.py DEVICE_ID
+```
+
+The producer waits without making an HTTP request and prints its PID to stderr.
+The keyboard client independently requests authorization. In terminal B compare
+the actual client code with the pending request, approve it and inspect state
+
+```sh
+afsun external status DEVICE_ID
+afsun external approve DEVICE_ID CODE
+afsun external status DEVICE_ID
+```
+
+After authorization is active, send `kill -USR1 PRODUCER_PID` using the exact
+PID printed by your producer. Focus an empty text editor within ten seconds.
+Generation starts only after this manual signal and delay. Do not send the
+signal before approval. Pending keyboard requests expire in 60 seconds.
+Use `--allow-newline` on keyboard_stream.py only if generated newlines should
+be Enter events. Model output may include unsupported Unicode regardless of
+the prompt, which stops the keyboard client. Dry-run can inspect output first.
+No example automatically selects a focus target or types into a terminal.
+
+HTTP destination defaults to 127.0.0.1:8089 and accepts only HTTP loopback
+addresses or localhost. Set --model to an alias accepted by your own server.
+Network inactivity timeout is finite and configurable up to 300 seconds.
+SSE lines/events are capped at 64 KiB, prompts at 64 KiB and generation requests
+at 256 tokens. EOF is accepted without inventing a completion marker. Timeouts,
+invalid responses, cancellation and closed downstream pipes exit with a generic
+stderr diagnostic. Prompts/content are not logged by the producer, although
+command-line prompts are visible to local process inspection and shell history.
+The separate server has its own logging policy. BrokenPipe cleanup does not
+promise to stop server inference. Revocation controls Afsun keyboard output
+and cannot recall text already delivered. Cancel the upstream job separately
+if required.
+
+## Alpha.3 upgrade and downgrade
+
+Existing alpha.2 version 1 configurations remain valid, with external access
+disabled by default. Installation never grants a session. Before opting in,
+make a mode-0600 backup of your actual configuration (respect AFSUN_CONFIG).
+Stop Afsun before changing executable versions. For downgrade preserve a copy
+of the alpha.3 file, then restore your backup or remove only the root
+external_keyboard field from a reviewed copy. Alpha.2 may reject that field.
+Do not overwrite your only copy or delete device/profile settings. Running
+`afsun external disable ID` for each permission saves without the field when
+empty. Neither permission edits nor package installation automatically approve
+clients. Historical physical and performance observations are preserved in
+the [alpha.3 validation record](releases/v0.1.0-alpha.3-validation.md).

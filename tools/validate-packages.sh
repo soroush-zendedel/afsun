@@ -57,7 +57,7 @@ trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 bundle="$tmp/afsun-v${version}-linux-${machine_arch}"
 run_or_fail "extract archive $archive" tar -xzf "$archive" -C "$tmp"
 
-for path in afsun README.md usage.md config.toml LICENSE THIRD_PARTY_NOTICES.md install.sh uninstall.sh docs/architecture/0018-sequential-macros.md docs/architecture/0019-command-script-manager.md docs/architecture/0020-native-notifications.md docs/releases/v0.1.0-alpha.2.md; do
+for path in afsun README.md usage.md config.toml LICENSE THIRD_PARTY_NOTICES.md install.sh uninstall.sh docs/architecture/0018-sequential-macros.md docs/architecture/0019-command-script-manager.md docs/architecture/0020-native-notifications.md docs/architecture/0021-hardware-bound-external-input.md docs/examples/external_keyboard.py docs/examples/keyboard_stream.py docs/examples/demo_text_producer.py docs/examples/llm_stream_producer.py docs/releases/v0.1.0-alpha.3.md docs/releases/v0.1.0-alpha.3-validation.md; do
     check_file "archive member $path" "$bundle/$path"
 done
 for path in afsun install.sh uninstall.sh; do
@@ -94,8 +94,14 @@ for path in "./usr/bin/afsun" "./usr/share/afsun/config.toml" \
     "./usr/share/doc/afsun/THIRD_PARTY_NOTICES.md" \
     "./usr/share/doc/afsun/architecture/0018-sequential-macros.md" \
     "./usr/share/doc/afsun/architecture/0019-command-script-manager.md" \
+    "./usr/share/doc/afsun/architecture/0021-hardware-bound-external-input.md" \
+    "./usr/share/doc/afsun/examples/keyboard_stream.py" \
+    "./usr/share/doc/afsun/examples/llm_stream_producer.py" \
+    "./usr/share/doc/afsun/examples/demo_text_producer.py" \
+    "./usr/share/doc/afsun/examples/external_keyboard.py" \
     "./usr/share/doc/afsun/architecture/0020-native-notifications.md" \
-    "./usr/share/doc/afsun/docs/releases/v0.1.0-alpha.2.md" \
+    "./usr/share/doc/afsun/docs/releases/v0.1.0-alpha.3-validation.md" \
+    "./usr/share/doc/afsun/docs/releases/v0.1.0-alpha.3.md" \
     "./usr/share/doc/afsun/copyright"; do
     case "$contents" in
         *"$path"*) printf 'OK: Debian package contains %s\n' "$path" ;;
@@ -107,6 +113,18 @@ run_or_fail "extract Debian package $deb" dpkg-deb --extract "$deb" "$tmp/deb-ro
 deb_binary="$tmp/deb-root/usr/bin/afsun"
 check_file "extracted Debian executable" "$deb_binary"
 run_or_fail "Debian executable --help" "$deb_binary" --help
+observed=$("$bundle/afsun" --version) || fail "cannot read archive executable version"
+check_equal "archive executable version" "afsun $version" "$observed"
+observed=$("$deb_binary" --version) || fail "cannot read Debian executable version"
+check_equal "Debian executable version" "afsun $version" "$observed"
+for example in external_keyboard.py keyboard_stream.py demo_text_producer.py llm_stream_producer.py; do
+    run_or_fail "archive example contents $example" cmp "examples/$example" "$bundle/docs/examples/$example"
+    run_or_fail "Debian example contents $example" cmp "examples/$example" "$tmp/deb-root/usr/share/doc/afsun/examples/$example"
+done
+run_or_fail "archive license contents" cmp LICENSE "$bundle/LICENSE"
+run_or_fail "Debian license contents" cmp LICENSE "$tmp/deb-root/usr/share/doc/afsun/LICENSE"
+run_or_fail "archive release notes contents" cmp "docs/releases/v$version.md" "$bundle/docs/releases/v$version.md"
+run_or_fail "Debian release notes contents" cmp "docs/releases/v$version.md" "$tmp/deb-root/usr/share/doc/afsun/docs/releases/v$version.md"
 run_or_fail "x86_64/aarch64, amd64/arm64, filenames, and ELF architecture" \
     python3 tools/package_arch.py "$version" "$machine_arch" "$deb_arch" \
     "$archive" "$deb" "$bundle/afsun"

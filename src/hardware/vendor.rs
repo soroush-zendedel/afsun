@@ -573,6 +573,26 @@ fn discover_bluetooth() -> io::Result<(Connection, BluetoothTarget)> {
     Ok((connection, target))
 }
 
+/// Read-only link monitor. Never acquires input, subscribes to GATT or
+/// activates vendor mode. Dropping the sender signals loss of verification.
+pub fn monitor_bluetooth_presence(address: String, tx: mpsc::SyncSender<Instant>) {
+    let Ok((connection, target)) = discover_bluetooth() else {
+        return;
+    };
+    if !target.connected || !same_bluetooth_identity(&target.address, &address) {
+        return;
+    }
+    let Ok(proxy) = property_proxy(&connection, &target.path, IFACE_DEVICE) else {
+        return;
+    };
+    while matches!(proxy.get_property::<bool>("Connected"), Ok(true)) {
+        if tx.try_send(Instant::now()).is_err() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+}
+
 pub fn bluetooth_preview() -> io::Result<String> {
     let (_connection, target) = discover_bluetooth()?;
     let mut text = format!(

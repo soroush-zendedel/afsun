@@ -1087,6 +1087,9 @@ fn device_actions(row: &DeviceRow) -> Vec<String> {
             "Hardware information".into(),
         ]);
     }
+    if row.driver.is_some() {
+        choices.push("External Access".into());
+    }
     choices.push("Back".into());
     choices
 }
@@ -1616,6 +1619,10 @@ fn device_detail(row: &DeviceRow) -> Result<()> {
             return Ok(());
         }
         let result = match choices[choice].as_str() {
+            "External Access" => {
+                external_screen(&current)?;
+                continue;
+            }
             "Manage profiles" => {
                 device_profiles_screen(&current)?;
                 continue;
@@ -1716,6 +1723,75 @@ fn device_detail(row: &DeviceRow) -> Result<()> {
                 "The existing validated device operation completed. The dashboard will refresh from saved and active runtime state.",
             ),
             Err(error) => show("Device operation failed", error.to_string()),
+        }
+    }
+}
+
+fn external_screen(row: &DeviceRow) -> Result<()> {
+    let title = format!("Devices / {} / External Access", row.name);
+    let id = row.id.as_str();
+    loop {
+        let state = match cli::external_status(Some(id)) {
+            Ok(mut rows) => rows.pop().ok_or("missing device status")?,
+            Err(error) => {
+                show(&title, error.to_string());
+                return Ok(());
+            }
+        };
+        let details = format!(
+            "{}\nPointer · not implemented\nPhysical input reading and command API · denied\nGlobal keys can type commands in the focused application.",
+            state.describe()
+        );
+        let toggle = if state.enabled {
+            "Disable external access"
+        } else {
+            "Enable external keyboard"
+        };
+        let mut choices = vec![toggle.to_owned()];
+        if state.approval.is_some() {
+            choices.push("Authorize client".into());
+        }
+        if state.sessions > 0 || state.approval.is_some() {
+            choices.push("Revoke access".into());
+        }
+        choices.extend(["Refresh state".into(), "Back".into()]);
+        let Some(choice) = menu(&title, &details, &choices)? else {
+            return Ok(());
+        };
+        let result = match choices[choice].as_str() {
+            "Back" => return Ok(()),
+            "Refresh state" => continue,
+            "Authorize client" => {
+                let code = state.approval.as_deref().unwrap();
+                if !confirm(&format!(
+                    "Approve global keyboard output only if your intended client shows {code}?"
+                ))? {
+                    continue;
+                }
+                cli::external(&["approve", id, code])
+            }
+            "Revoke access" => cli::external(&["revoke", id]),
+            _ if state.enabled => cli::external(&["disable", id]),
+            _ => {
+                if !confirm(
+                    "Save this identity for external keyboard approval? Each client requires confirmation. New devices start with remapping disabled.",
+                )? {
+                    continue;
+                }
+                if id.contains("-p") {
+                    if !confirm(
+                        "Accept that same-model replacements at this USB port may be indistinguishable?",
+                    )? {
+                        continue;
+                    }
+                    cli::external(&["enable", id, "--allow-location-identity"])
+                } else {
+                    cli::external(&["enable", id])
+                }
+            }
+        };
+        if let Err(error) = result {
+            show(&title, error.to_string());
         }
     }
 }

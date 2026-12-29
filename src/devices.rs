@@ -536,6 +536,9 @@ pub fn validate(cfg: &Config) -> Result<()> {
     for device in cfg.devices.iter().flatten() {
         device.configuration(cfg).validate()?;
     }
+    if !cfg.external_keyboard.iter().all(|id| ids.contains(id)) {
+        return Err("external keyboard requires a saved device identity".into());
+    }
     Ok(())
 }
 
@@ -543,6 +546,7 @@ impl SavedDevice {
     pub fn configuration(&self, cfg: &Config) -> Config {
         let mut effective = cfg.clone();
         effective.devices = None;
+        effective.external_keyboard.clear();
         effective.active_profile = self.profile.clone();
         effective.device_profile_order = Some(if self.profile_order.is_empty() {
             cfg.profiles
@@ -850,6 +854,7 @@ fn edit_with_policy(
         }
         "disable" => entries[existing.ok_or("device is not saved")?].enabled = false,
         "forget" => {
+            next.external_keyboard.remove(key);
             entries.remove(existing.ok_or("device is not saved")?);
         }
         _ => return Err("expected enable, disable or forget".into()),
@@ -2317,6 +2322,31 @@ pub fn command_at(
     root: &Path,
 ) -> Result<(String, Option<Config>)> {
     match args {
+        ["external-enable", key] | ["external-enable", key, "--allow-location-identity"] => {
+            let snapshot = crate::hardware::inventory::scan_sysfs(root)?;
+            let policy = if args.len() == 3 {
+                IdentityPolicy::Location
+            } else {
+                IdentityPolicy::Serial
+            };
+            let remap = cfg.devices.iter().flatten().any(|d| d.id == *key && d.enabled);
+            // Reuse enrollment checks, but never activate acquisition as a side effect.
+            let mut next = edit_with_policy(cfg, &snapshot, "enable", key, policy)?;
+            if !remap {
+                next = edit(&next, &snapshot, "disable", key)?;
+            }
+            next.external_keyboard.insert((*key).into());
+            next.save(path)?;
+            Ok(("External keyboard enabled. Each client needs approval.".into(), Some(next)))
+        }
+        ["external-disable", key] => {
+            let mut next = cfg.clone();
+            if !next.external_keyboard.remove(*key) {
+                return Err("external access is already disabled".into());
+            }
+            next.save(path)?;
+            Ok(("External access disabled".into(), Some(next)))
+        }
         ["profiles", key, operation @ ..] if operation == ["list"] => {
             let (next, message) = target_profiles_edit(cfg, key, operation)?;
             let _ = next;

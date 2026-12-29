@@ -131,6 +131,7 @@ struct StatusReport {
     activation_failed_devices: usize,
     warnings: Vec<String>,
     command_execution: Option<CommandExecutionStatus>,
+    external_access: Option<Vec<daemon::external::Status>>,
     notifications: Option<String>,
     global_settings: Option<LegacySettings>,
     devices: Vec<StatusDevice>,
@@ -373,6 +374,7 @@ fn collect_status() -> afsun::Result<StatusReport> {
             .count(),
         warnings,
         command_execution,
+        external_access: daemon::external::inspect(&config, daemon_running, None).ok(),
         notifications,
         global_settings,
         devices,
@@ -787,6 +789,12 @@ fn render(report: &StatusReport, width: usize, color: bool, verbose: bool) -> St
             }
         )
         .unwrap();
+    }
+    if verbose {
+        match &report.external_access {
+            Some(rows) => writeln!(out, "{}", daemon::external::summary(rows)).unwrap(),
+            None => writeln!(out, "External access · status unavailable").unwrap(),
+        }
     }
     if verbose && let Some(notification_state) = &report.notifications {
         writeln!(out, "{notification_state}").unwrap();
@@ -1354,6 +1362,7 @@ mod tests {
             activation_failed_devices: 0,
             warnings: vec![],
             command_execution: None,
+            external_access: Some(vec![]),
             notifications: None,
             global_settings: None,
             devices: vec![
@@ -1460,6 +1469,7 @@ mod tests {
             activation_failed_devices: 0,
             warnings: vec![],
             command_execution: None,
+            external_access: Some(vec![]),
             notifications: None,
             global_settings: None,
             devices,
@@ -1489,6 +1499,7 @@ mod tests {
                 "Daemon process 4669 holds the lifecycle lock but does not answer IPC; do not remove the lock file.".into(),
             ],
             command_execution: None,
+            external_access: Some(vec![]),
             notifications: None,
             global_settings: None,
             devices: Vec::new(),
@@ -1534,6 +1545,7 @@ mod tests {
             activation_failed_devices: 0,
             warnings: vec![],
             command_execution: None,
+            external_access: Some(vec![]),
             notifications: None,
             global_settings: None,
             devices,
@@ -1821,6 +1833,7 @@ mod tests {
                 running_commands: 2,
                 simulated: false,
             }),
+            external_access: Some(vec![]),
             notifications: Some("Notifications: enabled and available".into()),
             global_settings: None,
             devices: vec![device(

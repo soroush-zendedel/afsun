@@ -8,7 +8,13 @@ backwards, repeat an action while a control is held, or run a short input
 sequence from one press. Afsun is terminal-first and runs as an ordinary user
 after explicit device permission setup.
 
-[**Download Afsun from GitHub Releases**](https://github.com/soroush-zendedel/afsun/releases/latest)
+[**Download Afsun v0.1.0-alpha.3**](https://github.com/soroush-zendedel/afsun/releases/tag/v0.1.0-alpha.3)
+
+**Physical presence. Programmable access.**
+
+Alpha.3 adds optional experimental hardware-bound external keyboard access
+for explicitly authorized local applications. Removing the selected device
+revokes that access after disconnection detection.
 
 ## What it supports
 
@@ -110,10 +116,10 @@ documented in [the operator guide](docs/usage.md#status-and-device-health).
 
 Binary archives and Debian packages are published on the
 [Afsun GitHub Releases page](https://github.com/soroush-zendedel/afsun/releases).
-The v0.1.0-alpha.2 release provides x86_64 and AArch64 Linux archives and
+The v0.1.0-alpha.3 release provides x86_64 and AArch64 Linux archives and
 Debian packages, plus SHA-256 checksums. See the
-[alpha.2 release notes](docs/releases/v0.1.0-alpha.2.md) and
-[validation record](docs/releases/v0.1.0-alpha.2-validation.md).
+[alpha.3 release notes](docs/releases/v0.1.0-alpha.3.md) and
+[validation record](docs/releases/v0.1.0-alpha.3-validation.md).
 
 For the user-local archive, download the matching x86_64 or AArch64 archive,
 verify it against SHA256SUMS, extract it, then run install.sh as your regular
@@ -217,6 +223,73 @@ macro-completion, and command-launch feedback to the user's existing
 freedesktop notification service. Notifications are disabled by default and
 do not install or start a desktop service. See the
 [usage guide](docs/usage.md#optional-native-notifications).
+
+## Hardware-bound External Input
+
+Afsun can provide virtual keyboard access to explicitly authorized external
+applications. A selected physical device must remain present. Detected
+removal revokes authorization, releases session keys and destroys the dedicated
+virtual keyboard. Ordinary input remains independent. Reconnection requires
+fresh approval. External access defaults to disabled.
+
+```text
+External Application
+         |
+   Authorized API
+         |
+       Afsun <--- Physical device presence
+         |
+   Virtual Keyboard
+         |
+ Linux Applications
+```
+
+Select a verified device, enable its external keyboard permission, then start
+a client. Compare the client's code in a second trusted CLI or the TUI.
+
+```sh
+afsun discover
+afsun external enable DEVICE_ID
+python3 examples/external_keyboard.py DEVICE_ID
+# In a second terminal, compare CODE with the intended client first.
+afsun external status DEVICE_ID
+afsun external approve DEVICE_ID CODE
+afsun external revoke DEVICE_ID
+```
+
+The standalone keyboard streaming client uses only the Python standard
+library and required no changes to the Rust runtime. The core API requires
+no Python. Focus an empty editor during the post-approval delay.
+
+```sh
+printf 'Hello from Afsun!' | python3 examples/keyboard_stream.py DEVICE_ID
+python3 examples/demo_text_producer.py | python3 examples/keyboard_stream.py DEVICE_ID
+python3 examples/llm_stream_producer.py --wait-for-start \
+    --prompt 'Write one short ASCII sentence about a quiet garden.' | \
+    python3 examples/keyboard_stream.py DEVICE_ID
+```
+
+For the model pipeline, approve the keyboard session first. Then send SIGUSR1
+to the producer PID it prints and focus the editor during its ten-second
+delay. See the [complete workflow](docs/usage.md#local-language-model-producer).
+The owner verified a local Qwen 2.5 0.5B GGUF model with llama.cpp CPU
+inference streaming text through an external Python adapter and Afsun into an
+editor. The [evidence record](docs/releases/v0.1.0-alpha.3-validation.md)
+preserves the observed output. Models remain optional content producers.
+Afsun has no AI framework or model runtime dependency.
+
+Only one pending or active external session and only keyboard output are
+supported. The streaming mapping is ASCII/US-QWERTY, with explicit newline
+and tab options. Unicode/Persian, external pointer/stylus and generic Bluetooth
+keyboard authorization remain future work. Bluetooth presence depends on the
+verified supported topology and Linux/BlueZ detection. Delivered text cannot
+be undone. No automatic reauthorization is provided.
+
+Physical presence is not cryptographic device authentication. Same-user
+processes are not inherently isolated. Global keys affect the focused app and
+can indirectly enter shell commands. Use an empty editor, never a sensitive
+application. Read the [security and downgrade guidance](docs/releases/v0.1.0-alpha.3.md)
+before opting in.
 
 ## Alpha.2 release notes
 
