@@ -2238,6 +2238,181 @@ fn device_profile_scopes_switch_independently_with_three_level_precedence() {
 }
 
 #[test]
+fn dial_device_profile_bindings_persist_and_follow_the_selected_mode() {
+    let tree = Tree::new();
+    managed_remote(&tree, "dial-bind", "event1", "hidraw5", "dial-bind");
+    let snapshot = tree.scan();
+    let id = devices::id(&snapshot.devices[0]).unwrap();
+    let mut cfg = devices::edit(&Config::initial().unwrap(), &snapshot, "enable", &id).unwrap();
+    let mut test = cfg.profiles[0].clone();
+    test.name = "test".into();
+    cfg.profiles.push(test);
+    let saved = cfg
+        .devices
+        .as_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|device| device.id == id)
+        .unwrap();
+    saved.profile_order = vec!["personal".into(), "test".into()];
+
+    cfg = devices::target_binding_repeat_edit(&cfg, &id, "+", "KEY_C", None)
+        .expect("global clockwise binding should validate");
+    cfg = devices::target_binding_repeat_edit(&cfg, &id, "-", "KEY_D", None)
+        .expect("global counterclockwise binding should validate");
+    cfg = devices::target_profile_binding_edit(&cfg, &id, "test", "+", Some("KEY_A"))
+        .expect("clockwise device-profile binding should validate");
+    cfg = devices::target_profile_binding_edit(&cfg, &id, "test", "-", Some("KEY_B"))
+        .expect("counterclockwise device-profile binding should validate");
+
+    let path = std::env::temp_dir().join(format!(
+        "afsun-dial-profile-binding-{}-{}.toml",
+        std::process::id(),
+        id
+    ));
+    cfg.save(&path).unwrap();
+    let cfg = Config::load(&path).unwrap();
+    let _ = std::fs::remove_file(path);
+    let saved = cfg
+        .devices
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|device| device.id == id)
+        .unwrap();
+    assert_eq!(saved.profile_overrides["test"].bindings["+"], "KEY_A");
+    assert_eq!(saved.profile_overrides["test"].bindings["-"], "KEY_B");
+    assert_eq!(saved.bindings["+"], "KEY_C");
+    assert_eq!(saved.bindings["-"], "KEY_D");
+
+    let effective = saved.configuration(&cfg);
+    effective.validate().unwrap();
+    let mut engine = afsun::engine::Engine::new(effective);
+    engine.select("profile", "test").unwrap();
+    assert_eq!(
+        engine.press("+", 10_000).unwrap(),
+        [
+            Event::Key(KeyCode::KEY_A, true),
+            Event::Key(KeyCode::KEY_A, false)
+        ]
+    );
+    assert_eq!(
+        engine.press("-", 30_000).unwrap(),
+        [
+            Event::Key(KeyCode::KEY_B, true),
+            Event::Key(KeyCode::KEY_B, false)
+        ]
+    );
+
+    engine.select("dial", "zoom").unwrap();
+    assert_eq!(
+        engine.press("+", 50_000).unwrap(),
+        [
+            Event::Key(KeyCode::KEY_A, true),
+            Event::Key(KeyCode::KEY_A, false)
+        ]
+    );
+    assert_eq!(
+        engine.press("-", 70_000).unwrap(),
+        [
+            Event::Key(KeyCode::KEY_B, true),
+            Event::Key(KeyCode::KEY_B, false)
+        ]
+    );
+    engine.select("profile", "personal").unwrap();
+    assert_eq!(
+        engine.press("+", 90_000).unwrap(),
+        [
+            Event::Key(KeyCode::KEY_C, true),
+            Event::Key(KeyCode::KEY_C, false)
+        ]
+    );
+    assert_eq!(
+        engine.press("-", 110_000).unwrap(),
+        [
+            Event::Key(KeyCode::KEY_D, true),
+            Event::Key(KeyCode::KEY_D, false)
+        ]
+    );
+}
+
+#[test]
+fn shared_dial_bindings_update_modes_without_becoming_group_buttons() {
+    let mut cfg = Config::initial().unwrap();
+    let original = cfg.profiles[0].modes[0].clone();
+    cfg = devices::target_shared_binding_repeat_edit(
+        &cfg,
+        "personal",
+        "drawing",
+        "+",
+        Some("KEY_A"),
+        None,
+    )
+    .expect("shared dial binding should target mode actions");
+    cfg = devices::target_shared_binding_repeat_edit(
+        &cfg,
+        "personal",
+        "drawing",
+        "-",
+        Some("KEY_B"),
+        None,
+    )
+    .expect("shared reverse dial binding should target mode actions");
+    let profile = &cfg.profiles[0];
+    assert!(!profile.groups[0].buttons.contains_key("+"));
+    assert!(!profile.groups[0].buttons.contains_key("-"));
+    assert!(profile.modes.iter().all(|mode| mode.clockwise == "KEY_A"));
+    assert!(
+        profile
+            .modes
+            .iter()
+            .all(|mode| mode.counterclockwise == "KEY_B")
+    );
+    assert_ne!(original.clockwise, profile.modes[0].clockwise);
+
+    let mut engine = afsun::engine::Engine::new(cfg);
+    engine.select("dial", "zoom").unwrap();
+    assert_eq!(
+        engine.press("+", 10_000).unwrap(),
+        [
+            Event::Key(KeyCode::KEY_A, true),
+            Event::Key(KeyCode::KEY_A, false)
+        ]
+    );
+    assert_eq!(
+        engine.press("-", 30_000).unwrap(),
+        [
+            Event::Key(KeyCode::KEY_B, true),
+            Event::Key(KeyCode::KEY_B, false)
+        ]
+    );
+}
+
+#[test]
+fn dial_binding_scopes_reject_controls_on_devices_without_a_dial() {
+    let tree = Tree::new();
+    keyboard(&tree, "plain-keyboard", "event1", "plain-keyboard");
+    let snapshot = tree.scan();
+    let id = devices::id(&snapshot.devices[0]).unwrap();
+    let cfg = devices::edit(&Config::initial().unwrap(), &snapshot, "enable", &id).unwrap();
+    assert!(devices::target_binding_repeat_edit(&cfg, &id, "+", "KEY_A", None).is_err());
+    assert!(
+        devices::target_profile_binding_edit(&cfg, &id, "personal", "-", Some("KEY_B")).is_err()
+    );
+    assert!(
+        devices::target_shared_binding_repeat_edit(
+            &cfg,
+            "personal",
+            "drawing",
+            "+",
+            Some("KEY_A"),
+            None,
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn editing_viewed_profile_does_not_change_other_profile_runtime_and_survives_reconnect() {
     let tree = Tree::new();
     managed_remote(
