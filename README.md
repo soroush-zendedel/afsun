@@ -16,7 +16,8 @@ permission setup. It does not need a desktop environment or systemd.
   selection; Afsun never switches modes automatically.
 - Shared profiles with per-device binding and filter overrides.
 - Keyboard and mouse remapping, wheel and dial reversal filters, Hold-to-Repeat,
-  Cyclic Bindings, Cycle Repeat, a binding wizard, and a terminal dashboard.
+  Cyclic Bindings, Cycle Repeat, Sequential Macros, a binding wizard, and a
+  terminal dashboard.
 - Canonical internal actions shared by the CLI, TUI and binding wizard;
   dial switching uses `dial.next_mode` and `dial.previous_mode`.
 

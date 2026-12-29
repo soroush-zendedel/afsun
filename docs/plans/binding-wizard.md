@@ -82,9 +82,10 @@ override source are shown before replacement.
 Action text is validated by the existing engine parser. Shortcuts such as
 `Ctrl+Shift+S`, mouse button actions, scrolling, and supported profile/group
 actions are accepted. Dial-only internal actions are rejected for keyboard
-and mouse devices. Bash actions, command execution, macro recording, and
-shared profile editing are outside this wizard's scope. Preview is a textual
-review only and never emits input or executes an action.
+and mouse devices. Bash actions and command execution remain outside the
+wizard. Sequential macro editing is available through the existing validated
+device/profile/shared operations. Preview is a textual review only and never
+emits input or executes an action.
 
 Hold-to-Repeat is a separate activation policy on the selected binding, not a
 new action string. Eligible controls are keyboard keys, mouse buttons, and

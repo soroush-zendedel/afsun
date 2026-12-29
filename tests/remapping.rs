@@ -655,6 +655,355 @@ fn macro_taps_do_not_release_existing_modifiers() {
     assert_eq!(e.up("K5"), [Key(K::KEY_LEFTCTRL, false)]);
 }
 
+fn macro_engine(steps: Vec<afsun::config::MacroStep>, interval: u32) -> Engine {
+    let mut engine = Engine::new(Config::initial().unwrap());
+    engine.cfg.profiles[0].groups[0].macros.insert(
+        "KEY_A".into(),
+        afsun::config::MacroDefinition {
+            default_interval_ms: interval,
+            steps,
+        },
+    );
+    engine.cfg.validate().unwrap();
+    engine
+}
+
+#[test]
+fn sequential_macro_runs_once_with_explicit_delay_without_blocking() {
+    use afsun::config::MacroStep;
+    let mut engine = macro_engine(
+        vec![
+            MacroStep::Action {
+                action: "Ctrl+L".into(),
+            },
+            MacroStep::Delay { delay_ms: 100 },
+            MacroStep::Action {
+                action: "Enter".into(),
+            },
+        ],
+        30,
+    );
+    let (_, first) = engine.activate("KEY_A", 1_000).unwrap().unwrap();
+    assert_eq!(
+        first,
+        [
+            Key(K::KEY_LEFTCTRL, true),
+            Key(K::KEY_L, true),
+            Key(K::KEY_L, false),
+            Key(K::KEY_LEFTCTRL, false)
+        ]
+    );
+    assert_eq!(engine.next_repeat_us(), Some(101_000));
+    assert!(engine.advance_time(100_999).unwrap().is_empty());
+    assert_eq!(
+        engine.advance_time(101_000).unwrap(),
+        [Key(K::KEY_ENTER, true), Key(K::KEY_ENTER, false)]
+    );
+    assert_eq!(engine.next_repeat_us(), None);
+}
+
+#[test]
+fn keyboard_only_macro_dispatches_from_physical_press_and_suppresses_native_repeat() {
+    use afsun::{
+        config::MacroStep,
+        hardware::inventory::{Control, Input},
+    };
+    let mut engine = engine();
+    engine.cfg.profiles[0].groups[0].macros.insert(
+        "KEY_A".into(),
+        afsun::config::MacroDefinition {
+            default_interval_ms: 20,
+            steps: vec![
+                MacroStep::Action { action: "X".into() },
+                MacroStep::Action { action: "Y".into() },
+            ],
+        },
+    );
+    let (source, first) = engine.keyboard(Input::Press(Control::Key(30)), 0).unwrap();
+    assert_eq!(source.as_deref(), Some("macro:KEY_A"));
+    assert_eq!(first, [Key(K::KEY_X, true), Key(K::KEY_X, false)]);
+    assert!(
+        engine
+            .keyboard(Input::Repeat(Control::Key(30)), 1)
+            .unwrap()
+            .1
+            .is_empty()
+    );
+    assert_eq!(
+        engine.advance_time(20_000).unwrap(),
+        [Key(K::KEY_Y, true), Key(K::KEY_Y, false)]
+    );
+    assert!(
+        engine
+            .keyboard(Input::Release(Control::Key(30)), 20_001)
+            .unwrap()
+            .1
+            .is_empty()
+    );
+}
+
+#[test]
+fn dial_macro_reversal_filter_rejects_filtered_macro_triggers() {
+    use afsun::config::MacroStep;
+    let mut engine = engine();
+    engine.cfg.profiles[0].dial_reversal_ms = 200;
+    let macro_def = |first: &str, second: &str| afsun::config::MacroDefinition {
+        default_interval_ms: 10,
+        steps: vec![
+            MacroStep::Action {
+                action: first.into(),
+            },
+            MacroStep::Action {
+                action: second.into(),
+            },
+        ],
+    };
+    engine.cfg.profiles[0].groups[0]
+        .macros
+        .insert("+".into(), macro_def("A", "B"));
+    engine.cfg.profiles[0].groups[0]
+        .macros
+        .insert("-".into(), macro_def("C", "D"));
+    let (_, positive) = engine.activate("+", 0).unwrap().unwrap();
+    assert_eq!(positive, [Key(K::KEY_A, true), Key(K::KEY_A, false)]);
+    engine.up("+");
+    assert!(engine.activate("-", 50_000).unwrap().is_none());
+    let (_, negative) = engine.activate("-", 200_000).unwrap().unwrap();
+    assert_eq!(negative, [Key(K::KEY_C, true), Key(K::KEY_C, false)]);
+}
+
+#[test]
+fn sequential_macro_default_interval_and_duplicate_trigger_are_bounded() {
+    use afsun::config::MacroStep;
+    let mut engine = macro_engine(
+        vec![
+            MacroStep::Action { action: "A".into() },
+            MacroStep::Action { action: "B".into() },
+        ],
+        25,
+    );
+    assert!(engine.activate("KEY_A", 0).unwrap().is_some());
+    engine.up("KEY_A");
+    assert!(engine.activate("KEY_A", 1).unwrap().is_none());
+    assert_eq!(engine.next_repeat_us(), Some(25_000));
+    assert!(engine.advance_time(24_999).unwrap().is_empty());
+    assert_eq!(
+        engine.advance_time(25_000).unwrap(),
+        [Key(K::KEY_B, true), Key(K::KEY_B, false)]
+    );
+    assert_eq!(engine.next_repeat_us(), None);
+}
+
+#[test]
+fn explicit_zero_macro_delay_overrides_the_default_interval() {
+    use afsun::config::MacroStep;
+    let mut engine = macro_engine(
+        vec![
+            MacroStep::Action { action: "A".into() },
+            MacroStep::Delay { delay_ms: 0 },
+            MacroStep::Action { action: "B".into() },
+        ],
+        500,
+    );
+    engine.activate("KEY_A", 0).unwrap();
+    assert_eq!(engine.next_repeat_us(), Some(0));
+    assert_eq!(
+        engine.advance_time(0).unwrap(),
+        [Key(K::KEY_B, true), Key(K::KEY_B, false)]
+    );
+}
+
+#[test]
+fn macro_text_expands_to_layout_dependent_physical_key_taps_in_order() {
+    use afsun::config::MacroStep;
+    let definition = afsun::config::MacroDefinition {
+        default_interval_ms: 10,
+        steps: vec![MacroStep::Text { text: "cL!".into() }],
+    };
+    afsun::config::validate_macro("KEY_A", &definition).unwrap();
+    assert_eq!(
+        afsun::config::macro_text_actions("cL!").unwrap(),
+        ["KEY_C", "Shift+L", "Shift+1"]
+    );
+    let mut engine = macro_engine(definition.steps, 10);
+    let (_, first) = engine.activate("KEY_A", 0).unwrap().unwrap();
+    assert_eq!(first, [Key(K::KEY_C, true), Key(K::KEY_C, false)]);
+    assert_eq!(engine.next_repeat_us(), Some(10_000));
+    assert_eq!(
+        engine.advance_time(10_000).unwrap(),
+        [
+            Key(K::KEY_LEFTSHIFT, true),
+            Key(K::KEY_L, true),
+            Key(K::KEY_L, false),
+            Key(K::KEY_LEFTSHIFT, false),
+        ]
+    );
+    assert_eq!(
+        engine.advance_time(20_000).unwrap(),
+        [
+            Key(K::KEY_LEFTSHIFT, true),
+            Key(K::KEY_1, true),
+            Key(K::KEY_1, false),
+            Key(K::KEY_LEFTSHIFT, false),
+        ]
+    );
+    assert_eq!(engine.next_repeat_us(), None);
+    assert!(afsun::config::macro_text_actions("snowman ☃").is_err());
+}
+
+#[test]
+fn macro_clicks_are_framed_and_cancel_on_profile_or_configuration_change() {
+    use afsun::config::MacroStep;
+    let mut engine = macro_engine(
+        vec![
+            MacroStep::Action {
+                action: "Mouse.LeftClick".into(),
+            },
+            MacroStep::Delay { delay_ms: 200 },
+            MacroStep::Action {
+                action: "Mouse.RightClick".into(),
+            },
+        ],
+        30,
+    );
+    let (_, click) = engine.activate("KEY_A", 0).unwrap().unwrap();
+    assert_eq!(
+        click,
+        [
+            Key(K::BTN_LEFT, true),
+            afsun::engine::Event::FrameEnd,
+            Key(K::BTN_LEFT, false)
+        ]
+    );
+    assert_eq!(engine.next_repeat_us(), Some(200_000));
+    let mut replacement = engine.cfg.clone();
+    replacement.profiles[0].groups[0].macros.remove("KEY_A");
+    engine.configure(replacement);
+    assert_eq!(engine.next_repeat_us(), None);
+    assert!(engine.advance_time(300_000).unwrap().is_empty());
+
+    let mut engine = macro_engine(
+        vec![
+            MacroStep::Action { action: "A".into() },
+            MacroStep::Delay { delay_ms: 300 },
+            MacroStep::Action { action: "B".into() },
+        ],
+        10,
+    );
+    engine.activate("KEY_A", 0).unwrap();
+    engine.release_all();
+    assert_eq!(engine.next_repeat_us(), None);
+    assert!(engine.advance_time(500_000).unwrap().is_empty());
+}
+
+#[test]
+fn profile_switch_cancels_pending_macro_steps_and_releases_owned_output() {
+    use afsun::config::MacroStep;
+    let mut engine = engine();
+    let mut other = engine.cfg.profiles[0].clone();
+    other.name = "other".into();
+    engine.cfg.profiles.push(other);
+    engine.cfg.device_profile_order = Some(vec!["personal".into(), "other".into()]);
+    engine.cfg.profiles[0].groups[0].macros.insert(
+        "K1".into(),
+        afsun::config::MacroDefinition {
+            default_interval_ms: 500,
+            steps: vec![
+                MacroStep::Action {
+                    action: "Ctrl+F13".into(),
+                },
+                MacroStep::Action { action: "A".into() },
+            ],
+        },
+    );
+    let (_, first) = engine.activate("K1", 0).unwrap().unwrap();
+    assert_eq!(
+        first,
+        [
+            Key(K::KEY_LEFTCTRL, true),
+            Key(K::KEY_F13, true),
+            Key(K::KEY_F13, false),
+            Key(K::KEY_LEFTCTRL, false),
+        ]
+    );
+    assert_eq!(engine.next_repeat_us(), Some(500_000));
+    assert!(engine.select("profile", "next").unwrap().is_empty());
+    assert_eq!(engine.next_repeat_us(), None);
+    assert!(engine.advance_time(1_000_000).unwrap().is_empty());
+    assert!(engine.status().contains("profile=other"));
+}
+
+#[test]
+fn macro_button_click_does_not_release_a_control_held_by_another_binding() {
+    use afsun::config::MacroStep;
+    let mut engine = engine();
+    engine.cfg.profiles[0].groups[0].macros.insert(
+        "K1".into(),
+        afsun::config::MacroDefinition {
+            default_interval_ms: 10,
+            steps: vec![MacroStep::Action {
+                action: "Mouse.LeftClick".into(),
+            }],
+        },
+    );
+    assert_eq!(
+        engine.press("BTN_LEFT", 0).unwrap(),
+        [Key(K::BTN_LEFT, true)]
+    );
+    // The global synthetic ownership tracker coalesces this tap with the
+    // already held button, so it emits no release that could break the owner.
+    assert!(engine.press("K1", 1).unwrap().is_empty());
+    assert_eq!(engine.up("K1"), []);
+    assert_eq!(engine.up("BTN_LEFT"), [Key(K::BTN_LEFT, false)]);
+}
+
+#[test]
+fn macro_validation_rejects_repeat_cycles_unsafe_actions_and_excessive_timing() {
+    use afsun::config::{MacroDefinition, MacroStep, RepeatPolicy};
+    let valid = MacroDefinition {
+        default_interval_ms: 30,
+        steps: vec![MacroStep::Action { action: "A".into() }],
+    };
+    afsun::config::validate_macro("KEY_A", &valid).unwrap();
+    let mut cfg = Config::initial().unwrap();
+    cfg.profiles[0].groups[0]
+        .macros
+        .insert("KEY_A".into(), valid.clone());
+    cfg.profiles[0].groups[0]
+        .repeat
+        .insert("KEY_A".into(), RepeatPolicy::enabled(300, 100));
+    assert!(cfg.validate().is_err());
+    cfg.profiles[0].groups[0].repeat.clear();
+    cfg.profiles[0].groups[0]
+        .cycles
+        .insert("KEY_A".into(), vec!["A".into(), "B".into()]);
+    assert!(cfg.validate().is_err());
+    assert!(
+        afsun::config::validate_macro(
+            "KEY_A",
+            &MacroDefinition {
+                default_interval_ms: 30,
+                steps: vec![MacroStep::Action {
+                    action: "profile.next".into(),
+                }],
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        afsun::config::validate_macro(
+            "KEY_A",
+            &MacroDefinition {
+                default_interval_ms: 10_000,
+                steps: (0..20)
+                    .map(|_| MacroStep::Action { action: "A".into() })
+                    .collect(),
+            }
+        )
+        .is_err()
+    );
+}
+
 #[test]
 fn default_filter_replays_two_mosart_runs() {
     // Each line starts with the intended sign, followed by signed microsecond

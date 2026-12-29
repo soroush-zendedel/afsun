@@ -109,6 +109,59 @@ to and inheriting that profile/group; device-profile overrides still win.
 The Wizard warns before a profile-specific binding shadows a global
 `profile.next` or `profile.previous` action on the same control.
 
+## Sequential macros
+
+A macro runs its complete ordered sequence after one physical activation.
+That differs from a single binding (one action), Hold-to-Repeat (repeat one
+action while held), a cycle (run the next action on each activation), and
+Cycle Repeat (advance a cycle while held). Macros cannot be combined with a
+cycle or Hold-to-Repeat on the same control. A second trigger while that
+device/control's macro is still running is ignored; it is not queued.
+
+The TUI binding editor and `afsun wizard` can create or edit a macro with
+action, literal text, and explicit delay steps, set a default interval, and
+review the complete sequence before saving. For example, a macro can emit
+`clear`, wait 100 ms, then tap Enter. Editors do not execute actions during
+review. Save applies the selected scope immediately and persists it atomically.
+Changing a profile/group, editing the running macro, starting capture,
+disconnecting, or stopping the daemon cancels its pending steps.
+
+Text entry sends physical evdev key events for printable ASCII using a
+US-QWERTY mapping. The host keyboard layout interprets those events, so text
+can differ on another layout. Unicode text, clipboard integration, and shell
+execution are not supported.
+
+Example commands (replace `ID` with an enrolled device identity):
+
+```sh
+# Type clear, wait 100 ms, then press Enter on this device in all profiles.
+afsun devices macro ID K1 replace 30 text:clear delay:100 action:Enter
+
+# Firefox-only macro for the selected device.
+afsun devices profile-macro ID Firefox K1 replace 30 action:Ctrl+L text:https%3A%2F%2Fexample.com action:Enter
+
+afsun devices macro ID K1 list
+afsun devices profile-macro ID Firefox K1 inherit
+
+# Drawing profile: two shortcuts with a deliberate pause between them.
+afsun devices profile-macro ID Drawing K1 replace 30 action:Ctrl+Shift+S delay:200 action:Ctrl+Shift+P
+```
+
+CLI macro steps are `action:ACTION`, `text:TEXT`, and `delay:MILLISECONDS`.
+Percent-encode spaces and punctuation in text tokens (the TUI and Wizard do
+this encoding automatically). The resolution order is device-profile macro,
+global device macro, shared profile/group macro, then the lower-scope binding
+or native behavior. Removing a macro at a scope restores lower-scope
+inheritance. A device-profile edit defaults to the viewed profile and does not
+activate an inactive profile. Shared macros can affect compatible devices
+assigned to and inheriting that profile/group.
+
+A definition allows at most 64 source steps, 256 printable ASCII characters
+per text step, a 0–10,000 ms default interval, explicit delays up to 60,000 ms,
+and a calculated duration up to 120,000 ms. Text expands to key taps; there is
+no clipboard or shell execution. Physical text output depends on the active
+keyboard layout.
+
 Configuration version remains 1. Optional `profile_order` and
 `profile_overrides` fields are additive. Existing files and `[devices.bindings]`
 are not reinterpreted or rewritten. The saved active profile remains in the
@@ -405,8 +458,10 @@ Afsun advertises the same canonical internal action names in `afsun --help`,
 the binding wizard and the TUI. For dial mode switching, use
 `dial.next_mode` or `dial.previous_mode`; `dial.next` is not an alias. An
 invalid wizard action is reported and the prompt remains open without saving.
-A bounded macro such as `macro:F13,Tab,F14` taps up to 32 simple
-actions in sequence without delays. Named Bash actions are separate from macros.
+Legacy action strings such as `macro:F13,Tab,F14` remain accepted for saved
+configuration compatibility. New sequential macros use the typed `macros`
+binding described above, with delays, text steps, and per-device/profile
+scope. Named Bash actions are separate from both forms.
 
 ## Run a named Bash command from a button
 

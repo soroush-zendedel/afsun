@@ -2584,6 +2584,223 @@ fn editing_viewed_profile_does_not_change_other_profile_runtime_and_survives_rec
 }
 
 #[test]
+fn macros_resolve_profile_device_and_shared_scopes_without_cross_device_leakage() {
+    use afsun::config::{MacroDefinition, MacroStep};
+    let tree = Tree::new();
+    managed_remote(&tree, "macro-scope-a", "event1", "hidraw5", "macro-scope-a");
+    managed_remote(&tree, "macro-scope-b", "event2", "hidraw6", "macro-scope-b");
+    let snapshot = tree.scan();
+    let first = devices::id(&snapshot.devices[0]).unwrap();
+    let second = devices::id(&snapshot.devices[1]).unwrap();
+    let mut cfg = devices::edit(&Config::initial().unwrap(), &snapshot, "enable", &first).unwrap();
+    cfg = devices::edit(&cfg, &snapshot, "enable", &second).unwrap();
+    let mut firefox = cfg.profiles[0].clone();
+    firefox.name = "Firefox".into();
+    cfg.profiles.push(firefox);
+    for saved in cfg.devices.as_mut().unwrap() {
+        saved.profile_order = vec!["personal".into(), "Firefox".into()];
+    }
+    let definition = |action: &str| MacroDefinition {
+        default_interval_ms: 10,
+        steps: vec![MacroStep::Action {
+            action: action.into(),
+        }],
+    };
+    let (cfg, _) = devices::target_macro_edit(
+        &cfg,
+        "shared",
+        "",
+        "personal",
+        "drawing",
+        "K1",
+        &["replace", "10", "action:A"],
+    )
+    .unwrap();
+    let (next, _) = devices::target_macro_edit(
+        &cfg,
+        "device",
+        &first,
+        "",
+        "",
+        "K1",
+        &["replace", "10", "action:B"],
+    )
+    .unwrap();
+    let (next, _) = devices::target_macro_edit(
+        &next,
+        "profile",
+        &first,
+        "Firefox",
+        "",
+        "K1",
+        &["replace", "10", "action:C"],
+    )
+    .unwrap();
+    next.validate().unwrap();
+
+    let saved_first = next
+        .devices
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|saved| saved.id == first)
+        .unwrap();
+    let saved_second = next
+        .devices
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|saved| saved.id == second)
+        .unwrap();
+    let first_effective = saved_first.configuration(&next);
+    let second_effective = saved_second.configuration(&next);
+    assert_eq!(
+        first_effective.profiles[0].groups[0].macros["K1"],
+        definition("B")
+    );
+    assert_eq!(
+        first_effective
+            .profiles
+            .iter()
+            .find(|profile| profile.name == "Firefox")
+            .unwrap()
+            .groups[0]
+            .macros["K1"],
+        definition("C")
+    );
+    assert_eq!(
+        second_effective.profiles[0].groups[0].macros["K1"],
+        definition("A")
+    );
+
+    let mut first_engine = afsun::engine::Engine::new(first_effective);
+    let mut second_engine = afsun::engine::Engine::new(second_effective);
+    let (_, personal) = first_engine.activate("K1", 0).unwrap().unwrap();
+    assert_eq!(
+        personal,
+        [
+            afsun::engine::Event::Key(evdev::KeyCode::KEY_B, true),
+            afsun::engine::Event::Key(evdev::KeyCode::KEY_B, false)
+        ]
+    );
+    first_engine.up("K1");
+    first_engine.select("profile", "Firefox").unwrap();
+    let (_, firefox) = first_engine.activate("K1", 1).unwrap().unwrap();
+    assert_eq!(
+        firefox,
+        [
+            afsun::engine::Event::Key(evdev::KeyCode::KEY_C, true),
+            afsun::engine::Event::Key(evdev::KeyCode::KEY_C, false)
+        ]
+    );
+    let (_, other_device) = second_engine.activate("K1", 0).unwrap().unwrap();
+    assert_eq!(
+        other_device,
+        [
+            afsun::engine::Event::Key(evdev::KeyCode::KEY_A, true),
+            afsun::engine::Event::Key(evdev::KeyCode::KEY_A, false)
+        ]
+    );
+
+    let (inherited, _) =
+        devices::target_macro_edit(&next, "profile", &first, "Firefox", "", "K1", &["inherit"])
+            .unwrap();
+    let effective = inherited
+        .devices
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|saved| saved.id == first)
+        .unwrap()
+        .configuration(&inherited);
+    assert_eq!(
+        effective
+            .profiles
+            .iter()
+            .find(|profile| profile.name == "Firefox")
+            .unwrap()
+            .groups[0]
+            .macros["K1"],
+        definition("B")
+    );
+}
+
+#[test]
+fn macro_cli_percent_decodes_text_and_persists_the_complete_sequence() {
+    let tree = Tree::new();
+    managed_remote(&tree, "macro-cli", "event1", "hidraw5", "macro-cli");
+    let snapshot = tree.scan();
+    let id = devices::id(&snapshot.devices[0]).unwrap();
+    let cfg = devices::edit(&Config::initial().unwrap(), &snapshot, "enable", &id).unwrap();
+    let path = tree.0.join("config.toml");
+    cfg.save(&path).unwrap();
+    let (message, updated) = devices::command_at(
+        &cfg,
+        &[
+            "macro",
+            &id,
+            "K1",
+            "replace",
+            "30",
+            "text:clear%20old",
+            "delay:100",
+            "action:Enter",
+        ],
+        &path,
+        &tree.0,
+    )
+    .unwrap();
+    assert!(message.contains("saved macro"));
+    let loaded = Config::load(&path).unwrap();
+    let saved = loaded
+        .devices
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|saved| saved.id == id)
+        .unwrap();
+    let definition = &saved.macros["K1"];
+    assert_eq!(definition.default_interval_ms, 30);
+    assert_eq!(
+        definition.steps,
+        [
+            afsun::config::MacroStep::Text {
+                text: "clear old".into()
+            },
+            afsun::config::MacroStep::Delay { delay_ms: 100 },
+            afsun::config::MacroStep::Action {
+                action: "Enter".into()
+            }
+        ]
+    );
+    assert!(updated.is_some());
+    let loaded = Config::load(&path).unwrap();
+    let (shared_message, _) = devices::command_at(
+        &loaded,
+        &[
+            "shared-macro",
+            "personal",
+            "drawing",
+            "K2",
+            "replace",
+            "30",
+            "action:Space",
+        ],
+        &path,
+        &tree.0,
+    )
+    .unwrap();
+    assert!(shared_message.contains("saved macro"));
+    let shared_saved = Config::load(&path).unwrap();
+    assert_eq!(
+        shared_saved.profiles[0].groups[0].macros["K2"].steps,
+        [afsun::config::MacroStep::Action {
+            action: "Space".into()
+        }]
+    );
+}
+
+#[test]
 fn profile_binding_edit_while_another_profile_is_active_stays_device_local() {
     let tree = Tree::new();
     managed_remote(
@@ -2918,6 +3135,7 @@ fn version_one_managed_entries_without_stage_seven_fields_keep_inherited_default
         bindings: Default::default(),
         repeat: Default::default(),
         cycles: Default::default(),
+        macros: Default::default(),
         disabled_cycles: Default::default(),
         cycle_repeat: Default::default(),
         reversal_ms: None,
@@ -2962,6 +3180,7 @@ fn disconnected_inspection_lists_saved_overrides_without_claiming_runtime() {
         bindings: Default::default(),
         repeat: Default::default(),
         cycles: Default::default(),
+        macros: Default::default(),
         disabled_cycles: Default::default(),
         cycle_repeat: Default::default(),
         reversal_ms: Some(200),

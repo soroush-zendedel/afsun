@@ -57,7 +57,7 @@ trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 bundle="$tmp/afsun-v${version}-linux-${machine_arch}"
 run_or_fail "extract archive $archive" tar -xzf "$archive" -C "$tmp"
 
-for path in afsun README.md usage.md config.toml LICENSE THIRD_PARTY_NOTICES.md install.sh uninstall.sh; do
+for path in afsun README.md usage.md config.toml LICENSE THIRD_PARTY_NOTICES.md install.sh uninstall.sh docs/architecture/0018-sequential-macros.md; do
     check_file "archive member $path" "$bundle/$path"
 done
 for path in afsun install.sh uninstall.sh; do
@@ -92,6 +92,7 @@ contents=$(dpkg-deb --contents "$deb") ||
 for path in "./usr/bin/afsun" "./usr/share/afsun/config.toml" \
     "./usr/share/doc/afsun/LICENSE" \
     "./usr/share/doc/afsun/THIRD_PARTY_NOTICES.md" \
+    "./usr/share/doc/afsun/architecture/0018-sequential-macros.md" \
     "./usr/share/doc/afsun/copyright"; do
     case "$contents" in
         *"$path"*) printf 'OK: Debian package contains %s\n' "$path" ;;

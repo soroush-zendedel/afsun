@@ -63,6 +63,148 @@ pub struct Group {
     pub cycles: BTreeMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub cycle_repeat: BTreeMap<String, CycleRepeatPolicy>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub macros: BTreeMap<String, MacroDefinition>,
+}
+
+/// A bounded sequential input sequence. Text uses an explicitly documented
+/// US-QWERTY evdev mapping; it never invokes a shell or clipboard API.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MacroDefinition {
+    #[serde(default = "macro_interval_ms")]
+    pub default_interval_ms: u32,
+    pub steps: Vec<MacroStep>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum MacroStep {
+    Action { action: String },
+    Text { text: String },
+    Delay { delay_ms: u32 },
+}
+
+fn macro_interval_ms() -> u32 {
+    30
+}
+
+/// Expand printable ASCII using physical evdev keys for a US-QWERTY layout.
+/// The host's active layout interprets those events, so non-US layouts can
+/// produce different characters. Unicode is rejected rather than guessed.
+pub fn macro_text_actions(text: &str) -> Result<Vec<String>> {
+    let mut actions = Vec::with_capacity(text.len());
+    for ch in text.chars() {
+        let (key, shift) = match ch {
+            'a'..='z' => (format!("KEY_{}", ch.to_ascii_uppercase()), false),
+            'A'..='Z' => (format!("KEY_{ch}"), true),
+            '1'..='9' => (format!("KEY_{ch}"), false),
+            '0' => ("KEY_0".into(), false),
+            ' ' => ("KEY_SPACE".into(), false),
+            '-' | '_' => ("KEY_MINUS".into(), ch == '_'),
+            '=' | '+' => ("KEY_EQUAL".into(), ch == '+'),
+            '[' | '{' => ("KEY_LEFTBRACE".into(), ch == '{'),
+            ']' | '}' => ("KEY_RIGHTBRACE".into(), ch == '}'),
+            '\\' | '|' => ("KEY_BACKSLASH".into(), ch == '|'),
+            ';' | ':' => ("KEY_SEMICOLON".into(), ch == ':'),
+            '\'' | '"' => ("KEY_APOSTROPHE".into(), ch == '"'),
+            '`' | '~' => ("KEY_GRAVE".into(), ch == '~'),
+            ',' | '<' => ("KEY_COMMA".into(), ch == '<'),
+            '.' | '>' => ("KEY_DOT".into(), ch == '>'),
+            '/' | '?' => ("KEY_SLASH".into(), ch == '?'),
+            '!' => ("KEY_1".into(), true),
+            '@' => ("KEY_2".into(), true),
+            '#' => ("KEY_3".into(), true),
+            '$' => ("KEY_4".into(), true),
+            '%' => ("KEY_5".into(), true),
+            '^' => ("KEY_6".into(), true),
+            '&' => ("KEY_7".into(), true),
+            '*' => ("KEY_8".into(), true),
+            '(' => ("KEY_9".into(), true),
+            ')' => ("KEY_0".into(), true),
+            _ => return Err(format!("macro text contains unsupported character {ch:?}; only printable ASCII is supported").into()),
+        };
+        let action = if shift {
+            format!("Shift+{}", key.trim_start_matches("KEY_"))
+        } else {
+            key
+        };
+        // Validate here so text support and ordinary macro actions share the
+        // same key-name parser.
+        if !matches!(
+            crate::engine::action(&action)?,
+            crate::engine::Action::Keys(_)
+        ) {
+            return Err("text expansion did not produce a keyboard action".into());
+        }
+        actions.push(action);
+    }
+    Ok(actions)
+}
+
+pub const MACRO_MAX_STEPS: usize = 64;
+pub const MACRO_MAX_TEXT_CHARS: usize = 256;
+pub const MACRO_MAX_STEP_DELAY_MS: u32 = 60_000;
+pub const MACRO_MAX_TOTAL_MS: u64 = 120_000;
+
+pub fn validate_macro(control: &str, definition: &MacroDefinition) -> Result<()> {
+    if !cycleable_control(control) {
+        return Err(format!("macros are not supported for {control}").into());
+    }
+    if definition.steps.is_empty() || definition.steps.len() > MACRO_MAX_STEPS {
+        return Err(format!("a macro must contain 1..={MACRO_MAX_STEPS} steps").into());
+    }
+    if definition.default_interval_ms > 10_000 {
+        return Err("macro default interval must be 0..10000 ms".into());
+    }
+    if matches!(definition.steps.first(), Some(MacroStep::Delay { .. })) {
+        return Err("a macro must begin with an action or text step".into());
+    }
+    if matches!(definition.steps.last(), Some(MacroStep::Delay { .. })) {
+        return Err("a macro cannot end with a delay step".into());
+    }
+    let mut actions = 0u64;
+    let mut explicit_delay = 0u64;
+    for step in &definition.steps {
+        match step {
+            MacroStep::Action { action: value } => {
+                if !matches!(
+                    crate::engine::action(value)?,
+                    crate::engine::Action::Keys(_) | crate::engine::Action::Scroll(..)
+                ) {
+                    return Err("macro steps support keyboard shortcuts, mouse clicks, and wheel actions only".into());
+                }
+                actions += 1;
+            }
+            MacroStep::Text { text } => {
+                if text.is_empty() || text.chars().count() > MACRO_MAX_TEXT_CHARS {
+                    return Err(format!("macro text must contain 1..={MACRO_MAX_TEXT_CHARS} printable ASCII characters").into());
+                }
+                actions = actions.saturating_add(macro_text_actions(text)?.len() as u64);
+            }
+            MacroStep::Delay { delay_ms } => {
+                if *delay_ms > MACRO_MAX_STEP_DELAY_MS {
+                    return Err(format!(
+                        "macro step delay must be 0..={MACRO_MAX_STEP_DELAY_MS} ms"
+                    )
+                    .into());
+                }
+                explicit_delay = explicit_delay.saturating_add(u64::from(*delay_ms));
+            }
+        }
+    }
+    if actions == 0 {
+        return Err("a macro must contain at least one output action".into());
+    }
+    let total = explicit_delay.saturating_add(
+        actions
+            .saturating_sub(1)
+            .saturating_mul(u64::from(definition.default_interval_ms)),
+    );
+    if total > MACRO_MAX_TOTAL_MS {
+        return Err(format!("macro duration exceeds {} ms", MACRO_MAX_TOTAL_MS).into());
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
@@ -366,6 +508,20 @@ impl Config {
                         .get(control)
                         .ok_or_else(|| format!("cycle repeat policy for {control} has no cycle"))?;
                     validate_cycle_repeat(control, *policy, actions)?;
+                }
+                for (control, macro_) in &g.macros {
+                    validate_macro(control, macro_)?;
+                    if g.buttons.contains_key(control)
+                        || g.cycles.contains_key(control)
+                        || g.repeat
+                            .get(control)
+                            .is_some_and(|policy| policy.repeat_enabled)
+                    {
+                        return Err(format!(
+                            "{control} cannot combine a macro with an ordinary binding, cycle, or Hold-to-Repeat"
+                        )
+                        .into());
+                    }
                 }
             }
             for m in &p.modes {

@@ -21,6 +21,9 @@ const HELP: &str = r#"afsun • Linux input remapper
   devices profile|group|dial ID VALUE                  device selection override
   devices profiles ID list|add NAME|remove NAME|move FROM TO  device profile sequence
   devices profile-bind ID PROFILE CONTROL ACTION       profile-specific device binding
+  devices macro ID CONTROL list|replace INTERVAL STEPS...|inherit sequential macro
+  devices profile-macro ID PROFILE CONTROL list|replace INTERVAL STEPS...|inherit profile macro
+  devices shared-macro PROFILE GROUP CONTROL list|replace INTERVAL STEPS...|inherit shared macro
   devices profile-repeat ID PROFILE CONTROL POLICY     set/inherit profile repeat policy
   devices profile-cycle ID PROFILE CONTROL OPERATION    profile-specific device cycle
   devices profile-cycle-repeat ID PROFILE CONTROL MODE  profile-specific cycle repeat

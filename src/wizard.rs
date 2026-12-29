@@ -474,7 +474,8 @@ fn action_prompt_with(
         println!("  5. Explicitly disable this control");
         println!("  6. Remove this override and inherit from the profile");
         println!("  7. Create or edit a cycle for this control");
-        println!("  8. Cancel");
+        println!("  8. Create or edit a sequential macro");
+        println!("  9. Cancel");
         let Some(choice) = read_line("Choice: ")? else {
             return Ok(None);
         };
@@ -504,9 +505,10 @@ fn action_prompt_with(
             "5" => "disabled".into(),
             "6" => return Ok(Some("<inherit>".into())),
             "7" => return Ok(Some("<cycle-editor>".into())),
-            "8" => return Ok(None),
+            "8" => return Ok(Some("<macro-editor>".into())),
+            "9" => return Ok(None),
             _ => {
-                println!("Choose an option from 1 to 8, or press Escape to cancel.");
+                println!("Choose an option from 1 to 9, or press Escape to cancel.");
                 continue;
             }
         };
@@ -1023,6 +1025,195 @@ fn cycle_editor(
     }
 }
 
+enum MacroProposal {
+    Replace(afsun::config::MacroDefinition),
+    Remove,
+    Inherit,
+}
+
+fn macro_editor(
+    control: &str,
+    existing: Option<afsun::config::MacroDefinition>,
+) -> Result<Option<MacroProposal>> {
+    use afsun::config::{MacroDefinition, MacroStep};
+    let mut definition = existing.unwrap_or(MacroDefinition {
+        default_interval_ms: 30,
+        steps: Vec::new(),
+    });
+    loop {
+        println!(
+            "\nSequential macro for {control} · default interval {} ms",
+            definition.default_interval_ms
+        );
+        if definition.steps.is_empty() {
+            println!("  (no steps)");
+        } else {
+            for (index, step) in definition.steps.iter().enumerate() {
+                println!(
+                    "  {}. {}",
+                    index + 1,
+                    match step {
+                        MacroStep::Action { action } => format!("Action: {action}"),
+                        MacroStep::Text { text } => format!("Text: {text:?}"),
+                        MacroStep::Delay { delay_ms } => format!("Delay: {delay_ms} ms"),
+                    }
+                );
+            }
+        }
+        println!(
+            "Commands: action ACTION | text TEXT | delay MS | edit INDEX STEP | move FROM TO | remove INDEX | interval MS | save | remove-macro | inherit | cancel"
+        );
+        let Some(command) = line("Macro edit: ")? else {
+            return Ok(None);
+        };
+        let command = command.trim();
+        if command == "cancel" {
+            return Ok(None);
+        }
+        if command == "remove-macro" {
+            return Ok(Some(MacroProposal::Remove));
+        }
+        if command == "inherit" {
+            return Ok(Some(MacroProposal::Inherit));
+        }
+        if command == "save" {
+            match afsun::config::validate_macro(control, &definition) {
+                Ok(()) => return Ok(Some(MacroProposal::Replace(definition))),
+                Err(error) => {
+                    println!("Macro is not ready to save: {error}");
+                    continue;
+                }
+            }
+        }
+        let mut words = command.splitn(3, ' ');
+        let operation = words.next().unwrap_or("");
+        let first = words.next().unwrap_or("");
+        let rest = words.next().unwrap_or("");
+        let result = match operation {
+            "action" if !first.is_empty() && !rest.is_empty() => {
+                let action = format!("{first} {rest}");
+                match afsun::engine::action(&action) {
+                    Ok(afsun::engine::Action::Keys(_) | afsun::engine::Action::Scroll(..)) => {
+                        definition.steps.push(MacroStep::Action { action });
+                        Ok(())
+                    }
+                    Ok(_) => Err(
+                        "macros accept key, shortcut, mouse-button, and wheel actions only".into(),
+                    ),
+                    Err(error) => Err(error.to_string()),
+                }
+            }
+            "action" if !first.is_empty() => match afsun::engine::action(first) {
+                Ok(afsun::engine::Action::Keys(_) | afsun::engine::Action::Scroll(..)) => {
+                    definition.steps.push(MacroStep::Action {
+                        action: first.into(),
+                    });
+                    Ok(())
+                }
+                Ok(_) => {
+                    Err("macros accept key, shortcut, mouse-button, and wheel actions only".into())
+                }
+                Err(error) => Err(error.to_string()),
+            },
+            "text" if !first.is_empty() => {
+                let text = if rest.is_empty() {
+                    first.to_owned()
+                } else {
+                    format!("{first} {rest}")
+                };
+                match afsun::config::macro_text_actions(&text) {
+                    Ok(_) => {
+                        definition.steps.push(MacroStep::Text { text });
+                        Ok(())
+                    }
+                    Err(error) => Err(error.to_string()),
+                }
+            }
+            "delay" => first
+                .parse::<u32>()
+                .map(|delay_ms| definition.steps.push(MacroStep::Delay { delay_ms }))
+                .map(|_| ())
+                .map_err(|_| "enter a numeric delay in milliseconds".to_owned()),
+            "interval" => first
+                .parse::<u32>()
+                .map(|interval| definition.default_interval_ms = interval)
+                .map(|_| ())
+                .map_err(|_| "enter a numeric interval in milliseconds".to_owned()),
+            "remove" => match first.parse::<usize>() {
+                Ok(index) if (1..=definition.steps.len()).contains(&index) => {
+                    definition.steps.remove(index - 1);
+                    Ok(())
+                }
+                _ => Err("step number is outside the current sequence".into()),
+            },
+            "move" => match (first.parse::<usize>(), rest.parse::<usize>()) {
+                (Ok(from), Ok(to))
+                    if (1..=definition.steps.len()).contains(&from)
+                        && (1..=definition.steps.len()).contains(&to) =>
+                {
+                    let step = definition.steps.remove(from - 1);
+                    definition.steps.insert(to - 1, step);
+                    Ok(())
+                }
+                _ => Err("move requires two existing positive step numbers".into()),
+            },
+            "edit" => match first.parse::<usize>() {
+                Ok(index) if (1..=definition.steps.len()).contains(&index) => {
+                    match parse_macro_editor_step(rest) {
+                        Ok(step) => {
+                            let old = std::mem::replace(&mut definition.steps[index - 1], step);
+                            if let Err(error) = afsun::config::validate_macro(control, &definition)
+                            {
+                                definition.steps[index - 1] = old;
+                                Err(error.to_string())
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+                _ => Err("edit requires a valid step number and replacement step".into()),
+            },
+            _ => Err("unknown macro edit command".into()),
+        };
+        if let Err(error) = result {
+            println!("Macro edit rejected: {error}");
+        } else if let Err(error) = afsun::config::validate_macro(control, &definition) {
+            // Let users build an empty or temporarily incomplete sequence;
+            // enforce the complete constraints at save time.
+            if definition.steps.len() > afsun::config::MACRO_MAX_STEPS {
+                println!("Macro edit rejected: {error}");
+            }
+        }
+    }
+}
+
+fn parse_macro_editor_step(value: &str) -> std::result::Result<afsun::config::MacroStep, String> {
+    use afsun::config::MacroStep;
+    if let Some(action) = value.strip_prefix("action ") {
+        match afsun::engine::action(action).map_err(|error| error.to_string())? {
+            afsun::engine::Action::Keys(_) | afsun::engine::Action::Scroll(..) => {
+                Ok(MacroStep::Action {
+                    action: action.into(),
+                })
+            }
+            _ => Err("macros accept key, shortcut, mouse-button, and wheel actions only".into()),
+        }
+    } else if let Some(text) = value.strip_prefix("text ") {
+        afsun::config::macro_text_actions(text).map_err(|error| error.to_string())?;
+        Ok(MacroStep::Text { text: text.into() })
+    } else if let Some(delay) = value.strip_prefix("delay ") {
+        Ok(MacroStep::Delay {
+            delay_ms: delay
+                .parse()
+                .map_err(|_| "enter a numeric delay in milliseconds")?,
+        })
+    } else {
+        Err("replacement step must be action ACTION, text TEXT, or delay MS".into())
+    }
+}
+
 fn configure_one(device: &WizardDevice, requested_profile: Option<&str>) -> Result<bool> {
     if device.state != "connected" {
         println!(
@@ -1094,6 +1285,127 @@ fn configure_one(device: &WizardDevice, requested_profile: Option<&str>) -> Resu
         println!("Cancelled; configuration unchanged.");
         return Ok(false);
     };
+    if action == "<macro-editor>" {
+        let cfg = afsun::config::Config::load(&cli::path()?)?;
+        let saved = cfg
+            .devices
+            .iter()
+            .flatten()
+            .find(|saved| saved.id == device.id)
+            .ok_or("selected device is no longer enrolled")?;
+        let effective = saved.configuration(&cfg);
+        let viewed = effective
+            .profiles
+            .iter()
+            .find(|candidate| candidate.name == profile)
+            .ok_or("viewed profile is unavailable")?;
+        let effective_group = viewed
+            .groups
+            .iter()
+            .find(|candidate| candidate.name == viewed.group)
+            .ok_or("viewed profile group is unavailable")?;
+        let existing_macro = effective_group.macros.get(&control).cloned();
+        let Some(proposal) = macro_editor(&control, existing_macro.clone())? else {
+            println!("Cancelled; configuration unchanged.");
+            return Ok(false);
+        };
+        if repeat_enabled {
+            let Some(replace_repeat) = yes_no(
+                "This control has Hold-to-Repeat enabled. A macro cannot use it; remove that policy as part of this atomic save? [y/N]: ",
+            )?
+            else {
+                println!("Cancelled; configuration unchanged.");
+                return Ok(false);
+            };
+            if !replace_repeat {
+                println!("Cancelled; configuration unchanged.");
+                return Ok(false);
+            }
+        }
+        let replaces_same_scope_cycle = !cycle_actions.is_empty()
+            && match scope {
+                "profile" => cycle_source == "device profile override",
+                "device" => cycle_source == "global device override",
+                _ => cycle_source == "inherited from profile",
+            };
+        if replaces_same_scope_cycle {
+            let Some(replace_cycle) = yes_no(
+                "A cycle exists at this destination scope. Replace it with the macro in the same atomic save? [y/N]: ",
+            )?
+            else {
+                println!("Cancelled; configuration unchanged.");
+                return Ok(false);
+            };
+            if !replace_cycle {
+                println!("Cancelled; configuration unchanged.");
+                return Ok(false);
+            }
+        }
+        let (summary, operation, definition) = match proposal {
+            MacroProposal::Replace(definition) => (
+                afsun::devices::macro_description(&definition),
+                "replace",
+                Some(definition),
+            ),
+            MacroProposal::Remove => (
+                "Remove the macro at the selected scope; the next lower-scope binding or native behavior becomes effective.".into(),
+                "remove",
+                None,
+            ),
+            MacroProposal::Inherit => (
+                "Remove only the macro override at the selected scope and restore lower-scope inheritance.".into(),
+                "inherit",
+                None,
+            ),
+        };
+        let mut args = match scope {
+            "profile" => vec![
+                "profile-macro".to_owned(),
+                device.id.clone(),
+                profile.to_owned(),
+                control.clone(),
+            ],
+            "device" => vec!["macro".into(), device.id.clone(), control.clone()],
+            _ => vec![
+                "shared-macro".into(),
+                profile.to_owned(),
+                viewed.group.clone(),
+                control.clone(),
+            ],
+        };
+        args.push(operation.into());
+        if let Some(definition) = &definition {
+            args.push(definition.default_interval_ms.to_string());
+            args.extend(definition.steps.iter().map(afsun::devices::macro_cli_step));
+        }
+        let scope_text = match scope {
+            "profile" => format!("This device / {profile}"),
+            "device" => "This device / all profiles".into(),
+            _ => format!("Shared profile / {profile} · group {}", viewed.group),
+        };
+        println!(
+            "\nDevice: {}\nActive profile: {}\nViewed profile: {profile}\nCurrent effective binding: {current}\nExisting macro: {}\nProposed macro: {summary}\nDestination scope: {scope_text}",
+            device.name,
+            device.profile,
+            existing_macro
+                .as_ref()
+                .map(afsun::devices::macro_description)
+                .unwrap_or_else(
+                    || "none; ordinary binding or native passthrough is effective".into()
+                )
+        );
+        let Some(confirmed) = yes_no("Save this macro change? [y/N]: ")? else {
+            println!("Cancelled; configuration unchanged.");
+            return Ok(false);
+        };
+        if !confirmed {
+            println!("Cancelled; configuration unchanged.");
+            return Ok(false);
+        }
+        let refs = args.iter().map(String::as_str).collect::<Vec<_>>();
+        println!("{}", daemon::device_command(&cli::path()?, &refs)?);
+        return Ok(true);
+    }
     if action == "<cycle-editor>" {
         if repeat_enabled || repeat_source != "application default" {
             return Err("cycle controls cannot have a repeat policy entry. Remove or inherit the Hold-to-Repeat setting first, then reopen the wizard.".into());
@@ -1500,6 +1812,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn macro_editor_parses_supported_steps_and_rejects_internal_actions() {
+        assert_eq!(
+            parse_macro_editor_step("action Ctrl+Shift+S").unwrap(),
+            afsun::config::MacroStep::Action {
+                action: "Ctrl+Shift+S".into()
+            }
+        );
+        assert_eq!(
+            parse_macro_editor_step("text clear old").unwrap(),
+            afsun::config::MacroStep::Text {
+                text: "clear old".into()
+            }
+        );
+        assert_eq!(
+            parse_macro_editor_step("delay 100").unwrap(),
+            afsun::config::MacroStep::Delay { delay_ms: 100 }
+        );
+        assert!(parse_macro_editor_step("action profile.next").is_err());
+        assert!(parse_macro_editor_step("text snowman ☃").is_err());
+    }
+
+    #[test]
     fn terminal_decoder_handles_arrows_escape_enter_and_cancel_keys() {
         let started = Instant::now();
         let mut decoder = EscapeDecoder::default();
@@ -1885,6 +2219,7 @@ mod tests {
             bindings: Default::default(),
             repeat: Default::default(),
             cycles: Default::default(),
+            macros: Default::default(),
             disabled_cycles: Default::default(),
             cycle_repeat: Default::default(),
             reversal_ms: None,

@@ -171,6 +171,60 @@ pub fn action(s: &str) -> Result<Action> {
     })
 }
 
+fn expand_macro(
+    definition: &crate::config::MacroDefinition,
+) -> Result<Vec<crate::config::MacroStep>> {
+    use crate::config::MacroStep;
+    let mut expanded = Vec::new();
+    for step in &definition.steps {
+        match step {
+            MacroStep::Text { text } => expanded.extend(
+                crate::config::macro_text_actions(text)?
+                    .into_iter()
+                    .map(|action| MacroStep::Action { action }),
+            ),
+            other => expanded.push(other.clone()),
+        }
+    }
+    Ok(expanded)
+}
+
+/// Return the next action index and deadline. Explicit delay steps replace
+/// the default inter-action interval for that gap; consecutive delays add.
+fn macro_deadline(
+    steps: &[crate::config::MacroStep],
+    mut index: usize,
+    now_us: u64,
+    default_interval_ms: u32,
+) -> Result<Option<(usize, u64)>> {
+    let mut explicit_delay = 0u64;
+    let mut has_explicit_delay = false;
+    while let Some(step) = steps.get(index) {
+        match step {
+            crate::config::MacroStep::Delay { delay_ms } => {
+                has_explicit_delay = true;
+                explicit_delay = explicit_delay.saturating_add(u64::from(*delay_ms));
+                index += 1;
+            }
+            crate::config::MacroStep::Action { .. } => {
+                let delay = if has_explicit_delay {
+                    explicit_delay
+                } else {
+                    u64::from(default_interval_ms)
+                };
+                return Ok(Some((
+                    index,
+                    now_us.saturating_add(delay.saturating_mul(1000)),
+                )));
+            }
+            crate::config::MacroStep::Text { .. } => {
+                return Err("unexpanded text in macro scheduler".into());
+            }
+        }
+    }
+    Ok(None)
+}
+
 #[derive(Default)]
 pub struct Filter(Option<(u64, bool)>);
 impl Filter {
@@ -222,6 +276,7 @@ pub struct Engine {
     repeaters: BTreeMap<String, RepeatState>,
     native_repeat_suppressed: BTreeSet<String>,
     cycle_positions: BTreeMap<String, usize>,
+    macros: BTreeMap<String, MacroState>,
     down: Vec<K>,
     dial: DialFilter,
 }
@@ -229,6 +284,13 @@ pub struct Engine {
 struct RepeatState {
     kind: RepeatKind,
     cycle_actions: Option<Vec<String>>,
+    next_us: u64,
+}
+#[derive(Clone)]
+struct MacroState {
+    steps: Vec<crate::config::MacroStep>,
+    default_interval_ms: u32,
+    next_step: usize,
     next_us: u64,
 }
 #[derive(Clone, Copy, PartialEq)]
@@ -245,6 +307,7 @@ impl Engine {
             repeaters: BTreeMap::new(),
             native_repeat_suppressed: BTreeSet::new(),
             cycle_positions: BTreeMap::new(),
+            macros: BTreeMap::new(),
             down: vec![],
             dial: DialFilter::default(),
         }
@@ -322,6 +385,7 @@ impl Engine {
         }
         self.dial = DialFilter::default();
         self.cycle_positions.clear();
+        self.macros.clear();
         Ok(out)
     }
     pub fn reset_dial_filter(&mut self) {
@@ -335,6 +399,7 @@ impl Engine {
         self.repeaters.clear();
         self.native_repeat_suppressed.clear();
         self.cycle_positions.clear();
+        self.macros.clear();
         self.mouse = Default::default();
         self.dial = DialFilter::default();
         self.down
@@ -375,6 +440,36 @@ impl Engine {
                 .accept(us, key == "+", p.dial_reversal_ms, p.dial_confirmations)
         {
             return Ok(None);
+        }
+        // Reversal filtering must happen before macro dispatch so a rejected
+        // dial event cannot advance or restart a macro.
+        if self.macros.contains_key(key) {
+            self.held.insert(key.into(), vec![]);
+            self.native_repeat_suppressed.insert(key.into());
+            return Ok(None);
+        }
+        if let Some(definition) = p.groups[g].macros.get(key).cloned() {
+            let steps = expand_macro(&definition)?;
+            let Some(crate::config::MacroStep::Action { action: first }) = steps.first() else {
+                return Err("validated macro has no first action".into());
+            };
+            let events = self.pulse_binding(first)?;
+            self.held.insert(key.into(), vec![]);
+            self.native_repeat_suppressed.insert(key.into());
+            if let Some((next_step, next_us)) =
+                macro_deadline(&steps, 1, us, definition.default_interval_ms)?
+            {
+                self.macros.insert(
+                    key.into(),
+                    MacroState {
+                        steps,
+                        default_interval_ms: definition.default_interval_ms,
+                        next_step,
+                        next_us,
+                    },
+                );
+            }
+            return Ok(Some((format!("macro:{key}"), events)));
         }
         let cycles = p.groups[g].cycles.get(key).cloned();
         let cycle_policy = p.groups[g]
@@ -574,8 +669,38 @@ impl Engine {
     /// Run due hold-to-repeat activations. Missed intervals are not replayed
     /// in a burst: each call emits at most one action per held source.
     pub fn advance_time(&mut self, now_us: u64) -> Result<Vec<Event>> {
+        let macro_sources = self.macros.keys().cloned().collect::<Vec<_>>();
+        let mut macro_out = Vec::new();
+        for source in macro_sources {
+            let Some(state) = self.macros.get(&source).cloned() else {
+                continue;
+            };
+            if now_us < state.next_us {
+                continue;
+            }
+            let Some(crate::config::MacroStep::Action { action }) =
+                state.steps.get(state.next_step)
+            else {
+                self.macros.remove(&source);
+                continue;
+            };
+            macro_out.extend(self.pulse_binding(action)?);
+            if let Some((next_step, next_us)) = macro_deadline(
+                &state.steps,
+                state.next_step + 1,
+                now_us,
+                state.default_interval_ms,
+            )? {
+                if let Some(active) = self.macros.get_mut(&source) {
+                    active.next_step = next_step;
+                    active.next_us = next_us;
+                }
+            } else {
+                self.macros.remove(&source);
+            }
+        }
         let sources: Vec<_> = self.repeaters.keys().cloned().collect();
-        let mut out = Vec::new();
+        let mut out = macro_out;
         for source in sources {
             let (profile_index, group_index, _) = self.indices();
             let profile = &self.cfg.profiles[profile_index];
@@ -649,7 +774,11 @@ impl Engine {
     }
 
     pub fn next_repeat_us(&self) -> Option<u64> {
-        self.repeaters.values().map(|state| state.next_us).min()
+        self.repeaters
+            .values()
+            .map(|state| state.next_us)
+            .chain(self.macros.values().map(|state| state.next_us))
+            .min()
     }
 
     /// Replace saved settings in place, resetting only cycle positions whose
@@ -660,16 +789,21 @@ impl Engine {
         let group_name = self.cfg.profiles[old_pi].groups[old_gi].name.clone();
         let mode_name = self.cfg.profiles[old_pi].modes[old_mi].name.clone();
         let old_cycles = self.cfg.profiles[old_pi].groups[old_gi].cycles.clone();
+        let old_macros = self.cfg.profiles[old_pi].groups[old_gi].macros.clone();
         let new_profile = cfg.profiles.iter().find(|p| p.name == profile_name);
         let context_changed =
             new_profile.is_none_or(|p| p.group != group_name || p.mode != mode_name);
         let new_cycles = new_profile
             .and_then(|p| p.groups.iter().find(|g| g.name == p.group))
             .map(|g| g.cycles.clone());
+        let new_macros = new_profile
+            .and_then(|p| p.groups.iter().find(|g| g.name == p.group))
+            .map(|g| g.macros.clone());
         let new_group = new_profile.and_then(|p| p.groups.iter().find(|g| g.name == p.group));
         if context_changed {
             self.cycle_positions.clear();
             self.repeaters.clear();
+            self.macros.clear();
         } else if let Some(new_cycles) = new_cycles {
             self.cycle_positions
                 .retain(|control, _| old_cycles.get(control) == new_cycles.get(control));
@@ -701,9 +835,14 @@ impl Engine {
                     }
                 }
             });
+            self.macros.retain(|control, _| {
+                old_macros.get(control)
+                    == new_macros.as_ref().and_then(|macros| macros.get(control))
+            });
         } else {
             self.cycle_positions.clear();
             self.repeaters.clear();
+            self.macros.clear();
         }
         self.cfg = cfg;
     }
@@ -741,6 +880,7 @@ impl Engine {
                 let (i, g, _) = self.indices();
                 if self.cfg.profiles[i].groups[g].buttons.contains_key(&key)
                     || self.cfg.profiles[i].groups[g].cycles.contains_key(&key)
+                    || self.cfg.profiles[i].groups[g].macros.contains_key(&key)
                 {
                     let (action, events) =
                         self.activate(&key, us)?.ok_or("duplicate activation")?;

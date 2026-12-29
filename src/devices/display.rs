@@ -421,6 +421,14 @@ fn preferences(out: &mut String, cfg: &Config, saved: Option<&SavedDevice>) {
         for (control, action) in &s.bindings {
             writeln!(out, "    device binding override {control} -> {action}").unwrap();
         }
+        for (control, macro_) in &s.macros {
+            writeln!(
+                out,
+                "    device macro override {control}:\n{}",
+                super::macro_description(macro_)
+            )
+            .unwrap();
+        }
         for (profile_name, override_) in &s.profile_overrides {
             let mut details = Vec::new();
             if !override_.bindings.is_empty() {
@@ -434,6 +442,9 @@ fn preferences(out: &mut String, cfg: &Config, saved: Option<&SavedDevice>) {
                     "{} cycle settings",
                     override_.cycles.len() + override_.disabled_cycles.len()
                 ));
+            }
+            if !override_.macros.is_empty() {
+                details.push(format!("{} macros", override_.macros.len()));
             }
             if let Some(group) = &override_.group {
                 details.push(format!("group={group}"));
@@ -456,6 +467,14 @@ fn preferences(out: &mut String, cfg: &Config, saved: Option<&SavedDevice>) {
             .unwrap();
             for (control, action) in &override_.bindings {
                 writeln!(out, "      {control} -> {action}").unwrap();
+            }
+            for (control, macro_) in &override_.macros {
+                writeln!(
+                    out,
+                    "      {control} macro:\n{}",
+                    super::macro_description(macro_)
+                )
+                .unwrap();
             }
         }
         for (control, repeat) in &s.repeat {
@@ -570,11 +589,14 @@ fn effective_binding_details(out: &mut String, cfg: &Config, saved: &SavedDevice
     let mut controls = BTreeSet::new();
     controls.extend(group.buttons.keys().cloned());
     controls.extend(group.cycles.keys().cloned());
+    controls.extend(group.macros.keys().cloned());
     controls.extend(saved.bindings.keys().cloned());
     controls.extend(saved.cycles.keys().cloned());
+    controls.extend(saved.macros.keys().cloned());
     if let Some(override_) = override_ {
         controls.extend(override_.bindings.keys().cloned());
         controls.extend(override_.cycles.keys().cloned());
+        controls.extend(override_.macros.keys().cloned());
     }
     if controls.is_empty() {
         return;
@@ -586,6 +608,25 @@ fn effective_binding_details(out: &mut String, cfg: &Config, saved: &SavedDevice
     )
     .unwrap();
     for control in controls {
+        if control == "DIAL_PRESS" && saved.remote_mode != super::RemoteMode::Vendor {
+            continue;
+        }
+        if let Some(macro_) = group.macros.get(&control) {
+            let source = if override_.is_some_and(|item| item.macros.contains_key(&control)) {
+                "device/profile"
+            } else if saved.macros.contains_key(&control) {
+                "device/all profiles"
+            } else {
+                "shared profile"
+            };
+            writeln!(
+                out,
+                "    {control} = sequential macro [{source}]\n{}",
+                super::macro_description(macro_)
+            )
+            .unwrap();
+            continue;
+        }
         let profile_cycle = override_.and_then(|item| item.cycles.get(&control));
         let global_cycle = saved.cycles.get(&control);
         let shared_cycle = group.cycles.get(&control);

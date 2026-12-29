@@ -79,6 +79,14 @@ struct RemoteStatus {
 }
 
 #[derive(Clone, Debug, Serialize)]
+struct MacroStatus {
+    control: String,
+    source: String,
+    default_interval_ms: u32,
+    steps: Vec<afsun::config::MacroStep>,
+}
+
+#[derive(Clone, Debug, Serialize)]
 struct LegacySettings {
     profile: String,
     group: String,
@@ -103,6 +111,8 @@ struct StatusDevice {
     permission_available: Option<bool>,
     settings: EffectiveSettings,
     remote: Option<RemoteStatus>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    macros: Vec<MacroStatus>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -463,6 +473,37 @@ fn make_device(
             .or_else(|| profile.map(|p| p.center.clone()))
             .unwrap_or_else(|| "disabled".into())
     });
+    let macros = profile
+        .and_then(|profile| {
+            profile
+                .groups
+                .iter()
+                .find(|candidate| candidate.name == group)
+        })
+        .map(|group| {
+            group
+                .macros
+                .iter()
+                .filter(|(control, _)| {
+                    control.as_str() != "DIAL_PRESS" || saved.remote_mode == RemoteMode::Vendor
+                })
+                .map(|(control, definition)| MacroStatus {
+                    control: control.clone(),
+                    source: if profile_override
+                        .is_some_and(|item| item.macros.contains_key(control))
+                    {
+                        "device-profile override".into()
+                    } else if saved.macros.contains_key(control) {
+                        "global device override".into()
+                    } else {
+                        "shared profile".into()
+                    },
+                    default_interval_ms: definition.default_interval_ms,
+                    steps: definition.steps.clone(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let transport = transport(saved);
     let device_type = device_type(saved);
     StatusDevice {
@@ -517,6 +558,7 @@ fn make_device(
             runtime_controls_available: state == DeviceState::Active,
             center_action,
         }),
+        macros,
     }
 }
 
@@ -1190,6 +1232,7 @@ mod tests {
                 runtime: state == DeviceState::Active,
             },
             remote: None,
+            macros: Vec::new(),
         }
     }
 
@@ -1428,6 +1471,7 @@ mod tests {
             bindings: Default::default(),
             repeat: Default::default(),
             cycles: Default::default(),
+            macros: Default::default(),
             cycle_repeat: Default::default(),
             disabled_cycles: Default::default(),
             reversal_ms: None,
@@ -1471,6 +1515,7 @@ mod tests {
             bindings: Default::default(),
             repeat: Default::default(),
             cycles: Default::default(),
+            macros: Default::default(),
             cycle_repeat: Default::default(),
             disabled_cycles: Default::default(),
             reversal_ms: None,
@@ -1501,6 +1546,7 @@ mod tests {
             bindings: Default::default(),
             repeat: Default::default(),
             cycles: Default::default(),
+            macros: Default::default(),
             cycle_repeat: Default::default(),
             disabled_cycles: Default::default(),
             reversal_ms: None,
@@ -1531,6 +1577,7 @@ mod tests {
             bindings: Default::default(),
             repeat: Default::default(),
             cycles: Default::default(),
+            macros: Default::default(),
             cycle_repeat: Default::default(),
             disabled_cycles: Default::default(),
             reversal_ms: Some(200),
@@ -1548,6 +1595,48 @@ mod tests {
         assert!(info.configured_controls.contains("K1–K11 (DIAL_PRESS)"));
         assert!(!info.runtime_controls_available);
         assert_eq!(remote.settings.reversal_ms, Some(200));
+    }
+
+    #[test]
+    fn structured_status_reports_effective_macro_scope_and_steps() {
+        use afsun::config::{MacroDefinition, MacroStep};
+        let config = Config::initial().unwrap();
+        let mut saved = SavedDevice {
+            id: "0005-remote".into(),
+            identity_policy: Default::default(),
+            driver: afsun::hardware::RemoteDriver::BLUETOOTH_ID.into(),
+            remote_mode: RemoteMode::Vendor,
+            name: "Shortcut Remote Keyboard".into(),
+            enabled: true,
+            profile: config.active_profile.clone(),
+            profile_order: Vec::new(),
+            profile_overrides: Default::default(),
+            group: None,
+            dial: None,
+            bindings: Default::default(),
+            repeat: Default::default(),
+            cycles: Default::default(),
+            macros: Default::default(),
+            cycle_repeat: Default::default(),
+            disabled_cycles: Default::default(),
+            reversal_ms: None,
+        };
+        saved.macros.insert(
+            "DIAL_PRESS".into(),
+            MacroDefinition {
+                default_interval_ms: 30,
+                steps: vec![MacroStep::Action {
+                    action: "Enter".into(),
+                }],
+            },
+        );
+        let shown = make_device(&config, &saved, DeviceState::Disconnected, None, None, None);
+        assert_eq!(shown.macros.len(), 1);
+        assert_eq!(shown.macros[0].source, "global device override");
+        let value = serde_json::to_value(shown).unwrap();
+        assert_eq!(value["macros"][0]["control"], "DIAL_PRESS");
+        assert_eq!(value["macros"][0]["source"], "global device override");
+        assert_eq!(value["macros"][0]["steps"][0]["action"], "Enter");
     }
 
     #[test]
@@ -1569,6 +1658,7 @@ mod tests {
                 bindings: Default::default(),
                 repeat: Default::default(),
                 cycles: Default::default(),
+                macros: Default::default(),
                 cycle_repeat: Default::default(),
                 disabled_cycles: Default::default(),
                 reversal_ms: None,

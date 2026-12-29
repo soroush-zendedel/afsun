@@ -189,6 +189,7 @@ struct BindingRow {
     repeat: String,
     repeat_source: String,
     cycle_actions: Vec<String>,
+    macro_definition: Option<afsun::config::MacroDefinition>,
     cycle_repeat: afsun::config::CycleRepeatPolicy,
     cycle_repeat_source: String,
 }
@@ -248,6 +249,10 @@ fn binding_scope_choice(choice: usize) -> &'static str {
 
 fn binding_is_cycle(binding: &BindingRow) -> bool {
     binding.kind.starts_with("Cycle") || binding.source.contains("cycle disabled")
+}
+
+fn binding_is_macro(binding: &BindingRow) -> bool {
+    binding.macro_definition.is_some()
 }
 
 fn binding_destination_label(scope: &str, profile: &str) -> String {
@@ -410,8 +415,10 @@ fn binding_rows_for_profile(
     controls.extend(group.cycles.keys().cloned());
     controls.extend(group.repeat.keys().cloned());
     controls.extend(group.cycle_repeat.keys().cloned());
+    controls.extend(group.macros.keys().cloned());
     controls.extend(saved.bindings.keys().cloned());
     controls.extend(saved.cycles.keys().cloned());
+    controls.extend(saved.macros.keys().cloned());
     controls.extend(saved.disabled_cycles.iter().cloned());
     controls.extend(saved.repeat.keys().cloned());
     controls.extend(saved.cycle_repeat.keys().cloned());
@@ -419,6 +426,7 @@ fn binding_rows_for_profile(
         controls.extend(override_.bindings.keys().cloned());
         controls.extend(override_.repeat.keys().cloned());
         controls.extend(override_.cycles.keys().cloned());
+        controls.extend(override_.macros.keys().cloned());
         controls.extend(override_.cycle_repeat.keys().cloned());
         controls.extend(override_.disabled_cycles.iter().cloned());
     }
@@ -447,6 +455,7 @@ fn binding_rows_for_profile(
                 .get(&control)
                 .cloned()
                 .unwrap_or_default();
+            let macro_definition = effective_group.macros.get(&control).cloned();
             let profile_cycle_disabled = profile_override
                 .is_some_and(|override_| override_.disabled_cycles.contains(&control));
             let cycle_disabled = profile_cycle_disabled || saved.disabled_cycles.contains(&control);
@@ -481,7 +490,24 @@ fn binding_rows_for_profile(
                 _ => effective_group.buttons.get(&control).map(String::as_str),
             };
             let cycle_active = !cycle_actions.is_empty() && !cycle_disabled;
-            let (action, source, kind) = if cycle_active {
+            let macro_source = if profile_override
+                .is_some_and(|override_| override_.macros.contains_key(&control))
+            {
+                binding_source_label("profile", profile_name, None)
+            } else if saved.macros.contains_key(&control) {
+                binding_source_label("device", profile_name, None)
+            } else if group.macros.contains_key(&control) {
+                binding_source_label("shared", profile_name, None)
+            } else {
+                "None".into()
+            };
+            let (action, source, kind) = if let Some(definition) = &macro_definition {
+                (
+                    format!("Macro · {} steps", definition.steps.len()),
+                    macro_source,
+                    "Macro".to_owned(),
+                )
+            } else if cycle_active {
                 (
                     cycle_actions.join(" → "),
                     cycle_source.clone(),
@@ -627,6 +653,7 @@ fn binding_rows_for_profile(
                 repeat,
                 repeat_source,
                 cycle_actions,
+                macro_definition,
                 cycle_repeat,
                 cycle_repeat_source,
             }
@@ -670,6 +697,7 @@ fn global_binding_rows(cfg: &Config, id: &str, profile: &str) -> Result<Vec<Bind
     controls.extend(saved.disabled_cycles.iter().cloned());
     controls.extend(saved.repeat.keys().cloned());
     controls.extend(saved.cycle_repeat.keys().cloned());
+    controls.extend(saved.macros.keys().cloned());
     Ok(controls
         .into_iter()
         .map(|control| {
@@ -685,10 +713,16 @@ fn global_binding_rows(cfg: &Config, id: &str, profile: &str) -> Result<Vec<Bind
                     repeat: "Off".into(),
                     repeat_source: "Application default".into(),
                     cycle_actions: Vec::new(),
+                    macro_definition: None,
                     cycle_repeat: Default::default(),
                     cycle_repeat_source: "Application default".into(),
                 });
             row.source = binding_source_label("device", profile, None);
+            if let Some(definition) = saved.macros.get(&control) {
+                row.action = format!("Macro · {} steps", definition.steps.len());
+                row.kind = "Macro".into();
+                row.macro_definition = Some(definition.clone());
+            }
             if let Some(actions) = saved.cycles.get(&control)
                 && !saved.disabled_cycles.contains(&control)
             {
@@ -789,6 +823,7 @@ fn global_binding_browser(
                     repeat: "Off".into(),
                     repeat_source: "Application default".into(),
                     cycle_actions: Vec::new(),
+                    macro_definition: None,
                     cycle_repeat: Default::default(),
                     cycle_repeat_source: "Application default".into(),
                 };
@@ -2482,6 +2517,7 @@ fn binding_browser(row: &DeviceRow) -> Result<()> {
                     repeat: "Off".into(),
                     repeat_source: "Application default".into(),
                     cycle_actions: Vec::new(),
+                    macro_definition: None,
                     cycle_repeat: Default::default(),
                     cycle_repeat_source: "Application default".into(),
                 };
@@ -2514,6 +2550,442 @@ fn binding_browser(row: &DeviceRow) -> Result<()> {
     }
 }
 
+fn macro_step_label(step: &afsun::config::MacroStep) -> String {
+    use afsun::config::MacroStep;
+    match step {
+        MacroStep::Action { action } => format!("Action: {action}"),
+        MacroStep::Text { text } => format!("Text: {text:?}"),
+        MacroStep::Delay { delay_ms } => format!("Delay: {delay_ms} ms"),
+    }
+}
+
+fn parse_macro_step(value: &str) -> Result<afsun::config::MacroStep> {
+    use afsun::config::MacroStep;
+    if let Some(action) = value.strip_prefix("action:") {
+        if !matches!(
+            afsun::engine::action(action)?,
+            afsun::engine::Action::Keys(_) | afsun::engine::Action::Scroll(..)
+        ) {
+            return Err("macros accept keyboard, mouse-button, and wheel actions only".into());
+        }
+        Ok(MacroStep::Action {
+            action: action.to_owned(),
+        })
+    } else if let Some(text) = value.strip_prefix("text:") {
+        afsun::config::macro_text_actions(text)?;
+        Ok(MacroStep::Text {
+            text: text.to_owned(),
+        })
+    } else if let Some(delay) = value.strip_prefix("delay:") {
+        Ok(MacroStep::Delay {
+            delay_ms: delay.parse()?,
+        })
+    } else {
+        Err("step must be action:ACTION, text:TEXT, or delay:MILLISECONDS".into())
+    }
+}
+
+fn validate_macro_draft(control: &str, definition: &afsun::config::MacroDefinition) -> Result<()> {
+    use afsun::config::MacroStep;
+    if definition.steps.len() > afsun::config::MACRO_MAX_STEPS {
+        return Err(format!(
+            "a macro can contain at most {} steps",
+            afsun::config::MACRO_MAX_STEPS
+        )
+        .into());
+    }
+    if definition.default_interval_ms > 10_000 {
+        return Err("macro default interval must be 0..10000 ms".into());
+    }
+    let mut actions = 0u64;
+    let mut delays = 0u64;
+    for step in &definition.steps {
+        match step {
+            MacroStep::Action { action } => {
+                if !matches!(
+                    afsun::engine::action(action)?,
+                    afsun::engine::Action::Keys(_) | afsun::engine::Action::Scroll(..)
+                ) {
+                    return Err(
+                        "macros accept keyboard, mouse-button, and wheel actions only".into(),
+                    );
+                }
+                actions += 1;
+            }
+            MacroStep::Text { text } => {
+                if text.is_empty() || text.chars().count() > afsun::config::MACRO_MAX_TEXT_CHARS {
+                    return Err("macro text must contain 1..=256 printable ASCII characters".into());
+                }
+                actions += afsun::config::macro_text_actions(text)?.len() as u64;
+            }
+            MacroStep::Delay { delay_ms } => {
+                if *delay_ms > afsun::config::MACRO_MAX_STEP_DELAY_MS {
+                    return Err("macro step delay must be 0..60000 ms".into());
+                }
+                delays = delays.saturating_add(u64::from(*delay_ms));
+            }
+        }
+    }
+    if actions > 0
+        && delays.saturating_add(
+            actions
+                .saturating_sub(1)
+                .saturating_mul(u64::from(definition.default_interval_ms)),
+        ) > afsun::config::MACRO_MAX_TOTAL_MS
+    {
+        return Err("macro duration exceeds 120000 ms".into());
+    }
+    if !afsun::config::cycleable_control(control) {
+        return Err(format!("macros are not supported for {control}").into());
+    }
+    Ok(())
+}
+
+fn macro_editor(
+    device: &DeviceRow,
+    binding: &BindingRow,
+    profile: &str,
+    active_profile: Option<&str>,
+    default_scope: &str,
+) -> Result<()> {
+    let Some(scope) = choose_binding_scope(device, profile, active_profile, default_scope)? else {
+        return Ok(());
+    };
+    let mut definition =
+        binding
+            .macro_definition
+            .clone()
+            .unwrap_or_else(|| afsun::config::MacroDefinition {
+                default_interval_ms: 30,
+                steps: Vec::new(),
+            });
+    loop {
+        let mut items = definition
+            .steps
+            .iter()
+            .enumerate()
+            .map(|(index, step)| format!("{}. {}", index + 1, macro_step_label(step)))
+            .collect::<Vec<_>>();
+        let step_count = items.len();
+        items.extend([
+            "Add action".into(),
+            "Add text".into(),
+            "Add delay".into(),
+            "Edit step".into(),
+            "Reorder steps".into(),
+            "Remove step".into(),
+            format!(
+                "Set default interval · {} ms",
+                definition.default_interval_ms
+            ),
+            "Review and save macro".into(),
+            "Remove macro at selected scope".into(),
+            "Restore lower-scope macro".into(),
+            "Cancel".into(),
+        ]);
+        let Some(choice) = menu(
+            &format!("Devices / {} / {} / Macro", device.name, profile),
+            format!(
+                "Control: {} · viewed profile: {profile} · active profile: {} · destination: {}",
+                binding.control,
+                active_profile.unwrap_or("unavailable"),
+                binding_destination_label(scope, profile)
+            ),
+            &items,
+        )?
+        else {
+            return Ok(());
+        };
+        if choice < step_count {
+            continue;
+        }
+        let operation = choice - step_count;
+        match operation {
+            0..=2 => {
+                let prompt = match operation {
+                    0 => "Action (e.g. Ctrl+L, Enter, Mouse.LeftClick, Mouse.ScrollUp): ",
+                    1 => "Literal US-layout text (printable ASCII only): ",
+                    _ => "Delay in milliseconds (0..60000): ",
+                };
+                let Some(value) = line(prompt)? else {
+                    continue;
+                };
+                let value = match operation {
+                    0 => format!("action:{}", value.trim()),
+                    1 => format!("text:{value}"),
+                    _ => format!("delay:{}", value.trim()),
+                };
+                match parse_macro_step(&value) {
+                    Ok(step) => {
+                        definition.steps.push(step);
+                        if let Err(error) = validate_macro_draft(&binding.control, &definition) {
+                            definition.steps.pop();
+                            show("Macro step not added", error.to_string());
+                        }
+                    }
+                    Err(error) => show("Invalid macro step", error.to_string()),
+                }
+            }
+            3..=5 => {
+                if definition.steps.is_empty() {
+                    show("No macro steps", "Add a step first.");
+                    continue;
+                }
+                let Some(positions) = line(if operation == 4 {
+                    "Step positions (for edit/remove enter one number): "
+                } else {
+                    "Step position: "
+                })?
+                else {
+                    continue;
+                };
+                let parsed = positions
+                    .split_whitespace()
+                    .map(str::parse::<usize>)
+                    .collect::<std::result::Result<Vec<_>, _>>();
+                let Ok(positions) = parsed else {
+                    show("Invalid step position", "Use positive step numbers.");
+                    continue;
+                };
+                if operation == 4 {
+                    if positions.len() != 2
+                        || positions
+                            .iter()
+                            .any(|position| !(1..=definition.steps.len()).contains(position))
+                    {
+                        show(
+                            "Invalid step positions",
+                            "Both positions must identify existing steps.",
+                        );
+                        continue;
+                    }
+                    let step = definition.steps.remove(positions[0] - 1);
+                    definition.steps.insert(positions[1] - 1, step);
+                } else if positions.len() != 1
+                    || !(1..=definition.steps.len()).contains(&positions[0])
+                {
+                    show("Invalid step position", "That step does not exist.");
+                    continue;
+                } else if operation == 5 {
+                    let Some(value) = line("Replacement step (action:..., text:..., delay:...): ")?
+                    else {
+                        continue;
+                    };
+                    match parse_macro_step(&value) {
+                        Ok(step) => {
+                            let previous =
+                                std::mem::replace(&mut definition.steps[positions[0] - 1], step);
+                            if let Err(error) = validate_macro_draft(&binding.control, &definition)
+                            {
+                                definition.steps[positions[0] - 1] = previous;
+                                show("Invalid macro", error.to_string());
+                            }
+                        }
+                        Err(error) => show("Invalid macro step", error.to_string()),
+                    }
+                } else {
+                    definition.steps.remove(positions[0] - 1);
+                }
+            }
+            6 => {
+                let Some(value) = line("Default interval between actions in ms (0..10000): ")?
+                else {
+                    continue;
+                };
+                match value.trim().parse::<u32>() {
+                    Ok(interval) => {
+                        let old = definition.default_interval_ms;
+                        definition.default_interval_ms = interval;
+                        if let Err(error) = validate_macro_draft(&binding.control, &definition) {
+                            definition.default_interval_ms = old;
+                            show("Invalid macro interval", error.to_string());
+                        }
+                    }
+                    Err(_) => show(
+                        "Invalid macro interval",
+                        "Enter an unsigned millisecond value.",
+                    ),
+                }
+            }
+            7 => {
+                if let Err(error) = afsun::config::validate_macro(&binding.control, &definition) {
+                    show("Macro not saved", error.to_string());
+                    continue;
+                }
+                if binding.repeat.starts_with("On")
+                    && !confirm(
+                        "Hold-to-Repeat is enabled for this control. Remove that policy as part of this atomic macro save?",
+                    )?
+                {
+                    continue;
+                }
+                let same_scope_cycle = !binding.cycle_actions.is_empty()
+                    && binding.source == binding_destination_label(scope, profile);
+                if same_scope_cycle
+                    && !confirm(
+                        "A cycle exists at this destination scope. Replace it with the macro in the same atomic save?",
+                    )?
+                {
+                    continue;
+                }
+                let mut args = match scope {
+                    "profile" => vec![
+                        "profile-macro".into(),
+                        device.id.clone(),
+                        profile.into(),
+                        binding.control.clone(),
+                    ],
+                    "shared" => {
+                        let cfg = Config::load(&cli::path()?)?;
+                        let group = cfg
+                            .devices
+                            .iter()
+                            .flatten()
+                            .find(|saved| saved.id == device.id)
+                            .and_then(|saved| {
+                                saved
+                                    .profile_overrides
+                                    .get(profile)
+                                    .and_then(|o| o.group.as_deref())
+                                    .or(saved.group.as_deref())
+                            })
+                            .or_else(|| {
+                                cfg.profiles
+                                    .iter()
+                                    .find(|item| item.name == profile)
+                                    .map(|item| item.group.as_str())
+                            })
+                            .ok_or("profile group is unavailable")?;
+                        vec![
+                            "shared-macro".into(),
+                            profile.into(),
+                            group.into(),
+                            binding.control.clone(),
+                        ]
+                    }
+                    _ => vec!["macro".into(), device.id.clone(), binding.control.clone()],
+                };
+                args.push("replace".into());
+                args.push(definition.default_interval_ms.to_string());
+                args.extend(definition.steps.iter().map(afsun::devices::macro_cli_step));
+                let affected = if scope == "shared" {
+                    let cfg = Config::load(&cli::path()?)?;
+                    shared_affected_devices(&cfg, profile, &args[2])
+                } else {
+                    Vec::new()
+                };
+                let affected_text = if affected.is_empty() {
+                    String::new()
+                } else {
+                    format!("\nMay affect enrolled devices: {}", affected.join(", "))
+                };
+                let preview = format!(
+                    "Device: {}\nViewed profile: {profile}\nActive profile: {}\nControl: {}\n{}\nScope: {}{}",
+                    device.name,
+                    active_profile.unwrap_or("unavailable"),
+                    binding.control,
+                    afsun::devices::macro_description(&definition),
+                    binding_destination_label(scope, profile),
+                    affected_text
+                );
+                show("Review sequential macro", preview);
+                if confirm("Save and apply this macro? No steps execute in the editor.")? {
+                    let refs = args.iter().map(String::as_str).collect::<Vec<_>>();
+                    match daemon::device_command(&cli::path()?, &refs) {
+                        Ok(_) => show(
+                            "Macro saved",
+                            "The macro was saved and applied to this device.",
+                        ),
+                        Err(error) => show("Macro update failed", error.to_string()),
+                    }
+                }
+                return Ok(());
+            }
+            8 | 9 => {
+                let args = match scope {
+                    "profile" => vec![
+                        "profile-macro".to_owned(),
+                        device.id.clone(),
+                        profile.to_owned(),
+                        binding.control.clone(),
+                        "inherit".into(),
+                    ],
+                    "shared" => {
+                        let cfg = Config::load(&cli::path()?)?;
+                        let group = cfg
+                            .devices
+                            .iter()
+                            .flatten()
+                            .find(|saved| saved.id == device.id)
+                            .and_then(|saved| {
+                                saved
+                                    .profile_overrides
+                                    .get(profile)
+                                    .and_then(|o| o.group.as_deref())
+                                    .or(saved.group.as_deref())
+                            })
+                            .or_else(|| {
+                                cfg.profiles
+                                    .iter()
+                                    .find(|item| item.name == profile)
+                                    .map(|item| item.group.as_str())
+                            })
+                            .ok_or("profile group is unavailable")?
+                            .to_owned();
+                        vec![
+                            "shared-macro".into(),
+                            profile.into(),
+                            group,
+                            binding.control.clone(),
+                            "inherit".into(),
+                        ]
+                    }
+                    _ => vec![
+                        "macro".into(),
+                        device.id.clone(),
+                        binding.control.clone(),
+                        "inherit".into(),
+                    ],
+                };
+                let cfg = Config::load(&cli::path()?)?;
+                let affected = if scope == "shared" {
+                    shared_affected_devices(&cfg, profile, &args[2])
+                } else {
+                    Vec::new()
+                };
+                let label = if operation == 8 {
+                    "Remove macro at selected scope"
+                } else {
+                    "Restore lower-scope macro"
+                };
+                let prompt = if affected.is_empty() {
+                    format!(
+                        "{label} for {} at {}?",
+                        binding.control,
+                        binding_destination_label(scope, profile)
+                    )
+                } else {
+                    format!(
+                        "{label} for {} at {}?\nAffected devices: {}",
+                        binding.control,
+                        binding_destination_label(scope, profile),
+                        affected.join(", ")
+                    )
+                };
+                if confirm(&prompt)? {
+                    let refs = args.iter().map(String::as_str).collect::<Vec<_>>();
+                    match daemon::device_command(&cli::path()?, &refs) {
+                        Ok(_) => show("Macro updated", "The selected macro scope was cleared."),
+                        Err(error) => show("Macro update failed", error.to_string()),
+                    }
+                }
+                return Ok(());
+            }
+            _ => return Ok(()),
+        }
+    }
+}
+
 fn binding_editor(
     device: &DeviceRow,
     binding: &BindingRow,
@@ -2522,9 +2994,17 @@ fn binding_editor(
     default_scope: &str,
 ) -> Result<()> {
     let cycleable = afsun::config::cycleable_control(&binding.control);
+    let macro_choice = if binding_is_macro(binding) {
+        "Edit sequential macro"
+    } else {
+        "Create sequential macro"
+    };
     loop {
-        let mut choices = vec!["Edit action".into()];
-        if binding.cycle_actions.is_empty() && repeat_eligible(&binding.control) {
+        let mut choices = vec!["Edit action".into(), macro_choice.into()];
+        if binding.cycle_actions.is_empty()
+            && !binding_is_macro(binding)
+            && repeat_eligible(&binding.control)
+        {
             choices.push("Configure Hold-to-Repeat".into());
         }
         if cycleable {
@@ -2585,6 +3065,10 @@ fn binding_editor(
                 ),
             );
             continue;
+        }
+        if choice == macro_choice {
+            macro_editor(device, binding, profile, active_profile, default_scope)?;
+            return Ok(());
         }
         if choice == "Configure Hold-to-Repeat" {
             repeat_editor(device, binding, profile, active_profile, default_scope)?;
@@ -2957,6 +3441,13 @@ fn repeat_editor(
     active_profile: Option<&str>,
     default_scope: &str,
 ) -> Result<()> {
+    if binding_is_macro(binding) {
+        show(
+            "Repeat unavailable",
+            "Sequential macros already schedule their actions and cannot use Hold-to-Repeat.",
+        );
+        return Ok(());
+    }
     if !repeat_eligible(&binding.control) {
         show(
             "Repeat unavailable",
@@ -3167,7 +3658,11 @@ fn cycle_editor(
         return Ok(());
     };
     let mut actions = binding.cycle_actions.clone();
-    if actions.is_empty() && binding.action != "Native passthrough" && binding.action != "Unbound" {
+    if actions.is_empty()
+        && !binding_is_macro(binding)
+        && binding.action != "Native passthrough"
+        && binding.action != "Unbound"
+    {
         actions.push(binding.action.clone());
     }
     let mut repeat_mode = vec!["keep".to_owned()];
@@ -4238,6 +4733,7 @@ mod tests {
             bindings: Default::default(),
             repeat: Default::default(),
             cycles: Default::default(),
+            macros: Default::default(),
             cycle_repeat: Default::default(),
             disabled_cycles: Default::default(),
             reversal_ms: None,
@@ -4709,6 +5205,52 @@ mod tests {
     }
 
     #[test]
+    fn macro_browser_displays_effective_macro_scope_and_viewed_profile() {
+        use afsun::config::{MacroDefinition, MacroStep};
+        let mut cfg = Config::initial().unwrap();
+        let profile_name = cfg.profiles[0].name.clone();
+        let mut firefox = cfg.profiles[0].clone();
+        firefox.name = "Firefox".into();
+        cfg.profiles.push(firefox);
+        let mut device = saved(
+            "macro-browser",
+            "Remote",
+            afsun::hardware::RemoteDriver::BLUETOOTH_ID,
+            true,
+        );
+        device.profile_order = vec![profile_name.clone(), "Firefox".into()];
+        device.macros.insert(
+            "K1".into(),
+            MacroDefinition {
+                default_interval_ms: 30,
+                steps: vec![MacroStep::Action { action: "A".into() }],
+            },
+        );
+        device
+            .profile_overrides
+            .entry("Firefox".into())
+            .or_default()
+            .macros
+            .insert(
+                "K1".into(),
+                MacroDefinition {
+                    default_interval_ms: 10,
+                    steps: vec![MacroStep::Action { action: "B".into() }],
+                },
+            );
+        cfg.devices = Some(vec![device]);
+        let row = binding_rows_for_profile(&cfg, "macro-browser", Some("Firefox"))
+            .unwrap()
+            .into_iter()
+            .find(|row| row.control == "K1")
+            .unwrap();
+        assert_eq!(row.kind, "Macro");
+        assert_eq!(row.source, "Device: Firefox");
+        assert!(row.action.contains("1 steps"));
+        assert_eq!(binding_scope_choice(0), "profile");
+    }
+
+    #[test]
     fn explicitly_disabled_cycle_source_routes_to_cycle_operations() {
         let binding = BindingRow {
             control: "K1".into(),
@@ -4718,6 +5260,7 @@ mod tests {
             repeat: "Off".into(),
             repeat_source: "Application default".into(),
             cycle_actions: Vec::new(),
+            macro_definition: None,
             cycle_repeat: Default::default(),
             cycle_repeat_source: "Application default".into(),
         };

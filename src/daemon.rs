@@ -593,27 +593,39 @@ impl Session {
             .position(|mode| mode.name == profile.mode)
             .ok_or("requested device profile dial mode is unavailable")?;
         let profile_override = saved.profile_overrides.get(&profile.name);
-        let action = match control {
+        let macro_action = profile.groups[gi]
+            .macros
+            .get(control)
+            .map(|definition| format!("Sequential macro ({} steps)", definition.steps.len()));
+        let action = macro_action.as_deref().or_else(|| match control {
             "+" => Some(profile.modes[mi].clockwise.as_str()),
             "-" => Some(profile.modes[mi].counterclockwise.as_str()),
             "DIAL_PRESS" => Some(profile.center.as_str()),
             _ => profile.groups[gi].buttons.get(control).map(String::as_str),
+        });
+        let (action, source) = if profile_override
+            .is_some_and(|override_| override_.macros.contains_key(control))
+        {
+            (action.unwrap_or("disabled"), "device profile macro")
+        } else if saved.macros.contains_key(control) {
+            (action.unwrap_or("disabled"), "device all-profile macro")
+        } else if profile.groups[gi].macros.contains_key(control) {
+            (action.unwrap_or("disabled"), "inherited from profile")
+        } else if profile_override.is_some_and(|override_| override_.bindings.contains_key(control))
+        {
+            (action.unwrap_or("disabled"), "device profile override")
+        } else if saved.bindings.contains_key(control) {
+            (action.unwrap_or("disabled"), "device all-profile override")
+        } else if let Some(action) = action {
+            (action, "inherited from profile")
+        } else if matches!(
+            saved.driver.as_str(),
+            afsun::hardware::keyboard::Keyboard::ID | afsun::hardware::mouse::Mouse::ID
+        ) {
+            ("Native passthrough", "unmapped control")
+        } else {
+            ("Unbound", "no profile binding")
         };
-        let (action, source) =
-            if profile_override.is_some_and(|override_| override_.bindings.contains_key(control)) {
-                (action.unwrap_or("disabled"), "device profile override")
-            } else if saved.bindings.contains_key(control) {
-                (action.unwrap_or("disabled"), "device all-profile override")
-            } else if let Some(action) = action {
-                (action, "inherited from profile")
-            } else if matches!(
-                saved.driver.as_str(),
-                afsun::hardware::keyboard::Keyboard::ID | afsun::hardware::mouse::Mouse::ID
-            ) {
-                ("Native passthrough", "unmapped control")
-            } else {
-                ("Unbound", "no profile binding")
-            };
         let profile_repeat = profile.groups[gi].repeat.get(control).copied();
         let (repeat, repeat_source) = if let Some(policy) = profile_override
             .and_then(|override_| override_.repeat.get(control))
@@ -855,6 +867,9 @@ impl Session {
                             | "cycle-repeat"
                             | "profiles"
                             | "profile-bind"
+                            | "macro"
+                            | "profile-macro"
+                            | "shared-macro"
                             | "profile-unbind"
                             | "profile-disable-binding"
                             | "profile-repeat"
@@ -1657,6 +1672,7 @@ mod runtime_inspection_tests {
             bindings: Default::default(),
             repeat: Default::default(),
             cycles: Default::default(),
+            macros: Default::default(),
             disabled_cycles: Default::default(),
             cycle_repeat: Default::default(),
             reversal_ms: Some(10),
@@ -1688,6 +1704,7 @@ mod runtime_inspection_tests {
             bindings: Default::default(),
             repeat: Default::default(),
             cycles: Default::default(),
+            macros: Default::default(),
             disabled_cycles: Default::default(),
             cycle_repeat: Default::default(),
             reversal_ms: None,
@@ -2073,6 +2090,7 @@ mod tests {
             bindings: Default::default(),
             repeat: Default::default(),
             cycles: Default::default(),
+            macros: Default::default(),
             disabled_cycles: Default::default(),
             cycle_repeat: Default::default(),
             reversal_ms: None,
@@ -2159,6 +2177,7 @@ mod tests {
             bindings: Default::default(),
             repeat: Default::default(),
             cycles: Default::default(),
+            macros: Default::default(),
             disabled_cycles: Default::default(),
             cycle_repeat: Default::default(),
             reversal_ms: None,
@@ -2201,6 +2220,7 @@ mod tests {
             bindings: Default::default(),
             repeat: Default::default(),
             cycles: Default::default(),
+            macros: Default::default(),
             disabled_cycles: Default::default(),
             cycle_repeat: Default::default(),
             reversal_ms: None,

@@ -112,3 +112,12 @@ compatibility, repeat/cycle resolution and profile-specific settings.
 Physical verification remains necessary for the owner's intended workflows.
 There is no automatic foreground-application detection, and Afsun does not
 switch profiles based on application focus.
+
+## Owner-reported physical validation
+
+The owner reported successful physical validation of Stage 15 and 15.1:
+profile switching and profile-scoped binding edits behaved as expected on the
+tested devices. In particular, editing a viewed profile remained scoped to
+that device/profile and did not disturb another active profile. This is
+owner-reported hardware evidence; automated Fleet tests are recorded
+separately and do not establish compatibility with untested hardware.

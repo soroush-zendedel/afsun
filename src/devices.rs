@@ -53,6 +53,8 @@ pub struct SavedDevice {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub cycles: BTreeMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub macros: BTreeMap<String, crate::config::MacroDefinition>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub cycle_repeat: BTreeMap<String, crate::config::CycleRepeatPolicy>,
     /// Device-level opt-out from a profile cycle, distinct from inheriting it.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -69,6 +71,8 @@ pub struct DeviceProfileOverride {
     pub repeat: BTreeMap<String, crate::config::RepeatPolicy>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub cycles: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub macros: BTreeMap<String, crate::config::MacroDefinition>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub disabled_cycles: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -256,11 +260,27 @@ pub fn validate(cfg: &Config) -> Result<()> {
                 if !binding_control_supported(&d.driver, control)
                     || !crate::config::cycleable_control(control)
                     || override_.bindings.contains_key(control)
+                    || override_.macros.contains_key(control)
                     || override_.repeat.contains_key(control)
                 {
                     return Err(format!("invalid profile cycle control {control}").into());
                 }
                 crate::config::validate_cycle(actions)?;
+            }
+            for (control, macro_) in &override_.macros {
+                if !binding_control_supported(&d.driver, control)
+                    || override_.bindings.contains_key(control)
+                    || override_.cycles.contains_key(control)
+                    || override_.disabled_cycles.contains(control)
+                    || override_.cycle_repeat.contains_key(control)
+                    || override_
+                        .repeat
+                        .get(control)
+                        .is_some_and(|policy| policy.repeat_enabled)
+                {
+                    return Err(format!("invalid profile macro control {control}").into());
+                }
+                crate::config::validate_macro(control, macro_)?;
             }
             for control in &override_.disabled_cycles {
                 if !binding_control_supported(&d.driver, control)
@@ -309,6 +329,7 @@ pub fn validate(cfg: &Config) -> Result<()> {
                         .or_else(|| group.buttons.get(control));
                     crate::config::validate_repeat(control, *policy, action.map(String::as_str))?;
                     if override_.cycles.contains_key(control)
+                        || override_.macros.contains_key(control)
                         || d.cycles.contains_key(control)
                         || group.cycles.contains_key(control)
                     {
@@ -378,6 +399,7 @@ pub fn validate(cfg: &Config) -> Result<()> {
         for (control, actions) in &d.cycles {
             if !binding_control_supported(&d.driver, control)
                 || !crate::config::cycleable_control(control)
+                || d.macros.contains_key(control)
             {
                 return Err(
                     format!("cycle control {control} is not supported by {}", d.driver).into(),
@@ -398,6 +420,20 @@ pub fn validate(cfg: &Config) -> Result<()> {
                 .into());
             }
         }
+        for (control, macro_) in &d.macros {
+            if !binding_control_supported(&d.driver, control)
+                || d.bindings.contains_key(control)
+                || d.cycles.contains_key(control)
+                || d.disabled_cycles.contains(control)
+                || d.cycle_repeat.contains_key(control)
+                || d.repeat
+                    .get(control)
+                    .is_some_and(|policy| policy.repeat_enabled)
+            {
+                return Err(format!("invalid device macro control {control}").into());
+            }
+            crate::config::validate_macro(control, macro_)?;
+        }
         for control in &d.disabled_cycles {
             if !binding_control_supported(&d.driver, control)
                 || !crate::config::cycleable_control(control)
@@ -410,6 +446,7 @@ pub fn validate(cfg: &Config) -> Result<()> {
             if !binding_control_supported(&d.driver, control)
                 || !crate::config::cycleable_control(control)
                 || d.bindings.contains_key(control)
+                || d.macros.contains_key(control)
             {
                 return Err(format!(
                     "cycle repeat is not supported for {control} on {}",
@@ -542,6 +579,7 @@ impl SavedDevice {
                 for group in &mut profile.groups {
                     group.cycles.remove(binding.0);
                     group.cycle_repeat.remove(binding.0);
+                    group.macros.remove(binding.0);
                     group.buttons.insert(binding.0.clone(), binding.1.clone());
                 }
                 if binding.0 == "DIAL_PRESS" {
@@ -565,7 +603,17 @@ impl SavedDevice {
             for cycle in &self.cycles {
                 for group in &mut profile.groups {
                     group.buttons.remove(cycle.0);
+                    group.macros.remove(cycle.0);
                     group.cycles.insert(cycle.0.clone(), cycle.1.clone());
+                }
+            }
+            for macro_ in &self.macros {
+                for group in &mut profile.groups {
+                    group.buttons.remove(macro_.0);
+                    group.cycles.remove(macro_.0);
+                    group.cycle_repeat.remove(macro_.0);
+                    group.repeat.remove(macro_.0);
+                    group.macros.insert(macro_.0.clone(), macro_.1.clone());
                 }
             }
             for repeat in &self.cycle_repeat {
@@ -610,6 +658,7 @@ impl SavedDevice {
                 for group in &mut profile.groups {
                     group.cycles.remove(binding.0);
                     group.cycle_repeat.remove(binding.0);
+                    group.macros.remove(binding.0);
                     group.buttons.insert(binding.0.clone(), binding.1.clone());
                 }
                 match binding.0.as_str() {
@@ -634,7 +683,17 @@ impl SavedDevice {
             for cycle in &override_.cycles {
                 for group in &mut profile.groups {
                     group.buttons.remove(cycle.0);
+                    group.macros.remove(cycle.0);
                     group.cycles.insert(cycle.0.clone(), cycle.1.clone());
+                }
+            }
+            for macro_ in &override_.macros {
+                for group in &mut profile.groups {
+                    group.buttons.remove(macro_.0);
+                    group.cycles.remove(macro_.0);
+                    group.cycle_repeat.remove(macro_.0);
+                    group.repeat.remove(macro_.0);
+                    group.macros.insert(macro_.0.clone(), macro_.1.clone());
                 }
             }
             for repeat in &override_.cycle_repeat {
@@ -782,6 +841,7 @@ fn edit_with_policy(
                     bindings: Default::default(),
                     repeat: Default::default(),
                     cycles: Default::default(),
+                    macros: Default::default(),
                     disabled_cycles: Default::default(),
                     cycle_repeat: Default::default(),
                     reversal_ms: None,
@@ -974,6 +1034,286 @@ pub fn target_profile_binding_edit(
     target_profile_binding_repeat_edit(cfg, id, profile, control, value, None)
 }
 
+fn parse_macro_definition(
+    control: &str,
+    default_interval_ms: &str,
+    steps: &[&str],
+) -> Result<crate::config::MacroDefinition> {
+    use crate::config::MacroStep;
+    let definition = crate::config::MacroDefinition {
+        default_interval_ms: default_interval_ms.parse()?,
+        steps: steps
+            .iter()
+            .map(|step| {
+                if let Some(action) = step.strip_prefix("action:") {
+                    Ok(MacroStep::Action {
+                        action: action.into(),
+                    })
+                } else if let Some(text) = step.strip_prefix("text:") {
+                    Ok(MacroStep::Text {
+                        text: decode_macro_text(text)?,
+                    })
+                } else if let Some(delay) = step.strip_prefix("delay:") {
+                    Ok(MacroStep::Delay {
+                        delay_ms: delay.parse()?,
+                    })
+                } else {
+                    Err(format!("macro step {step:?} must use action:, text:, or delay:").into())
+                }
+            })
+            .collect::<Result<Vec<_>>>()?,
+    };
+    crate::config::validate_macro(control, &definition)?;
+    Ok(definition)
+}
+
+fn decode_macro_text(value: &str) -> Result<String> {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let pair = bytes
+                .get(index + 1..index + 3)
+                .ok_or("incomplete percent escape in macro text")?;
+            let hex = std::str::from_utf8(pair)?;
+            decoded.push(
+                u8::from_str_radix(hex, 16).map_err(|_| "invalid percent escape in macro text")?,
+            );
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    Ok(String::from_utf8(decoded)?)
+}
+
+pub fn macro_cli_step(step: &crate::config::MacroStep) -> String {
+    use crate::config::MacroStep;
+    match step {
+        MacroStep::Action { action } => format!("action:{action}"),
+        MacroStep::Delay { delay_ms } => format!("delay:{delay_ms}"),
+        MacroStep::Text { text } => {
+            let mut encoded = String::from("text:");
+            for byte in text.bytes() {
+                if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.') {
+                    encoded.push(char::from(byte));
+                } else {
+                    encoded.push_str(&format!("%{byte:02X}"));
+                }
+            }
+            encoded
+        }
+    }
+}
+
+pub fn macro_description(definition: &crate::config::MacroDefinition) -> String {
+    use crate::config::MacroStep;
+    let steps = definition
+        .steps
+        .iter()
+        .map(|step| match step {
+            MacroStep::Action { action } => format!("Action: {action}"),
+            MacroStep::Text { text } => format!("Text: {text:?}"),
+            MacroStep::Delay { delay_ms } => format!("Delay: {delay_ms} ms"),
+        })
+        .collect::<Vec<_>>();
+    format!(
+        "{} steps; default interval {} ms\n{}",
+        steps.len(),
+        definition.default_interval_ms,
+        steps
+            .iter()
+            .enumerate()
+            .map(|(index, step)| format!("  {}. {step}", index + 1))
+            .collect::<Vec<_>>()
+            .join("\n")
+    )
+}
+
+/// Edit a macro at exactly one of the existing three binding scopes.
+/// `replace INTERVAL STEP...`, `list`, and `inherit` are supported.
+pub fn target_macro_edit(
+    cfg: &Config,
+    scope: &str,
+    id: &str,
+    profile: &str,
+    group: &str,
+    control: &str,
+    operation: &[&str],
+) -> Result<(Config, String)> {
+    if !matches!(scope, "device" | "profile" | "shared") {
+        return Err("macro scope must be device, profile, or shared".into());
+    }
+    let mut next = cfg.clone();
+    let saved = if scope == "shared" {
+        None
+    } else {
+        Some(
+            next.devices
+                .as_ref()
+                .and_then(|devices| devices.iter().find(|device| device.id == id))
+                .ok_or("device is not saved")?,
+        )
+    };
+    if let Some(saved) = saved {
+        if !binding_control_supported(&saved.driver, control) {
+            return Err(format!("control {control} is not supported by {}", saved.driver).into());
+        }
+        if control == "DIAL_PRESS"
+            && matches!(
+                saved.driver.as_str(),
+                RemoteDriver::ID | RemoteDriver::BLUETOOTH_ID
+            )
+            && saved.remote_mode != RemoteMode::Vendor
+        {
+            return Err("DIAL_PRESS requires explicit ACK05 Vendor Mode".into());
+        }
+    }
+    if scope != "device"
+        && !cfg
+            .profiles
+            .iter()
+            .any(|candidate| candidate.name == profile)
+    {
+        return Err("unknown profile".into());
+    }
+    if scope == "shared"
+        && !cfg
+            .profiles
+            .iter()
+            .find(|candidate| candidate.name == profile)
+            .is_some_and(|candidate| candidate.groups.iter().any(|item| item.name == group))
+    {
+        return Err("unknown shared profile/group".into());
+    }
+    if scope == "profile"
+        && let Some(saved) = saved
+        && !saved.profile_order.is_empty()
+        && !saved.profile_order.iter().any(|name| name == profile)
+    {
+        return Err("profile is not assigned to this device".into());
+    }
+    let current = match scope {
+        "device" => saved.and_then(|saved| saved.macros.get(control)),
+        "profile" => saved
+            .and_then(|saved| saved.profile_overrides.get(profile))
+            .and_then(|o| o.macros.get(control)),
+        _ => cfg
+            .profiles
+            .iter()
+            .find(|p| p.name == profile)
+            .and_then(|p| p.groups.iter().find(|g| g.name == group))
+            .and_then(|g| g.macros.get(control)),
+    };
+    if operation == ["list"] {
+        return Ok((
+            cfg.clone(),
+            current.map_or_else(
+                || format!("{control}: no macro at {scope} scope"),
+                |definition| {
+                    format!(
+                        "{control} macro at {scope} scope:\n{}",
+                        macro_description(definition)
+                    )
+                },
+            ),
+        ));
+    }
+    let definition = if let ["replace", interval, steps @ ..] = operation {
+        Some(parse_macro_definition(control, interval, steps)?)
+    } else if operation == ["inherit"] || operation == ["clear"] || operation == ["remove"] {
+        None
+    } else {
+        return Err(
+            "expected list, replace INTERVAL action:ACTION|text:TEXT|delay:MS..., or inherit"
+                .into(),
+        );
+    };
+    match scope {
+        "device" => {
+            let entry = next
+                .devices
+                .as_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|d| d.id == id)
+                .unwrap();
+            if let Some(definition) = definition {
+                entry.bindings.remove(control);
+                entry.cycles.remove(control);
+                entry.disabled_cycles.remove(control);
+                entry.repeat.remove(control);
+                entry.cycle_repeat.remove(control);
+                entry.macros.insert(control.into(), definition);
+            } else {
+                entry.macros.remove(control);
+            }
+        }
+        "profile" => {
+            let entry = next
+                .devices
+                .as_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|d| d.id == id)
+                .unwrap();
+            let overrides = entry.profile_overrides.entry(profile.into()).or_default();
+            if let Some(definition) = definition {
+                overrides.bindings.remove(control);
+                overrides.cycles.remove(control);
+                overrides.disabled_cycles.remove(control);
+                overrides.repeat.remove(control);
+                overrides.cycle_repeat.remove(control);
+                overrides.macros.insert(control.into(), definition);
+            } else {
+                overrides.macros.remove(control);
+            }
+            prune_empty_profile_override(entry, profile);
+        }
+        _ => {
+            let definition_group = next
+                .profiles
+                .iter_mut()
+                .find(|p| p.name == profile)
+                .and_then(|p| p.groups.iter_mut().find(|g| g.name == group))
+                .ok_or("unknown shared profile/group")?;
+            if let Some(definition) = definition {
+                definition_group.buttons.remove(control);
+                definition_group.cycles.remove(control);
+                definition_group.cycle_repeat.remove(control);
+                definition_group.repeat.remove(control);
+                definition_group.macros.insert(control.into(), definition);
+            } else {
+                definition_group.macros.remove(control);
+            }
+        }
+    }
+    next.validate()?;
+    if scope != "shared" {
+        next.devices
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|d| d.id == id)
+            .unwrap()
+            .configuration(&next)
+            .validate()?;
+    }
+    Ok((
+        next,
+        format!(
+            "{} macro for {control} at {scope} scope",
+            if operation == ["inherit"] || operation == ["clear"] || operation == ["remove"] {
+                "removed"
+            } else {
+                "saved"
+            }
+        ),
+    ))
+}
+
 pub fn target_profile_binding_repeat_edit(
     cfg: &Config,
     id: &str,
@@ -1003,11 +1343,13 @@ pub fn target_profile_binding_repeat_edit(
         crate::engine::action(value)?;
         overrides.cycles.remove(control);
         overrides.cycle_repeat.remove(control);
+        overrides.macros.remove(control);
         overrides.bindings.insert(control.into(), value.into());
     } else {
         overrides.bindings.remove(control);
         overrides.cycles.remove(control);
         overrides.cycle_repeat.remove(control);
+        overrides.macros.remove(control);
     }
     if let Some(policy) = repeat {
         if let Some(policy) = policy {
@@ -1052,11 +1394,13 @@ pub fn target_shared_binding_repeat_edit(
             crate::engine::action(value)?;
             group.cycles.remove(control);
             group.cycle_repeat.remove(control);
+            group.macros.remove(control);
             group.buttons.insert(control.into(), value.into());
         } else {
             group.buttons.remove(control);
             group.cycles.remove(control);
             group.cycle_repeat.remove(control);
+            group.macros.remove(control);
         }
         if let Some(policy) = repeat {
             if let Some(policy) = policy {
@@ -1163,11 +1507,13 @@ pub fn target_profile_cycle_edit(
     let override_ = entry.profile_overrides.entry(profile.into()).or_default();
     let op = args.first().copied().ok_or("missing cycle operation")?;
     let message = if op == "inherit" || op == "clear" {
+        override_.macros.remove(control);
         override_.cycles.remove(control);
         override_.disabled_cycles.remove(control);
         override_.cycle_repeat.remove(control);
         format!("restored lower-scope cycle behavior for {profile} {control}")
     } else if op == "disable" {
+        override_.macros.remove(control);
         override_.cycles.remove(control);
         override_.cycle_repeat.remove(control);
         override_.disabled_cycles.insert(control.into());
@@ -1175,6 +1521,7 @@ pub fn target_profile_cycle_edit(
             "disabled cycle for {profile} {control}; lower-scope ordinary behavior remains available"
         )
     } else {
+        override_.macros.remove(control);
         override_.disabled_cycles.remove(control);
         let message = cycle_operation(&mut override_.cycles, control, args, seed)?;
         override_.cycle_repeat.remove(control);
@@ -1382,11 +1729,13 @@ pub fn target_binding_edit(
     if let Some(value) = value {
         entry.cycles.remove(control);
         entry.cycle_repeat.remove(control);
+        entry.macros.remove(control);
         entry.bindings.insert(control.into(), value.into());
     } else {
         entry.bindings.remove(control);
         entry.cycles.remove(control);
         entry.cycle_repeat.remove(control);
+        entry.macros.remove(control);
     }
     next.validate()?;
     Ok(next)
@@ -1439,9 +1788,11 @@ pub fn target_binding_repeat_edit(
         entry.bindings.remove(control);
         entry.cycles.remove(control);
         entry.cycle_repeat.remove(control);
+        entry.macros.remove(control);
     } else {
         entry.cycles.remove(control);
         entry.cycle_repeat.remove(control);
+        entry.macros.remove(control);
         entry.bindings.insert(control.into(), binding.into());
     }
     if let Some(policy) = repeat {
@@ -1600,11 +1951,13 @@ pub fn target_cycle_edit(
             _ => None,
         });
     let message = if args == ["inherit"] || args == ["clear"] {
+        entry.macros.remove(control);
         entry.cycles.remove(control);
         entry.disabled_cycles.remove(control);
         entry.cycle_repeat.remove(control);
         format!("inherited profile cycle for {control}")
     } else if args == ["disable"] {
+        entry.macros.remove(control);
         entry.cycles.remove(control);
         entry.disabled_cycles.insert(control.into());
         entry.cycle_repeat.remove(control);
@@ -1614,6 +1967,7 @@ pub fn target_cycle_edit(
             return Err("inherit the Hold-to-Repeat override before configuring a cycle".into());
         }
         entry.bindings.remove(control);
+        entry.macros.remove(control);
         entry.disabled_cycles.remove(control);
         if let ["remove", _] = args {
             let actions = entry
@@ -1701,6 +2055,7 @@ pub fn profile_cycle_edit(
             _ => None,
         });
     let message = if args == ["clear"] {
+        group.macros.remove(control);
         group.cycles.remove(control);
         group.cycle_repeat.remove(control);
         format!("cleared profile cycle for {control}")
@@ -1708,6 +2063,7 @@ pub fn profile_cycle_edit(
         && let Some(actions) = group.cycles.get(control)
         && actions.len() == 2
     {
+        group.macros.remove(control);
         let index: usize = index.parse()?;
         let keep = actions
             .get(if index == 1 {
@@ -1742,6 +2098,7 @@ pub fn profile_cycle_edit(
         }
         format!("removed cycle action; {control} is now bound to {keep}")
     } else {
+        group.macros.remove(control);
         cycle_operation(&mut group.cycles, control, args, seed)?
     };
     next.validate()?;
@@ -1975,6 +2332,15 @@ pub fn command_at(
             next.save(path)?;
             Ok((format!("saved device-profile binding {key} {profile} {control} {value}"), Some(next)))
         }
+        ["profile-macro", key, profile, control, operation @ ..] => {
+            let (next, message) = target_macro_edit(cfg, "profile", key, profile, "", control, operation)?;
+            if operation == ["list"] {
+                Ok((message, None))
+            } else {
+                next.save(path)?;
+                Ok((message, Some(next)))
+            }
+        }
         ["profile-bind", key, profile, control, value, "repeat", "keep"] => {
             let next = target_profile_binding_repeat_edit(cfg, key, profile, control, Some(value), None)?;
             next.save(path)?;
@@ -2110,6 +2476,15 @@ pub fn command_at(
             next.save(path)?;
             Ok((format!("saved shared binding {profile}/{group} {control} {value}"), Some(next)))
         }
+        ["shared-macro", profile, group, control, operation @ ..] => {
+            let (next, message) = target_macro_edit(cfg, "shared", "", profile, group, control, operation)?;
+            if operation == ["list"] {
+                Ok((message, None))
+            } else {
+                next.save(path)?;
+                Ok((message, Some(next)))
+            }
+        }
         ["shared-bind", profile, group, control, value, "repeat", "inherit"] => {
             let next = target_shared_binding_repeat_edit(cfg, profile, group, control, Some(value), Some(None))?;
             next.save(path)?;
@@ -2141,6 +2516,15 @@ pub fn command_at(
             let next = target_binding_edit(cfg, key, control, Some(value))?;
             next.save(path)?;
             Ok((format!("saved device binding {key} {control} {value}"), Some(next)))
+        }
+        ["macro", key, control, operation @ ..] => {
+            let (next, message) = target_macro_edit(cfg, "device", key, "", "", control, operation)?;
+            if operation == ["list"] {
+                Ok((message, None))
+            } else {
+                next.save(path)?;
+                Ok((message, Some(next)))
+            }
         }
         ["cycle", key, control, "list"] => {
             let entry = cfg.devices.iter().flatten().find(|d| d.id == *key).ok_or("device is not saved")?;

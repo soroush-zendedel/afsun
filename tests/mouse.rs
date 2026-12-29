@@ -322,6 +322,7 @@ fn wizard_and_cli_mouse_click_names_resolve_to_the_same_action() {
         bindings: BTreeMap::new(),
         repeat: BTreeMap::new(),
         cycles: BTreeMap::new(),
+        macros: BTreeMap::new(),
         disabled_cycles: Default::default(),
         cycle_repeat: Default::default(),
         reversal_ms: None,
