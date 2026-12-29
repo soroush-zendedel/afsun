@@ -2222,3 +2222,71 @@ had no baseline. A release test with one synthetic USB device, real Unix
 socket, inventory revalidation and mock output measured 167.7/183.3
 microseconds median/p95 over 30 taps. It excludes actual uinput, BlueZ
 and desktop delivery. Live idle cost and physical timings remain unmeasured.
+
+## Streaming keyboard client (Stage 19)
+
+The standalone standard-library adapter converts text into authorized Afsun
+keyboard actions. Afsun owns input execution and physical lifecycle. A text
+producer owns content generation. Each component remains independently
+replaceable. No model integration or runtime is included.
+
+Select a verified ID with `afsun discover`, enable external permission through
+the established workflow, and run in a disposable desktop with an empty editor.
+Approve the printed code in a separate trusted CLI or the TUI. Diagnostics are
+on stderr. The client never enables permissions or accesses administrative IPC.
+
+```sh
+printf 'Hello from Afsun!' | python3 examples/keyboard_stream.py DEVICE_ID
+python3 examples/demo_text_producer.py | python3 examples/keyboard_stream.py DEVICE_ID
+python3 examples/keyboard_stream.py DEVICE_ID --chars-per-second 5 --start-delay 10 < message.txt
+printf 'Hello\n' | python3 examples/keyboard_stream.py DEVICE_ID --allow-newline
+printf 'Ctrl+C' | python3 examples/keyboard_stream.py DEVICE_ID --dry-run
+```
+
+The default speed is 10 characters/s and focus delay is eight seconds after
+approval. Maximum configurable speed is 20 characters/s. Each character uses
+one tap or Shift shortcut operation. Protocol operations are separately paced
+at no more than 20/s, below the daemon's 32/s bound. Every request waits for its
+reply. Monotonic pacing applies backpressure with no catch-up burst.
+
+All printable ASCII maps explicitly to US-QWERTY. Letters, digits, spaces and
+punctuation are supported, including shifted symbols. Newline (LF) and tab are
+rejected unless `--allow-newline` or `--allow-tab` is selected. No Enter is added
+at EOF. Other control characters, invalid UTF-8 and Unicode fail with an error.
+Persian and other Unicode input remain future work. Literal `Ctrl+C` is text.
+Actual output depends on focus, layout, Caps Lock and physical modifiers.
+Do not use terminals, authentication prompts or sensitive applications.
+
+Input reads are capped at 256 bytes with incremental UTF-8 decoding. One
+bounded chunk is converted in order, without reading ahead during pacing.
+Unsent input is discarded on any error. The socket is monitored while waiting
+for stdin, focus or pacing. Revocation exits nonzero, closes stdin and the
+session, and never reconnects or replays text. SIGINT and SIGTERM attempt
+release_all and close. Afsun remains responsible for authoritative cleanup.
+Closing the pipe may notify a producer of its stopped consumer. It does not
+terminate an independent model's inference. Dry-run prints action JSON to
+stdout without connecting, delay or output events. Live mode logs no text.
+
+For physical validation, first run the uneven demo into an empty editor and
+confirm output begins while the producer still runs and chunk boundaries do
+not affect ordering. Next use a long producer, disconnect the authorization
+device during streaming and during the focus delay, and confirm a nonzero
+exit, no further input, no stuck keys and zero sessions. Reconnect and verify
+nothing resumes. Start a new operation and manually authorize it. Test Ctrl+C,
+SIGTERM, empty input, rejected newline and normal EOF separately. Stage 19
+physical results have not been collected.
+
+Development measurements on the x86_64 host used simulated endpoints only.
+The streaming script is 7,941 bytes with no added dependencies. An idle
+Python dry-run process used 13,876 KiB RSS and zero CPU ticks over two seconds
+at 100 Hz. Its first action after a pipe write took 1.49 ms; processing a
+10,000-character burst to a discarded dry-run output measured 112,613
+characters/s. These dry-run values exclude API authorization and pacing.
+With a fake Unix endpoint, zero focus delay and speed 20, first character
+latency including Python startup and simulated grant was 135 ms. Thirty
+characters from a 256-byte burst sustained 19.77 characters/s. Revocation
+after the thirtieth action caused nonzero exit in 18.6 ms with exactly thirty
+emitted actions and no reconnect. This single sample includes process-wait
+measurement overhead and does not measure physical disconnect detection.
+Input buffering is bounded by the 256-byte read and decoder state described
+in decision 0021. Live hardware throughput remains unmeasured.

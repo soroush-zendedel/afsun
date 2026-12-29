@@ -195,3 +195,32 @@ decisions could cover normalized relative movement, buttons, wheels,
 stylus/tablet output, simultaneous independent sessions and RaviOS grant
 management. Each needs its own validation, lifecycle and ownership rules.
 No such permissions are negotiated in v1.
+
+## Owner-reported Stage 18 physical validation
+
+The owner reports that the Python client requested authorization, the user
+approved it, and the dedicated keyboard typed `abC` with working Shift
+handling. Normal session closure succeeded. Bluetooth remote disconnection
+revoked authorization, destroyed the associated virtual keyboard and returned
+the session count to zero. Reconnection was tested successfully. The ordinary
+keyboard and mouse continued operating, with no stuck keys or observed
+problems. These are owner observations, separate from automated fixture
+results. No physical latency measurements or additional hardware coverage
+were reported.
+
+## Stage 19 streaming consumer
+
+`examples/keyboard_stream.py` is an independently replaceable text adapter.
+It uses the existing JSON socket protocol and requires manual approval. Its
+standard-library transport follows the reference example with bounded reads,
+reply validation and socket readiness monitoring during all waits. This
+additional monitoring is necessary for revocation while stdin is idle or a
+focus delay is active. The original demonstration remains unchanged. No Rust
+runtime changes or API defects were needed. Each ASCII character is one
+validated tap or Shift shortcut, with no pending daemon sequence. The adapter
+keeps at most 256 input bytes plus incremental decoder state (at most three
+incomplete UTF-8 bytes), one decoded chunk, one API request and a bounded
+2048-byte reply. OS pipe and socket buffers are additional bounded transport
+storage. Already emitted text cannot be recalled after an error.
+External language models may later pipe UTF-8 into the same client. Generation,
+tokens, provider APIs and decisions remain outside Afsun and this adapter.

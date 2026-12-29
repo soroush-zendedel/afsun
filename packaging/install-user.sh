@@ -29,7 +29,7 @@ install -Dm644 "$bundle_dir/README.md" "$prefix/share/doc/afsun/README.md"
 install -Dm644 "$bundle_dir/usage.md" "$prefix/share/doc/afsun/usage.md"
 install -Dm644 "$bundle_dir/LICENSE" "$prefix/share/doc/afsun/LICENSE"
 install -Dm644 "$bundle_dir/THIRD_PARTY_NOTICES.md" "$prefix/share/doc/afsun/THIRD_PARTY_NOTICES.md"
-for file in architecture/0021-hardware-bound-external-input.md examples/external_keyboard.py; do
+for file in architecture/0021-hardware-bound-external-input.md examples/external_keyboard.py examples/keyboard_stream.py examples/demo_text_producer.py; do
     if [ -f "$bundle_dir/docs/$file" ]; then
         install -Dm644 "$bundle_dir/docs/$file" "$prefix/share/doc/afsun/$file"
     fi
