@@ -61,15 +61,18 @@ never reach the engine. Invalid ID 6 lengths fail the session. Mouse and
 stylus evdev siblings stay available. The passive diagnostic still works
 when the remote is unmanaged. Its optional grab uses the same checks.
 
-The daemon timestamps dial actions with elapsed monotonic host time at
-dispatch. Each Fleet engine applies its existing filter exactly once.
+Direct-read transports timestamp dial actions with elapsed monotonic host time
+at dispatch. Bluetooth Vendor Mode attaches a monotonic host timestamp to each
+dial report when the GATT notification is received and preserves it through
+the session queue. This avoids compressing report intervals when the daemon
+drains a batch; it is still a host receipt timestamp, not a radio or encoder
+timestamp. Each Fleet engine applies its existing filter exactly once.
 Without confirmations a reversal strictly inside the window measured
 from the last accepted step is dropped. Same-direction steps are accepted.
 The exact boundary passes. With confirmations the existing consecutive
 opposite-step logic applies. The default is 10 ms, with the same profile
-settings and optional device reversal_ms override as USB. Rapid reads of
-batched reports can suppress intentional reversals. No transport-specific
-time correction or second filter is applied.
+settings and optional device reversal_ms override as USB. No transport gets a
+second filter or direction inference.
 
 EIO or ENODEV with confirmed disappearance of the original sysfs raw node
 is reported as a Bluetooth disconnect. Preserve the underlying error if

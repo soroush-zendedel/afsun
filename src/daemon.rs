@@ -465,10 +465,25 @@ impl Session {
         simulate: bool,
         key: &str,
     ) -> Result<Vec<Event>> {
+        Self::press_at(
+            engine,
+            commands,
+            since.elapsed().as_micros().min(u128::from(u64::MAX)) as u64,
+            simulate,
+            key,
+        )
+    }
+
+    fn press_at(
+        engine: &mut Engine,
+        commands: &mut crate::activity::Commands,
+        now_us: u64,
+        simulate: bool,
+        key: &str,
+    ) -> Result<Vec<Event>> {
         let p = &engine.cfg.profiles[engine.indices().0];
         let context = format!("{}/{}/{}", p.name, p.group, p.mode);
-        let Some((binding, events)) = engine.activate(key, since.elapsed().as_micros() as u64)?
-        else {
+        let Some((binding, events)) = engine.activate(key, now_us)? else {
             return Ok(vec![]);
         };
         let status = commands.dispatch(&binding, simulate);
@@ -1510,6 +1525,18 @@ impl Session {
     ) -> Result<Vec<Event>> {
         let mut events = vec![];
         for input in inputs {
+            if let Input::TurnAt(Control::Dial, direction, received_at) = input {
+                if direction == 0 {
+                    continue;
+                }
+                let key = if direction > 0 { "+" } else { "-" };
+                let now_us = received_at
+                    .saturating_duration_since(since)
+                    .as_micros()
+                    .min(u128::from(u64::MAX)) as u64;
+                events.extend(Self::press_at(engine, commands, now_us, simulate, key)?);
+                continue;
+            }
             if let Input::PointerFrame(frame) = input {
                 let now_us = since.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
                 let (actions, batch) = engine.pointer_frame_at(frame, now_us)?;
@@ -2406,6 +2433,39 @@ mod tests {
             wizard_capture: None,
             wizard_serial: 0,
         }
+    }
+
+    #[test]
+    fn batched_bluetooth_dial_reports_use_acquisition_time_for_reversal_filter() {
+        let since = Instant::now();
+        let mut cfg = Config::initial().unwrap();
+        cfg.profiles[0].dial_reversal_ms = 200;
+        let mut collapsed = Engine::new(cfg.clone());
+        collapsed.select("dial", "scroll").unwrap();
+        let mut collapsed_events = Vec::new();
+        for direction in [1, -1, -1, -1, -1] {
+            collapsed_events.extend(
+                collapsed
+                    .press(if direction > 0 { "+" } else { "-" }, 0)
+                    .unwrap(),
+            );
+        }
+        assert_eq!(collapsed_events, [Event::Scroll(0, -1)]);
+
+        let mut engine = Engine::new(cfg);
+        engine.select("dial", "scroll").unwrap();
+        let mut commands = crate::activity::Commands::new(false).unwrap();
+        let inputs = [
+            Input::TurnAt(Control::Dial, 1, since),
+            Input::TurnAt(Control::Dial, -1, since + Duration::from_millis(10)),
+            Input::TurnAt(Control::Dial, -1, since + Duration::from_millis(90)),
+            Input::TurnAt(Control::Dial, -1, since + Duration::from_millis(199)),
+            Input::TurnAt(Control::Dial, -1, since + Duration::from_millis(200)),
+        ];
+        let events =
+            Session::map_inputs(&mut engine, &mut commands, since, true, inputs.into()).unwrap();
+        assert_eq!(events, [Event::Scroll(0, -1), Event::Scroll(0, 1)]);
+        assert!(engine.advance_time(u64::MAX).unwrap().is_empty());
     }
 
     #[test]

@@ -1246,7 +1246,7 @@ fn bluetooth_capture(
                 Ok(BleMessage::Ready(name)) => {
                     ready.insert(name);
                 }
-                Ok(BleMessage::Report(name, bytes)) => {
+                Ok(BleMessage::Report(name, bytes, _received_at)) => {
                     heartbeat_seen |= bytes.len() == 10
                         && bytes.first() == Some(&0x02)
                         && bytes.get(1) == Some(&0xf2);
@@ -1303,7 +1303,7 @@ fn bluetooth_capture(
         while activated && !stopping() && Instant::now() < deadline {
             match rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(BleMessage::Ready(_)) => {}
-                Ok(BleMessage::Report(name, bytes)) => {
+                Ok(BleMessage::Report(name, bytes, _received_at)) => {
                     output_frame(name, &mut decoder, &bytes, started)?
                 }
                 Ok(BleMessage::Failed(error)) => return Err(error),
@@ -1368,8 +1368,18 @@ fn bluetooth_capture(
 
 enum BleMessage {
     Ready(&'static str),
-    Report(&'static str, Vec<u8>),
+    Report(&'static str, Vec<u8>, Instant),
     Failed(io::Error),
+}
+
+fn timestamp_dial_turns(events: Vec<Input>, received_at: Instant) -> Vec<Input> {
+    events
+        .into_iter()
+        .map(|event| match event {
+            Input::Turn(control, direction) => Input::TurnAt(control, direction, received_at),
+            other => other,
+        })
+        .collect()
 }
 
 fn notification_worker(
@@ -1404,7 +1414,8 @@ fn notification_worker(
                 .and_then(|value| value.try_clone().ok())
                 .and_then(|value| value.try_into().ok())
                 .ok_or_else(|| io::Error::other(format!("{name} Value is not a byte array")))?;
-            match tx.try_send(BleMessage::Report(name, bytes)) {
+            let received_at = Instant::now();
+            match tx.try_send(BleMessage::Report(name, bytes, received_at)) {
                 Ok(()) => {}
                 Err(mpsc::TrySendError::Full(_)) => {
                     return Err(io::Error::other(
@@ -1604,7 +1615,7 @@ fn bluetooth_vendor_worker(
                 Ok(BleMessage::Ready(name)) => {
                     subscribed.insert(name);
                 }
-                Ok(BleMessage::Report(name, bytes)) => {
+                Ok(BleMessage::Report(name, bytes, received_at)) => {
                     heartbeat_seen |= bytes.first() == Some(&0x02) && bytes.get(1) == Some(&0xf2);
                     if activated && name == "FFE0/0003 input" {
                         if bytes.first() != Some(&0x02)
@@ -1615,6 +1626,7 @@ fn bluetooth_vendor_worker(
                         let events =
                             decode_transport_report(&mut decoder, &bytes, 10, "Bluetooth")?;
                         if !events.is_empty() {
+                            let events = timestamp_dial_turns(events, received_at);
                             tx.send(Ok(events)).map_err(|_| {
                                 io::Error::new(
                                     io::ErrorKind::BrokenPipe,
@@ -1866,6 +1878,25 @@ mod tests {
             vec![Input::Turn(Control::Dial, -1)]
         );
         assert!(decoder.decode(&frame(0, 0, 0)).unwrap().events.is_empty());
+    }
+
+    #[test]
+    fn bluetooth_vendor_dial_reports_keep_notification_receipt_time() {
+        let received_at = Instant::now();
+        let events = timestamp_dial_turns(
+            vec![
+                Input::Press(Control::Button(1)),
+                Input::Turn(Control::Dial, -1),
+            ],
+            received_at,
+        );
+        assert_eq!(
+            events,
+            [
+                Input::Press(Control::Button(1)),
+                Input::TurnAt(Control::Dial, -1, received_at)
+            ]
+        );
     }
 
     #[test]
