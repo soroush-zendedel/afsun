@@ -7,6 +7,7 @@ mod check;
 mod cli;
 mod control_test;
 mod daemon;
+mod notifications;
 mod permissions;
 mod status;
 mod tui;

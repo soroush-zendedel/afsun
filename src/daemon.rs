@@ -370,6 +370,7 @@ struct Session {
     persisted: Config,
     fleet: Fleet<Managed>,
     commands: crate::activity::Commands,
+    notifications: crate::notifications::Notifier,
     engine: Engine,
     decoder: Decoder,
     output: Option<Output>,
@@ -394,6 +395,41 @@ impl WizardCapture {
     }
 }
 impl Session {
+    fn notify_selection_changes(
+        &self,
+        id: &str,
+        before: (&str, &str, &str),
+        after: (&str, &str, &str),
+    ) {
+        let Some(saved) = self
+            .persisted
+            .devices
+            .as_ref()
+            .and_then(|devices| devices.iter().find(|device| device.id == id))
+        else {
+            return;
+        };
+        for notice in crate::notifications::selection_notices(
+            &saved.name,
+            before,
+            after,
+            &self.engine.cfg.notifications,
+        ) {
+            self.notifications
+                .event(&notice.key, &notice.title, &notice.body, true);
+        }
+    }
+
+    fn selection(engine: &Engine) -> (String, String, String) {
+        let (profile, group, mode) = engine.indices();
+        let current = &engine.cfg.profiles[profile];
+        (
+            current.name.clone(),
+            current.groups[group].name.clone(),
+            current.modes[mode].name.clone(),
+        )
+    }
+
     fn persist_active_profile(&mut self, id: &str, profile: &str, path: &Path) -> Result<()> {
         if Config::load(path)? != self.persisted {
             return Err(
@@ -836,6 +872,40 @@ impl Session {
                     }
                 ));
             }
+            ["notifications", "status"] => return Ok(self.notifications.status().into()),
+            ["notifications", "test"] => {
+                self.notifications.test();
+                return Ok(format!(
+                    "test notification queued (delivery is best-effort); normal notifications: {}",
+                    self.notifications.status()
+                ));
+            }
+            ["notifications", "set", key, value] => {
+                let enabled = match *value {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err("notification value must be on or off".into()),
+                };
+                match *key {
+                    "enabled" => cfg.notifications.enabled = enabled,
+                    "profile" => cfg.notifications.profile_changes = enabled,
+                    "group" => cfg.notifications.group_changes = enabled,
+                    "dial" => cfg.notifications.dial_mode_changes = enabled,
+                    "connection" => cfg.notifications.connection_changes = enabled,
+                    "command-failures" => cfg.notifications.command_failures = enabled,
+                    "macro-events" => cfg.notifications.macro_events = enabled,
+                    "command-successes" => cfg.notifications.command_successes = enabled,
+                    _ => return Err("unknown notification setting".into()),
+                }
+                save = true;
+            }
+            ["notifications", "duration", value] => {
+                cfg.notifications.duration_ms = value
+                    .parse()
+                    .map_err(|_| "duration must be 250..10000 ms")?;
+                cfg.validate()?;
+                save = true;
+            }
             ["wizard", "list"] => return Ok(self.wizard_devices(&cfg)),
             ["wizard", "runtime", id] => return Ok(self.wizard_runtime(id, &cfg)),
             ["wizard", "capture", id] => return self.start_wizard_capture(id),
@@ -858,6 +928,13 @@ impl Session {
                 return self.wizard_binding(id, control, Some(profile), &cfg);
             }
             ["devices", args @ ..] => {
+                let selected_id = args.get(1).copied();
+                let previous_runtime = selected_id.and_then(|id| {
+                    self.fleet
+                        .active
+                        .get(id)
+                        .map(|slot| Self::selection(&slot.engine))
+                });
                 if matches!(
                     args,
                     [
@@ -931,6 +1008,16 @@ impl Session {
                         self.emit(events)?;
                     }
                     if let Some(id) = target {
+                        if let (Some(before), Some(active)) =
+                            (previous_runtime.as_ref(), self.fleet.active.get(id))
+                        {
+                            let after = Self::selection(&active.engine);
+                            self.notify_selection_changes(
+                                id,
+                                (&before.0, &before.1, &before.2),
+                                (&after.0, &after.1, &after.2),
+                            );
+                        }
                         return Ok(format!("{text}\n{}", self.fleet.status(Some(id))));
                     }
                 } else {
@@ -1303,8 +1390,19 @@ impl Session {
                         format!("managed live sessions use afsun devices {kind} ID VALUE").into(),
                     );
                 }
+                let before = Self::selection(&self.engine);
                 let events = self.engine.select(kind, target)?;
                 self.emit(events)?;
+                let after = Self::selection(&self.engine);
+                for notice in crate::notifications::selection_notices(
+                    "Afsun",
+                    (&before.0, &before.1, &before.2),
+                    (&after.0, &after.1, &after.2),
+                    &self.engine.cfg.notifications,
+                ) {
+                    self.notifications
+                        .event(&notice.key, &notice.title, &notice.body, true);
+                }
                 return Ok(self.engine.status());
             }
             _ => return Err("unknown request or invalid arguments (see afsun --help)".into()),
@@ -1332,17 +1430,64 @@ impl Session {
             }
         }
         self.persisted = cfg.clone();
+        self.notifications.update(cfg.notifications.clone());
         self.engine = Engine::new(cfg);
         Ok(())
     }
     fn dispatch(&mut self, inputs: Vec<Input>) -> Result<Vec<Event>> {
-        Self::map_inputs(
+        let before = Self::selection(&self.engine);
+        let failures_before = self.commands.failure_count();
+        let launches_before = self.commands.launch_count();
+        let events = Self::map_inputs(
             &mut self.engine,
             &mut self.commands,
             self.since,
             self.output.is_none(),
             inputs,
-        )
+        )?;
+        let after = Self::selection(&self.engine);
+        for (changed, enabled, key, body) in [
+            (
+                before.0 != after.0,
+                self.engine.cfg.notifications.profile_changes,
+                "profile",
+                format!("Profile: {}", after.0),
+            ),
+            (
+                before.1 != after.1,
+                self.engine.cfg.notifications.group_changes,
+                "group",
+                format!("Group: {}", after.1),
+            ),
+            (
+                before.2 != after.2,
+                self.engine.cfg.notifications.dial_mode_changes,
+                "dial",
+                format!("Dial mode: {}", after.2),
+            ),
+        ] {
+            if changed {
+                self.notifications
+                    .event(&format!("legacy:{key}"), "Afsun", &body, enabled);
+            }
+        }
+        if self.commands.failure_count() > failures_before
+            && self.engine.cfg.notifications.command_failures
+        {
+            self.notifications.event(
+                "command-failure",
+                "Afsun",
+                "A named command could not be launched",
+                true,
+            );
+        }
+        if self.commands.launch_count() > launches_before
+            && self.engine.cfg.notifications.command_successes
+        {
+            self.notifications
+                .event("command-launched", "Afsun", "Named command launched", true);
+        }
+        Ok(events)
     }
     fn map_inputs(
         engine: &mut Engine,
@@ -1429,11 +1574,55 @@ impl Session {
                 let releases = match inventory::scan() {
                     Ok(snapshot) => {
                         self.detail = "live".into();
-                        self.fleet.reconcile_selected(
+                        let previously_active = self
+                            .fleet
+                            .active
+                            .keys()
+                            .cloned()
+                            .collect::<std::collections::BTreeSet<_>>();
+                        let releases = self.fleet.reconcile_selected(
                             &self.engine.cfg,
                             &snapshot,
                             Managed::open_selected,
-                        )
+                        );
+                        if self.engine.cfg.notifications.connection_changes {
+                            let now_active = self
+                                .fleet
+                                .active
+                                .keys()
+                                .cloned()
+                                .collect::<std::collections::BTreeSet<_>>();
+                            for (ids, body) in [
+                                (
+                                    now_active
+                                        .difference(&previously_active)
+                                        .collect::<Vec<_>>(),
+                                    "Device connected",
+                                ),
+                                (
+                                    previously_active
+                                        .difference(&now_active)
+                                        .collect::<Vec<_>>(),
+                                    "Device disconnected",
+                                ),
+                            ] {
+                                for id in ids {
+                                    if let Some(device) =
+                                        self.persisted.devices.as_ref().and_then(|devices| {
+                                            devices.iter().find(|device| device.id == **id)
+                                        })
+                                    {
+                                        self.notifications.event(
+                                            &format!("{id}:connection"),
+                                            &format!("Afsun — {}", device.name),
+                                            body,
+                                            true,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        releases
                     }
                     Err(e) => {
                         self.detail = format!("inventory unavailable: {e}");
@@ -1537,7 +1726,9 @@ impl Session {
                     Ok(batch) => {
                         let routed = self.capture_managed_inputs(id, batch);
                         let slot = self.fleet.active.get_mut(id).unwrap();
-                        let previous_profile = slot.engine.cfg.active_profile.clone();
+                        let before = Self::selection(&slot.engine);
+                        let failures_before = self.commands.failure_count();
+                        let launches_before = self.commands.launch_count();
                         let events = Self::map_inputs(
                             &mut slot.engine,
                             &mut self.commands,
@@ -1545,16 +1736,49 @@ impl Session {
                             false,
                             routed,
                         )?;
-                        let active_profile = self
-                            .fleet
-                            .active
-                            .get(id)
-                            .unwrap()
-                            .engine
-                            .cfg
-                            .active_profile
-                            .clone();
-                        if active_profile != previous_profile
+                        let after = &self.fleet.active.get(id).unwrap().engine;
+                        let after = Self::selection(after);
+                        self.notify_selection_changes(
+                            id,
+                            (&before.0, &before.1, &before.2),
+                            (&after.0, &after.1, &after.2),
+                        );
+                        if self.commands.failure_count() > failures_before
+                            && self.engine.cfg.notifications.command_failures
+                        {
+                            let name = self
+                                .persisted
+                                .devices
+                                .as_ref()
+                                .and_then(|devices| devices.iter().find(|device| device.id == *id))
+                                .map(|device| device.name.as_str())
+                                .unwrap_or("Input device");
+                            self.notifications.event(
+                                &format!("{id}:command-failure"),
+                                &format!("Afsun — {name}"),
+                                "A named command could not be launched",
+                                true,
+                            );
+                        }
+                        if self.commands.launch_count() > launches_before
+                            && self.engine.cfg.notifications.command_successes
+                        {
+                            let name = self
+                                .persisted
+                                .devices
+                                .as_ref()
+                                .and_then(|devices| devices.iter().find(|device| device.id == *id))
+                                .map(|device| device.name.as_str())
+                                .unwrap_or("Input device");
+                            self.notifications.event(
+                                &format!("{id}:command-success"),
+                                &format!("Afsun — {name}"),
+                                "Named command launched",
+                                true,
+                            );
+                        }
+                        let active_profile = after.0;
+                        if active_profile != before.0
                             && let Err(error) =
                                 self.persist_active_profile(id, &active_profile, path)
                         {
@@ -1604,8 +1828,79 @@ impl Session {
                 break;
             }
             let now_us = self.since.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
-            let mut repeated = self.engine.advance_time(now_us)?;
-            repeated.extend(self.fleet.advance_time(now_us)?);
+            let mut repeated = match self.engine.advance_time(now_us) {
+                Ok(events) => events,
+                Err(error) => {
+                    if self.engine.macro_running() && self.engine.cfg.notifications.macro_events {
+                        self.notifications
+                            .event("legacy:macro", "Afsun", "Macro failed", true);
+                    }
+                    return Err(error);
+                }
+            };
+            if self.engine.take_macro_completions() > 0
+                && self.engine.cfg.notifications.macro_events
+            {
+                self.notifications
+                    .event("legacy:macro", "Afsun", "Macro completed", true);
+            }
+            let fleet_events = match self.fleet.advance_time(now_us) {
+                Ok(events) => events,
+                Err(error) => {
+                    if self.engine.cfg.notifications.macro_events {
+                        for (id, active) in &self.fleet.active {
+                            if active.engine.macro_running() {
+                                let name = self
+                                    .persisted
+                                    .devices
+                                    .as_ref()
+                                    .and_then(|devices| {
+                                        devices.iter().find(|device| device.id == *id)
+                                    })
+                                    .map(|device| device.name.as_str())
+                                    .unwrap_or("Input device");
+                                self.notifications.event(
+                                    &format!("{id}:macro"),
+                                    &format!("Afsun — {name}"),
+                                    "Macro failed",
+                                    true,
+                                );
+                            }
+                        }
+                    }
+                    return Err(error);
+                }
+            };
+            repeated.extend(fleet_events);
+            let macro_events = self
+                .fleet
+                .active
+                .iter_mut()
+                .filter_map(|(id, active)| {
+                    (active.engine.take_macro_completions() > 0).then(|| {
+                        (
+                            id.clone(),
+                            active.engine.cfg.notifications.macro_events,
+                            self.persisted
+                                .devices
+                                .as_ref()
+                                .and_then(|devices| devices.iter().find(|device| device.id == *id))
+                                .map(|device| device.name.clone())
+                                .unwrap_or_else(|| "Input device".into()),
+                        )
+                    })
+                })
+                .collect::<Vec<_>>();
+            for (id, enabled, name) in macro_events {
+                if enabled {
+                    self.notifications.event(
+                        &format!("{id}:macro"),
+                        &format!("Afsun — {name}"),
+                        "Macro completed",
+                        true,
+                    );
+                }
+            }
             if !repeated.is_empty() {
                 self.emit(repeated)?;
             }
@@ -1782,6 +2077,7 @@ pub fn run(path: &Path, simulate: bool, allow_bash: bool) -> Result<()> {
     let mut state = Session {
         fleet: Fleet::new(),
         commands,
+        notifications: crate::notifications::Notifier::new(cfg.notifications.clone()),
         persisted: cfg.clone(),
         engine: Engine::new(cfg),
         decoder: Decoder::default(),
@@ -2067,6 +2363,9 @@ mod tests {
         Session {
             fleet: Fleet::new(),
             commands: crate::activity::Commands::new(false).unwrap(),
+            notifications: crate::notifications::Notifier::new(
+                afsun::config::Notifications::default(),
+            ),
             persisted: cfg.clone(),
             engine: Engine::new(cfg),
             decoder: Decoder::default(),

@@ -5012,6 +5012,7 @@ fn settings() -> Result<()> {
         let options = vec![
             "Show configuration".into(),
             "Change activity log limit".into(),
+            "Notifications".into(),
             "Back".into(),
         ];
         let Some(index) = menu(
@@ -5040,7 +5041,132 @@ fn settings() -> Result<()> {
                     Err(error) => show("Settings unavailable", error.to_string()),
                 }
             }
+            2 => notifications_settings()?,
             _ => return Ok(()),
+        }
+    }
+}
+
+fn notifications_settings() -> Result<()> {
+    loop {
+        let path = cli::path()?;
+        let cfg = if path.exists() {
+            Config::load(&path)?
+        } else {
+            Config::initial()?
+        };
+        let n = &cfg.notifications;
+        let choices = vec![
+            format!(
+                "Notifications · {}",
+                if n.enabled { "Enabled" } else { "Disabled" }
+            ),
+            format!(
+                "Profile changes · {}",
+                if n.profile_changes { "On" } else { "Off" }
+            ),
+            format!(
+                "Group changes · {}",
+                if n.group_changes { "On" } else { "Off" }
+            ),
+            format!(
+                "Dial mode changes · {}",
+                if n.dial_mode_changes { "On" } else { "Off" }
+            ),
+            format!(
+                "Device connection · {}",
+                if n.connection_changes { "On" } else { "Off" }
+            ),
+            format!(
+                "Command failures · {}",
+                if n.command_failures { "On" } else { "Off" }
+            ),
+            format!(
+                "Macro events · {}",
+                if n.macro_events { "On" } else { "Off" }
+            ),
+            format!(
+                "Command success · {}",
+                if n.command_successes { "On" } else { "Off" }
+            ),
+            format!("Duration · {} ms", n.duration_ms),
+            format!(
+                "System service · {}",
+                crate::notifications::settings_status(n)
+                    .lines()
+                    .nth(1)
+                    .unwrap_or("Unavailable")
+            ),
+            "Send test notification".into(),
+            "Back".into(),
+        ];
+        let Some(index) = menu(
+            "Settings / Notifications",
+            "Optional visual feedback uses the current user's freedesktop notification service.",
+            &choices,
+        )?
+        else {
+            return Ok(());
+        };
+        let key = match index {
+            0 => Some("enabled"),
+            1 => Some("profile"),
+            2 => Some("group"),
+            3 => Some("dial"),
+            4 => Some("connection"),
+            5 => Some("command-failures"),
+            6 => Some("macro-events"),
+            7 => Some("command-successes"),
+            _ => None,
+        };
+        if let Some(key) = key {
+            let current = match key {
+                "enabled" => n.enabled,
+                "profile" => n.profile_changes,
+                "group" => n.group_changes,
+                "dial" => n.dial_mode_changes,
+                "connection" => n.connection_changes,
+                "command-failures" => n.command_failures,
+                "macro-events" => n.macro_events,
+                _ => n.command_successes,
+            };
+            match cli::notification_config_change(key, Some(!current), None) {
+                Ok(message) => show("Notifications", message),
+                Err(error) => show("Settings unavailable", error.to_string()),
+            }
+        } else if index == 8 {
+            if let Some(value) = line("Notification duration in milliseconds (250–10000): ")? {
+                match value.trim().parse::<u32>() {
+                    Ok(ms) => match cli::notification_config_change("duration", None, Some(ms)) {
+                        Ok(message) => show("Notifications", message),
+                        Err(error) => show("Invalid duration", error.to_string()),
+                    },
+                    Err(_) => show(
+                        "Invalid duration",
+                        "Enter a whole number from 250 to 10000.",
+                    ),
+                }
+            }
+        } else if index == 10 {
+            match daemon::lifecycle()? {
+                daemon::Lifecycle::Running => match daemon::client("notifications test") {
+                    Ok(message) => show("Test notification", message),
+                    Err(error) => show("Test unavailable", error.to_string()),
+                },
+                daemon::Lifecycle::Stopped => {
+                    crate::notifications::Notifier::new(cfg.notifications.clone()).test();
+                    show(
+                        "Test notification",
+                        "Test notification queued for the current user's system service.",
+                    );
+                }
+                _ => show(
+                    "Test unavailable",
+                    "Daemon lifecycle is changing; try again shortly.",
+                ),
+            }
+        } else if index == 11 {
+            return Ok(());
         }
     }
 }

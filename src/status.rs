@@ -131,6 +131,7 @@ struct StatusReport {
     activation_failed_devices: usize,
     warnings: Vec<String>,
     command_execution: Option<CommandExecutionStatus>,
+    notifications: Option<String>,
     global_settings: Option<LegacySettings>,
     devices: Vec<StatusDevice>,
 }
@@ -234,6 +235,14 @@ fn collect_status() -> afsun::Result<StatusReport> {
                 None
             }
         }
+    } else {
+        None
+    };
+    let notifications = if daemon_running {
+        daemon::client("show")
+            .ok()
+            .and_then(|text| Config::parse(&text).ok())
+            .map(|config| crate::notifications::settings_status(&config.notifications))
     } else {
         None
     };
@@ -364,6 +373,7 @@ fn collect_status() -> afsun::Result<StatusReport> {
             .count(),
         warnings,
         command_execution,
+        notifications,
         global_settings,
         devices,
     })
@@ -777,6 +787,9 @@ fn render(report: &StatusReport, width: usize, color: bool, verbose: bool) -> St
             }
         )
         .unwrap();
+    }
+    if verbose && let Some(notification_state) = &report.notifications {
+        writeln!(out, "{notification_state}").unwrap();
     }
     if report.managed_mode {
         if width < 82 {
@@ -1341,6 +1354,7 @@ mod tests {
             activation_failed_devices: 0,
             warnings: vec![],
             command_execution: None,
+            notifications: None,
             global_settings: None,
             devices: vec![
                 device(
@@ -1446,6 +1460,7 @@ mod tests {
             activation_failed_devices: 0,
             warnings: vec![],
             command_execution: None,
+            notifications: None,
             global_settings: None,
             devices,
         };
@@ -1474,6 +1489,7 @@ mod tests {
                 "Daemon process 4669 holds the lifecycle lock but does not answer IPC; do not remove the lock file.".into(),
             ],
             command_execution: None,
+            notifications: None,
             global_settings: None,
             devices: Vec::new(),
         };
@@ -1518,6 +1534,7 @@ mod tests {
             activation_failed_devices: 0,
             warnings: vec![],
             command_execution: None,
+            notifications: None,
             global_settings: None,
             devices,
         };
@@ -1804,6 +1821,7 @@ mod tests {
                 running_commands: 2,
                 simulated: false,
             }),
+            notifications: Some("Notifications: enabled and available".into()),
             global_settings: None,
             devices: vec![device(
                 "Mouse",
@@ -1823,6 +1841,10 @@ mod tests {
         assert_eq!(value["devices"][0]["state"], "disconnected");
         assert_eq!(value["command_execution"]["enabled_for_session"], true);
         assert_eq!(value["command_execution"]["running_commands"], 2);
+        assert_eq!(
+            value["notifications"],
+            "Notifications: enabled and available"
+        );
         assert!(!json.contains("\\u001b"));
     }
 }

@@ -360,6 +360,10 @@ object containing `enabled_for_session`, `running_commands`, and `simulated`.
 This reports authorization and direct children only, never command source or
 output.
 
+When a daemon is running, JSON also includes an optional `notifications`
+string with the daemon's user preference and session-service availability.
+It does not include notification payload history.
+
 Representative JSON (the identifier is illustrative):
 
 ```json
@@ -553,6 +557,48 @@ every saved named command for the whole daemon session, not only commands
 currently bound. Afsun refuses privileged/root command execution and never
 requests sudo to run a command. No hardware permissions are needed to create
 or inspect definitions.
+
+## Optional native notifications
+
+Afsun can ask the current user's existing org.freedesktop.Notifications
+service to display a short state update. Afsun does not provide a popup
+renderer or notification daemon. This feature is disabled by default,
+including for newly initialized and older configuration files.
+
+Enable it explicitly with **afsun notifications enable**. Inspect the current
+state with **afsun notifications status**, or queue a test with
+**afsun notifications test**. The TUI's **Settings / Notifications** screen
+provides matching controls for profile, group, dial mode, connection,
+command failure/success, and macro completion notices, plus duration,
+service status, and a test action.
+
+Defaults after enabling: profile, group, dial mode, and command failures on;
+connection, macro completion, and command-launch success off. The requested
+expiration defaults to 2000 ms. The external service may apply different
+appearance, replacement, or expiration behavior.
+
+The optional version 1 configuration table is:
+
+\`\`\`toml
+[notifications]
+enabled = true
+profile_changes = true
+group_changes = true
+dial_mode_changes = true
+connection_changes = false
+command_failures = true
+macro_events = false
+command_successes = false
+duration_ms = 2000
+\`\`\`
+
+The status command distinguishes user-disabled notifications from an enabled
+setting with an unavailable session bus/service. On a headless TTY or SSH
+session, this is normal. Input remapping remains independent. Delivery is
+best-effort, queued asynchronously with a bounded queue and bounded D-Bus
+calls. Afsun sends only friendly device labels and fixed state text, never
+IDs, typed text, macro/script contents, command output, secrets, or private
+paths.
 
 ## Recent button history
 

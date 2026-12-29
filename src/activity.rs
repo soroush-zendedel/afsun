@@ -405,6 +405,8 @@ pub struct Commands {
     pub enabled: bool,
     children: Vec<RunningChild>,
     last_launch: BTreeMap<String, Instant>,
+    failures: usize,
+    launches: usize,
 }
 struct RunningChild {
     name: String,
@@ -419,6 +421,8 @@ impl Commands {
             enabled,
             children: vec![],
             last_launch: BTreeMap::new(),
+            failures: 0,
+            launches: 0,
         })
     }
     pub fn reap(&mut self) {
@@ -507,6 +511,7 @@ impl Commands {
             name: name.into(),
             child,
         });
+        self.launches = self.launches.saturating_add(1);
         if self.last_launch.len() >= COMMAND_RATE_HISTORY_MAX
             && let Some(oldest) = self
                 .last_launch
@@ -544,15 +549,24 @@ impl Commands {
             };
         };
         if !self.enabled {
+            self.failures = self.failures.saturating_add(1);
             return "blocked";
         }
         match self.launch(name) {
             Ok(()) => "launched",
             Err(e) => {
+                self.failures = self.failures.saturating_add(1);
                 eprintln!("cannot launch {name}: {e}");
                 "failed"
             }
         }
+    }
+
+    pub fn failure_count(&self) -> usize {
+        self.failures
+    }
+    pub fn launch_count(&self) -> usize {
+        self.launches
     }
 }
 

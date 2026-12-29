@@ -49,6 +49,7 @@ const HELP: &str = r#"afsun • Linux input remapper
   command list|show NAME|set NAME 'SCRIPT'|create NAME KIND|edit NAME
   command rename OLD NEW|duplicate OLD NEW|delete NAME|references NAME|run NAME
                                   manage/test private named commands; KIND is bash|shell|python|program
+  notifications status|test|enable|disable|set EVENT on|off|duration MS
   --log [N]                        newest button actions first (default 33)
   log-limit N                      persist display count, 0 stops recording
   wheel hp|mosart [MILLISECONDS]   filter a mouse via uinput until Ctrl-C
@@ -411,6 +412,57 @@ fn command_reference_config(path: &Path) -> Result<Config> {
     }
 }
 
+pub(crate) fn notification_config_change(
+    key: &str,
+    value: Option<bool>,
+    duration: Option<u32>,
+) -> Result<String> {
+    let path = path()?;
+    let request = if key == "duration" {
+        format!(
+            "notifications duration {}",
+            duration.ok_or("missing duration")?
+        )
+    } else {
+        format!(
+            "notifications set {key} {}",
+            if value.unwrap_or(false) { "on" } else { "off" }
+        )
+    };
+    match daemon::lifecycle()? {
+        daemon::Lifecycle::Running => daemon::client(&request),
+        daemon::Lifecycle::Stopped => {
+            let mut cfg = if path.exists() {
+                Config::load(&path)?
+            } else {
+                Config::initial()?
+            };
+            if key == "duration" {
+                cfg.notifications.duration_ms = duration.ok_or("missing duration")?;
+            } else {
+                let enabled = value.ok_or("missing notification value")?;
+                match key {
+                    "enabled" => cfg.notifications.enabled = enabled,
+                    "profile" => cfg.notifications.profile_changes = enabled,
+                    "group" => cfg.notifications.group_changes = enabled,
+                    "dial" => cfg.notifications.dial_mode_changes = enabled,
+                    "connection" => cfg.notifications.connection_changes = enabled,
+                    "command-failures" => cfg.notifications.command_failures = enabled,
+                    "macro-events" => cfg.notifications.macro_events = enabled,
+                    "command-successes" => cfg.notifications.command_successes = enabled,
+                    _ => return Err("unknown notification setting".into()),
+                }
+            }
+            cfg.validate()?;
+            cfg.save(&path)?;
+            Ok("Notification preferences saved; they apply when the daemon starts.".into())
+        }
+        _ => {
+            Err("cannot change notification preferences while daemon lifecycle is changing".into())
+        }
+    }
+}
+
 pub fn run(args: &[String]) -> Result<()> {
     let parts: Vec<_> = args.iter().map(String::as_str).collect();
     match parts.as_slice() {
@@ -552,6 +604,35 @@ pub fn run(args: &[String]) -> Result<()> {
             Err(_) => println!("Command execution: unavailable (daemon stopped or IPC unavailable)"),
         },
         ["command", ..] => return Err("usage: afsun command list|show NAME|set NAME SCRIPT|create NAME KIND|edit NAME|rename OLD NEW|duplicate OLD NEW|delete NAME|references NAME|run NAME|status".into()),
+        ["notifications", "status"] => {
+            let config_path = path()?;
+            match daemon::lifecycle()? {
+                daemon::Lifecycle::Running => {
+                    let cfg = Config::parse(&daemon::client("show")?)?;
+                    println!("{}", crate::notifications::settings_status(&cfg.notifications));
+                }
+                daemon::Lifecycle::Stopped => {
+                    let cfg = if config_path.exists() { Config::load(&config_path)? } else { Config::initial()? };
+                    println!("{}", crate::notifications::settings_status(&cfg.notifications));
+                }
+                _ => return Err("notification status unavailable while daemon lifecycle is changing".into()),
+            }
+        }
+        ["notifications", "test"] => match daemon::lifecycle()? {
+            daemon::Lifecycle::Running => println!("{}", daemon::client("notifications test")?),
+            daemon::Lifecycle::Stopped => {
+                let config_path = path()?;
+                let cfg = if config_path.exists() { Config::load(&config_path)? } else { Config::initial()? };
+                crate::notifications::Notifier::new(cfg.notifications).test();
+                println!("test notification queued for the current user's system service");
+            }
+            _ => return Err("cannot test notifications while daemon lifecycle is changing".into()),
+        },
+        ["notifications", "enable"] => println!("{}", notification_config_change("enabled", Some(true), None)?),
+        ["notifications", "disable"] => println!("{}", notification_config_change("enabled", Some(false), None)?),
+        ["notifications", "set", key, value @ ("on" | "off")] => println!("{}", notification_config_change(key, Some(*value == "on"), None)?),
+        ["notifications", "duration", value] => println!("{}", notification_config_change("duration", None, Some(value.parse()?))?),
+        ["notifications", ..] => return Err("usage: afsun notifications status|test|enable|disable|set EVENT on|off|duration MS".into()),
         ["--log"] | ["--log", _] => {
             let count = if parts.len() == 2 {
                 parts[1].parse()?

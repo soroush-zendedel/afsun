@@ -277,6 +277,7 @@ pub struct Engine {
     native_repeat_suppressed: BTreeSet<String>,
     cycle_positions: BTreeMap<String, usize>,
     macros: BTreeMap<String, MacroState>,
+    macro_completions: u64,
     down: Vec<K>,
     dial: DialFilter,
 }
@@ -308,6 +309,7 @@ impl Engine {
             native_repeat_suppressed: BTreeSet::new(),
             cycle_positions: BTreeMap::new(),
             macros: BTreeMap::new(),
+            macro_completions: 0,
             down: vec![],
             dial: DialFilter::default(),
         }
@@ -468,6 +470,8 @@ impl Engine {
                         next_us,
                     },
                 );
+            } else {
+                self.macro_completions = self.macro_completions.saturating_add(1);
             }
             return Ok(Some((format!("macro:{key}"), events)));
         }
@@ -697,6 +701,7 @@ impl Engine {
                 }
             } else {
                 self.macros.remove(&source);
+                self.macro_completions = self.macro_completions.saturating_add(1);
             }
         }
         let sources: Vec<_> = self.repeaters.keys().cloned().collect();
@@ -771,6 +776,14 @@ impl Engine {
             }
         }
         Ok(out)
+    }
+
+    pub fn take_macro_completions(&mut self) -> u64 {
+        std::mem::take(&mut self.macro_completions)
+    }
+
+    pub fn macro_running(&self) -> bool {
+        !self.macros.is_empty()
     }
 
     pub fn next_repeat_us(&self) -> Option<u64> {

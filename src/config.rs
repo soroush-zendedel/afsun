@@ -25,8 +25,46 @@ pub struct Config {
     pub wheel_reversal_ms: u32,
     #[serde(default = "default_log_limit")]
     pub log_limit: usize,
+    #[serde(default, skip_serializing_if = "Notifications::is_default")]
+    pub notifications: Notifications,
     #[serde(skip)]
     pub wheel_reversal_is_default: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Notifications {
+    pub enabled: bool,
+    pub profile_changes: bool,
+    pub group_changes: bool,
+    pub dial_mode_changes: bool,
+    pub connection_changes: bool,
+    pub command_failures: bool,
+    pub macro_events: bool,
+    pub command_successes: bool,
+    pub duration_ms: u32,
+}
+
+impl Default for Notifications {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            profile_changes: true,
+            group_changes: true,
+            dial_mode_changes: true,
+            connection_changes: false,
+            command_failures: true,
+            macro_events: false,
+            command_successes: false,
+            duration_ms: 2000,
+        }
+    }
+}
+
+impl Notifications {
+    fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
 }
 pub fn default_log_limit() -> usize {
     33
@@ -292,6 +330,8 @@ struct ConfigInput {
     wheel_reversal_ms: Option<u32>,
     #[serde(default = "default_log_limit")]
     log_limit: usize,
+    #[serde(default)]
+    notifications: Notifications,
 }
 
 #[derive(Deserialize)]
@@ -345,6 +385,7 @@ impl<'de> Deserialize<'de> for Config {
             device_profile_reversal_ms: Default::default(),
             wheel_reversal_ms: input.wheel_reversal_ms.unwrap_or_else(window),
             log_limit: input.log_limit,
+            notifications: input.notifications,
             wheel_reversal_is_default: input.wheel_reversal_ms.is_none(),
         })
     }
@@ -461,6 +502,9 @@ impl Config {
         crate::devices::validate(self)?;
         if self.log_limit > 1000 {
             return Err("log_limit must be 0..1000".into());
+        }
+        if !(250..=10_000).contains(&self.notifications.duration_ms) {
+            return Err("notifications.duration_ms must be 250..10000".into());
         }
         if self.version != 1 {
             return Err("unsupported config version".into());

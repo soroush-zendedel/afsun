@@ -140,6 +140,14 @@ blocked unless the daemon was explicitly started with `afsun start
 daemon session. See the [command and script guide](docs/usage.md#commands-and-scripts)
 for shell, Python, executable, and binding examples.
 
+## Optional notifications
+
+When enabled, Afsun can send brief profile, group, dial-mode, connection,
+macro-completion, and command-launch feedback to the user's existing
+freedesktop notification service. Notifications are disabled by default and
+do not install or start a desktop service. See the
+[usage guide](docs/usage.md#optional-native-notifications).
+
 ## Draft alpha release notes
 
 The current release candidate notes are in
