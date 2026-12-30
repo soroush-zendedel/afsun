@@ -9,7 +9,7 @@ DEB_VERSION = $(subst -,~,$(VERSION))
 PACKAGE = afsun-v$(VERSION)-linux-$(ARCH)
 DEB_PACKAGE = afsun-v$(VERSION)-linux-$(DEB_ARCH).deb
 DEB_STAGE := $(CARGO_TARGET_DIR)/deb/afsun
-.PHONY: build release test check install uninstall package deb clean
+.PHONY: build release test check check-lean install uninstall package deb clean
 
 build:
 	$(CARGO) build --locked
@@ -21,6 +21,8 @@ test:
 check: test
 	$(CARGO) fmt --check
 	$(CARGO) clippy --locked --all-targets -- -D warnings
+check-lean:
+	CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 $(MAKE) check
 install: release
 	@if [ "$(shell id -u)" = "0" ]; then echo "make install is user-local; run it without sudo" >&2; exit 1; fi
 	python3 tools/generate-third-party-notices.py "$(CARGO_TARGET_DIR)/THIRD_PARTY_NOTICES.md"

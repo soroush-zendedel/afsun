@@ -326,9 +326,21 @@ Python 3 for the offline test suite. From a checkout run:
     cargo check --locked
     cargo test --locked
     make check
+    make check-lean
     cargo build --release --locked
     make package
     make deb
+
+`make check` remains the standard full validation command. `make check-lean`
+runs the same tests, formatting check, and strict Clippy check with Cargo
+incremental compilation and debug information disabled for development and test
+profiles. It can reduce `target/` disk usage on constrained development
+systems; it does not change release build settings.
+
+Owner-measured clean debug builds used 1.8 GiB with the default settings
+(test compilation 26.15 s, Clippy 16.69 s) and 436 MiB with `make check-lean`
+(test compilation 20.86 s, Clippy 10.76 s). These are clean-build
+measurements, not incremental-build benchmarks, and can vary by machine.
 
 The tests use synthetic sysfs, evdev, HID, and remapping input. They do not
 open connected devices or require elevated privileges. Package creation does
