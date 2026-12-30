@@ -62,10 +62,14 @@ jobs:
           PYTHONPATH: tests
         run: |
           for attempt in $(seq 1 5); do
-            python3 -B -m unittest test_keyboard_stream.StreamingTests.test_sigterm_cleanup_uses_protocol_barriers
+            python3 -B -m unittest \
+              test_keyboard_stream.StreamingTests.test_sigterm_cleanup_uses_protocol_barriers \
+              test_keyboard_stream.StreamingTests.test_sigterm_while_waiting_for_stdin_releases_session
           done
           for attempt in $(seq 1 5); do
-            nice -n 10 python3 -B -m unittest test_keyboard_stream.StreamingTests.test_sigterm_cleanup_uses_protocol_barriers
+            nice -n 10 python3 -B -m unittest \
+              test_keyboard_stream.StreamingTests.test_sigterm_cleanup_uses_protocol_barriers \
+              test_keyboard_stream.StreamingTests.test_sigterm_while_waiting_for_stdin_releases_session
           done
 
       - name: Run complete project check

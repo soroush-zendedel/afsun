@@ -177,7 +177,7 @@ class StreamingTests(unittest.TestCase):
         scenarios = [
             'open-reply', 'before-approval', 'approval-race', 'after-grant',
             'capabilities-reply', 'broken-capabilities',
-            'focus-delay', 'stdin-wait', 'active-stream', 'session-cleanup',
+            'focus-delay', 'active-stream', 'session-cleanup',
         ]
         for scenario in scenarios:
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as root:
@@ -314,6 +314,71 @@ class StreamingTests(unittest.TestCase):
                 else:
                     self.assertEqual(operations[-2:], ['release_all', 'close'],
                                      f'{scenario}: {operations!r}')
+
+    def test_sigterm_while_waiting_for_stdin_releases_session(self):
+        client, server = socket.socketpair()
+        read_fd, write_fd = os.pipe()
+        cancellation = k.Cancellation()
+        api = object.__new__(k.API)
+        api.sock = client
+        api.buffer = b''
+        api.reply_timeout = .5
+        api.cancellation = cancellation
+        api.session = 'session'
+        api.awaiting_grant = False
+        api.pending_reply = False
+        api.pending_operation = None
+        api.protocol_usable = True
+        api.revoked = False
+        api.next_operation = 0
+        operations = []
+        select_entered = threading.Event()
+        previous_handler = signal.getsignal(signal.SIGTERM)
+        original_select = k.select.select
+
+        def daemon():
+            with server, server.makefile('rb') as reader:
+                for expected in ('release_all', 'close'):
+                    request = json.loads(reader.readline())
+                    operations.append(request['op'])
+                    reply = {'v': 1, 'ok': True}
+                    if expected == 'close':
+                        reply['closed'] = True
+                    server.sendall(json.dumps(reply).encode() + b'\n')
+
+        def tracked_select(readers, *args):
+            if read_fd in readers and cancellation.read_fd in readers:
+                select_entered.set()
+            return original_select(readers, *args)
+
+        def send_signal():
+            if select_entered.wait(2):
+                os.kill(os.getpid(), signal.SIGTERM)
+
+        server_thread = threading.Thread(target=daemon)
+        signal_thread = threading.Thread(target=send_signal)
+        try:
+            server_thread.start()
+            signal.signal(signal.SIGTERM, cancellation.request)
+            signal_thread.start()
+            with patch.object(k.select, 'select', side_effect=tracked_select):
+                with self.assertRaises(k.Cancelled):
+                    api.wait(3600, read_fd)
+                api.close()
+            signal_thread.join(2)
+            server_thread.join(2)
+            self.assertFalse(signal_thread.is_alive())
+            self.assertFalse(server_thread.is_alive())
+            self.assertEqual(operations, ['release_all', 'close'])
+        finally:
+            signal_thread.join(2)
+            signal.signal(signal.SIGTERM, previous_handler)
+            client.close()
+            server.close()
+            server_thread.join(2)
+            cancellation.close()
+            os.close(read_fd)
+            os.close(write_fd)
 
     def test_prequeued_reply_is_resolved_before_session_cleanup(self):
         client, server = socket.socketpair()
