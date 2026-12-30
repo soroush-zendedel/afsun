@@ -61,8 +61,11 @@ jobs:
         env:
           PYTHONPATH: tests
         run: |
-          for attempt in $(seq 1 10); do
+          for attempt in $(seq 1 5); do
             python3 -B -m unittest test_keyboard_stream.StreamingTests.test_sigterm_cleanup_uses_protocol_barriers
+          done
+          for attempt in $(seq 1 5); do
+            nice -n 10 python3 -B -m unittest test_keyboard_stream.StreamingTests.test_sigterm_cleanup_uses_protocol_barriers
           done
 
       - name: Run complete project check

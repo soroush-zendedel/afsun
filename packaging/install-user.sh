@@ -29,7 +29,7 @@ install -Dm644 "$bundle_dir/README.md" "$prefix/share/doc/afsun/README.md"
 install -Dm644 "$bundle_dir/usage.md" "$prefix/share/doc/afsun/usage.md"
 install -Dm644 "$bundle_dir/LICENSE" "$prefix/share/doc/afsun/LICENSE"
 install -Dm644 "$bundle_dir/THIRD_PARTY_NOTICES.md" "$prefix/share/doc/afsun/THIRD_PARTY_NOTICES.md"
-for file in architecture/0021-hardware-bound-external-input.md examples/external_keyboard.py examples/keyboard_stream.py examples/demo_text_producer.py examples/llm_stream_producer.py releases/v0.1.0-beta.1.md releases/v0.1.0-beta.1-validation.md releases/v0.1.0-beta.2.md releases/v0.1.0-beta.2-validation.md releases/v0.1.0-alpha.3.md releases/v0.1.0-alpha.3-validation.md; do
+for file in architecture/0021-hardware-bound-external-input.md examples/external_keyboard.py examples/keyboard_stream.py examples/demo_text_producer.py examples/llm_stream_producer.py releases/v0.1.0-beta.1.md releases/v0.1.0-beta.1-validation.md releases/v0.1.0-beta.2.md releases/v0.1.0-beta.2-validation.md releases/v0.1.0-beta.3.md releases/v0.1.0-beta.3-validation.md releases/v0.1.0-alpha.3.md releases/v0.1.0-alpha.3-validation.md; do
     if [ -f "$bundle_dir/docs/$file" ]; then
         destination="$prefix/share/doc/afsun/$file"
         case "$file" in
