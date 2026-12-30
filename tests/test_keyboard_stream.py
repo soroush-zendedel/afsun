@@ -23,15 +23,24 @@ class StreamingTests(unittest.TestCase):
     def wait_for_stderr(process, marker, timeout=3):
         deadline = time.monotonic() + timeout
         lines = []
+        pending = getattr(process, '_stderr_pending', b'')
         while time.monotonic() < deadline:
-            ready = __import__('select').select([process.stderr], [], [],
+            while b'\n' in pending:
+                line, pending = pending.split(b'\n', 1)
+                line += b'\n'
+                lines.append(line)
+                if marker in line.decode(errors='replace'):
+                    process._stderr_pending = pending
+                    return lines
+            ready = __import__('select').select([process.stderr.fileno()], [], [],
                                                  max(0, deadline - time.monotonic()))[0]
             if not ready:
                 break
-            line = process.stderr.readline()
-            lines.append(line)
-            if marker in line.decode(errors='replace'):
-                return lines
+            chunk = os.read(process.stderr.fileno(), 4096)
+            if not chunk:
+                break
+            pending += chunk
+        process._stderr_pending = pending
         raise AssertionError(f'client did not report {marker!r}: {lines!r}')
 
     def test_all_printable_ascii(self):
