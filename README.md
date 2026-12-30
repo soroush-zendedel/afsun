@@ -1,4 +1,4 @@
-# Afsun v0.1.0-beta.1 — Make every button programmable.
+# Afsun v0.1.0-beta.2 — Make every button programmable.
 
 A programmable input remapper and automation engine for Linux.
 
@@ -8,7 +8,7 @@ backwards, repeat an action while a control is held, or run a short input
 sequence from one press. Afsun is terminal-first and runs as an ordinary user
 after explicit device permission setup.
 
-[**Download Afsun v0.1.0-beta.1**](https://github.com/soroush-zendedel/afsun/releases/tag/v0.1.0-beta.1)
+[**Download Afsun v0.1.0-beta.2**](https://github.com/soroush-zendedel/afsun/releases/tag/v0.1.0-beta.2)
 
 The first beta brings Afsun's Linux input remapping and automation features
 together with independent device profiles, macros, cycles, repeat, named
@@ -121,10 +121,10 @@ documented in [the operator guide](docs/usage.md#status-and-device-health).
 
 Binary archives and Debian packages are published on the
 [Afsun GitHub Releases page](https://github.com/soroush-zendedel/afsun/releases).
-The v0.1.0-beta.1 release provides x86_64 and AArch64 Linux archives and
+The v0.1.0-beta.2 release provides x86_64 and AArch64 Linux archives and
 Debian packages, plus SHA-256 checksums. See the
-[beta.1 release notes](docs/releases/v0.1.0-beta.1.md) and
-[validation record](docs/releases/v0.1.0-beta.1-validation.md).
+[beta.2 release notes](docs/releases/v0.1.0-beta.2.md) and
+[validation record](docs/releases/v0.1.0-beta.2-validation.md).
 
 For the user-local archive, download the matching x86_64 or AArch64 archive,
 verify it against SHA256SUMS, extract it, then run install.sh as your regular
@@ -302,13 +302,15 @@ be undone. No automatic reauthorization is provided.
 Physical presence is not cryptographic device authentication. Same-user
 processes are not inherently isolated. Global keys affect the focused app and
 can indirectly enter shell commands. Use an empty editor, never a sensitive
-application. Read the [security and downgrade guidance](docs/releases/v0.1.0-alpha.3.md)
+application. Read the [beta.2 security limitations](docs/releases/v0.1.0-beta.2.md)
 before opting in.
 
 ## Earlier release notes
 
-The [v0.1.0-beta.1 release notes](docs/releases/v0.1.0-beta.1.md) summarize
-this first beta. Earlier releases remain available:
+The [v0.1.0-beta.2 release notes](docs/releases/v0.1.0-beta.2.md) summarize
+the current beta. The beta.1 tag was not published after its AArch64
+validation failure; its [release notes](docs/releases/v0.1.0-beta.1.md) remain
+available for that historical record. Earlier releases remain available:
 
 - [v0.1.0-alpha.3](docs/releases/v0.1.0-alpha.3.md)
 - [v0.1.0-alpha.2](docs/releases/v0.1.0-alpha.2.md)

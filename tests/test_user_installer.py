@@ -22,7 +22,8 @@ class UserInstallerTests(unittest.TestCase):
         (bundle / "THIRD_PARTY_NOTICES.md").write_text("third-party notice test\n")
         shutil.copy2(ROOT / "packaging/install-user.sh", bundle / "install.sh")
         shutil.copy2(ROOT / "packaging/uninstall-user.sh", bundle / "uninstall.sh")
-        for file in ["examples/llm_stream_producer.py", "releases/v0.1.0-beta.1.md"]:
+        for file in ["examples/llm_stream_producer.py", "releases/v0.1.0-beta.1.md",
+                     "releases/v0.1.0-beta.2.md"]:
             target = bundle / "docs" / file
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text("optional release documentation\n")
@@ -57,6 +58,7 @@ class UserInstallerTests(unittest.TestCase):
             self.assertTrue((home / ".local/share/doc/afsun/THIRD_PARTY_NOTICES.md").is_file())
             self.assertTrue((home / ".local/share/doc/afsun/examples/llm_stream_producer.py").is_file())
             self.assertTrue((home / ".local/share/doc/afsun/docs/releases/v0.1.0-beta.1.md").is_file())
+            self.assertTrue((home / ".local/share/doc/afsun/docs/releases/v0.1.0-beta.2.md").is_file())
             self.assertEqual(config.read_text(), "owner configuration sentinel\n")
             self.assertFalse(config.stat().st_mode & 0o077)
 
@@ -71,6 +73,7 @@ class UserInstallerTests(unittest.TestCase):
             self.assertFalse(binary.exists())
             self.assertFalse((home / ".local/share/doc/afsun/examples/llm_stream_producer.py").exists())
             self.assertFalse((home / ".local/share/doc/afsun/docs/releases/v0.1.0-beta.1.md").exists())
+            self.assertFalse((home / ".local/share/doc/afsun/docs/releases/v0.1.0-beta.2.md").exists())
             self.assertFalse((home / ".local/share/afsun/config.toml").exists())
             self.assertFalse((home / ".local/share/doc/afsun/LICENSE").exists())
             self.assertFalse((home / ".local/share/doc/afsun/THIRD_PARTY_NOTICES.md").exists())

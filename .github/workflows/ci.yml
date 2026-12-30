@@ -57,6 +57,14 @@ jobs:
       - name: Run Python regression tests
         run: python3 -B -m unittest discover -s tests
 
+      - name: Repeat external keyboard SIGTERM lifecycle regression
+        env:
+          PYTHONPATH: tests
+        run: |
+          for attempt in $(seq 1 10); do
+            python3 -B -m unittest test_keyboard_stream.StreamingTests.test_sigterm_cleanup_uses_protocol_barriers
+          done
+
       - name: Run complete project check
         run: make check
 
