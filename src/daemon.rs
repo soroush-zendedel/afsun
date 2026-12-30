@@ -882,7 +882,14 @@ impl Session {
                     &self.external.status(&cfg, words.get(2).copied()),
                 )?);
             }
-            ["external", "approve", id, code] => return self.external.approve(&cfg, id, code),
+            ["external", "approve", id, code] => {
+                if self.external.managed_guard() == Some(*id)
+                    && !self.fleet.active.contains_key(*id)
+                {
+                    return Err("press monitor unavailable: designated device is not active".into());
+                }
+                return self.external.approve(&cfg, id, code);
+            }
             ["external", "revoke", id] => return self.external.revoke(id),
             ["command", "status"] => {
                 let (enabled, running) = self.commands.status_fields();
@@ -964,6 +971,7 @@ impl Session {
                     [
                         "enable"
                             | "disable"
+                            | "streaming"
                             | "external-enable"
                             | "external-disable"
                             | "forget"
@@ -1733,6 +1741,7 @@ impl Session {
                     revents: 0,
                 });
             }
+            let poll_timeout = self.external.timeout(poll_timeout);
             let external_start = fds.len();
             if !self.engine.cfg.external_keyboard.is_empty() {
                 fds.extend(self.external.polls());
@@ -1769,6 +1778,7 @@ impl Session {
                     .next_input();
                 let events = match result {
                     Ok(batch) => {
+                        self.external.physical(id, &batch);
                         let routed = self.capture_managed_inputs(id, batch);
                         let slot = self.fleet.active.get_mut(id).unwrap();
                         let before = Self::selection(&slot.engine);
@@ -1867,6 +1877,13 @@ impl Session {
                 if stopping() {
                     break;
                 }
+            }
+            if self
+                .external
+                .managed_guard()
+                .is_some_and(|id| !self.fleet.active.contains_key(id))
+            {
+                self.external.monitor_lost();
             }
             if fds.len() > external_start && !stopping() {
                 self.external

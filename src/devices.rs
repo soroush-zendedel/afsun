@@ -536,6 +536,15 @@ pub fn validate(cfg: &Config) -> Result<()> {
     for device in cfg.devices.iter().flatten() {
         device.configuration(cfg).validate()?;
     }
+    if cfg.streaming.values().filter(|s| s.default_device).count() > 1 {
+        return Err("select only one default streaming device".into());
+    }
+    for (id, settings) in &cfg.streaming {
+        if !cfg.external_keyboard.contains(id) {
+            return Err("streaming requires enabled external keyboard access".into());
+        }
+        settings.pace.validate()?;
+    }
     if !cfg.external_keyboard.iter().all(|id| ids.contains(id)) {
         return Err("external keyboard requires a saved device identity".into());
     }
@@ -547,6 +556,7 @@ impl SavedDevice {
         let mut effective = cfg.clone();
         effective.devices = None;
         effective.external_keyboard.clear();
+        effective.streaming.clear();
         effective.active_profile = self.profile.clone();
         effective.device_profile_order = Some(if self.profile_order.is_empty() {
             cfg.profiles
@@ -859,6 +869,7 @@ fn edit_with_policy(
         "disable" => entries[existing.ok_or("device is not saved")?].enabled = false,
         "forget" => {
             next.external_keyboard.remove(key);
+            next.streaming.remove(key);
             entries.remove(existing.ok_or("device is not saved")?);
         }
         _ => return Err("expected enable, disable or forget".into()),
@@ -2361,6 +2372,46 @@ pub fn command(cfg: &Config, args: &[&str], path: &Path) -> Result<(String, Opti
     command_at(cfg, args, path, Path::new("/sys"))
 }
 
+fn save_streaming(
+    cfg: &Config,
+    key: &str,
+    options: &[&str],
+    path: &Path,
+    root: &Path,
+) -> Result<Config> {
+    if !cfg.external_keyboard.contains(key) {
+        return Err("enable external keyboard access for this device first".into());
+    }
+    let mut next = cfg.clone();
+    if options == ["default", "on"] || options == ["stop-on-press", "on"] {
+        let snapshot = crate::hardware::inventory::scan_sysfs(root)?;
+        let device = resolve(&snapshot, key)?;
+        let saved = cfg
+            .devices
+            .iter()
+            .flatten()
+            .find(|d| d.id == key)
+            .ok_or("device not enrolled")?;
+        if !snapshot.issues.is_empty() || driver(device)? != saved.driver {
+            return Err("unverified streaming device".into());
+        }
+        if options[0] == "default" {
+            for s in next.streaming.values_mut() {
+                s.default_device = false;
+            }
+        } else if saved.driver == Mouse::ID {
+            return Err("key interruption requires a supported keyboard or remote".into());
+        }
+    }
+    next.streaming
+        .entry(key.into())
+        .or_default()
+        .edit(options)?;
+
+    next.save(path)?;
+    Ok(next)
+}
+
 pub fn command_at(
     cfg: &Config,
     args: &[&str],
@@ -2368,6 +2419,10 @@ pub fn command_at(
     root: &Path,
 ) -> Result<(String, Option<Config>)> {
     match args {
+        ["streaming", key, options @ ..] => {
+            let next = save_streaming(cfg, key, options, path, root)?;
+            Ok(("Streaming setting saved".into(), Some(next)))
+        }
         ["external-enable", key] | ["external-enable", key, "--allow-location-identity"] => {
             let snapshot = crate::hardware::inventory::scan_sysfs(root)?;
             let policy = if args.len() == 3 {
@@ -2390,6 +2445,7 @@ pub fn command_at(
             if !next.external_keyboard.remove(*key) {
                 return Err("external access is already disabled".into());
             }
+            next.streaming.remove(*key);
             next.save(path)?;
             Ok(("External access disabled".into(), Some(next)))
         }

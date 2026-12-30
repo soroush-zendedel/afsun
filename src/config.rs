@@ -16,6 +16,8 @@ pub struct Config {
     /// Saved hardware identities eligible for a separately approved keyboard session.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub external_keyboard: BTreeSet<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub streaming: BTreeMap<String, crate::streaming::Settings>,
     pub active_profile: String,
     pub profiles: Vec<Profile>,
     /// Runtime-only sequence set by a managed device. It is intentionally not
@@ -329,6 +331,8 @@ struct ConfigInput {
     devices: Option<Vec<crate::devices::SavedDevice>>,
     #[serde(default)]
     external_keyboard: BTreeSet<String>,
+    #[serde(default)]
+    streaming: BTreeMap<String, crate::streaming::Settings>,
     active_profile: String,
     profiles: Vec<Profile>,
     #[serde(default)]
@@ -385,6 +389,7 @@ impl<'de> Deserialize<'de> for Config {
             version: input.version,
             devices: input.devices,
             external_keyboard: input.external_keyboard,
+            streaming: input.streaming,
             active_profile: input.active_profile,
             profiles: input.profiles,
             device_profile_order: None,

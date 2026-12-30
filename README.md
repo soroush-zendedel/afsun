@@ -293,11 +293,44 @@ preserves the observed output. Models remain optional content producers.
 Afsun has no AI framework or model runtime dependency.
 
 Only one pending or active external session and only keyboard output are
-supported. The streaming mapping is ASCII/US-QWERTY, with explicit newline
-and tab options. Unicode/Persian, external pointer/stylus and generic Bluetooth
+supported. The Python streaming example maps ASCII/US-QWERTY, with explicit
+newline and tab options. General Unicode, external pointer/stylus and generic Bluetooth
 keyboard authorization remain future work. Bluetooth presence depends on the
 verified supported topology and Linux/BlueZ detection. Delivered text cannot
 be undone. No automatic reauthorization is provided.
+
+### Native text streaming (experimental development branch)
+
+> Don't print the model's output. Type it.
+>
+> The machine should adapt to the rhythm of the human, not require the human to adapt to the machine.
+
+On this branch a local application can send literal UTF-8 chunks directly
+over the authorized socket. Afsun maps English US or Standard Persian to
+key chords and owns the timing, releases and cancellation. The Rust client
+and daemon require neither Python nor a model. This feature is absent from
+the published beta.3 binary.
+
+With the daemon running and a verified external keyboard permission as
+above, try a short demo in an **empty editor**. Use the actual enrolled ID.
+
+```sh
+afsun external streaming DEVICE_ID default on
+afsun stream --demo
+# In another terminal, inspect and compare the code, then approve
+afsun external status DEVICE_ID
+afsun external approve DEVICE_ID CODE
+# Focus the editor within eight seconds
+```
+
+The default is US with no artificial typing delays. Match the desktop layout
+before starting. Try `afsun stream --layout fa --demo` for Persian, or
+`printf 'Hello' | afsun stream` for stdin. Each invocation needs approval.
+Under **Devices → External Access → Streaming** set a slower pace or opt in
+to interruption by the selected device. Use `afsun external revoke DEVICE_ID`
+to stop. See the [operator guide](docs/usage.md#native-text-streaming),
+[wire protocol](docs/architecture/0022-native-text-streaming.md) and
+[direct Rust example](examples/native_stream.rs).
 
 Physical presence is not cryptographic device authentication. Same-user
 processes are not inherently isolated. Global keys affect the focused app and

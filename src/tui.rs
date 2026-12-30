@@ -1727,6 +1727,90 @@ fn device_detail(row: &DeviceRow) -> Result<()> {
     }
 }
 
+fn streaming_screen(parent: &str, id: &str) -> Result<()> {
+    let title = format!("{parent} / Streaming");
+    loop {
+        let state = cli::external_status(Some(id))?
+            .pop()
+            .ok_or("missing device")?;
+        let s = state.streaming;
+        let items = [
+            "Default streaming device",
+            "English (US)",
+            "Persian (ir/pes)",
+            "Native speed",
+            "Fixed rate",
+            "Natural pace",
+            "Stop on physical press",
+            "Allow newline",
+            "Allow Tab",
+            "Refresh",
+            "Revoke access",
+            "Back",
+        ]
+        .map(String::from);
+        let Some(choice) = menu(
+            &title,
+            format!(
+                "{}\nDisconnect revokes · no automatic resume. Match the desktop layout.\nChanging layout or permissions ends an open text session.",
+                state.describe()
+            ),
+            &items,
+        )?
+        else {
+            return Ok(());
+        };
+        let toggle = |value| if value { "off" } else { "on" };
+        let setting = match choice {
+            0 => format!("default {}", toggle(s.default_device)),
+            1 => "layout us".into(),
+            2 => "layout fa".into(),
+            3 => "native".into(),
+            4 | 5 => {
+                let Some(rate) = line("Characters per second (1–1000): ")? else {
+                    continue;
+                };
+                if choice == 4 {
+                    format!("fixed {rate}")
+                } else {
+                    let Some(pauses) = line(
+                        "Variation % (0–50), word and sentence pauses (0–5000 ms), space separated: ",
+                    )?
+                    else {
+                        continue;
+                    };
+                    format!("natural {rate} {pauses}")
+                }
+            }
+            6 => {
+                if !s.stop_on_press
+                    && !confirm(
+                        "Allow Afsun to observe presses on this device during an approved stream? This requires read access. No key contents are logged.",
+                    )?
+                {
+                    continue;
+                }
+                format!("stop-on-press {}", toggle(s.stop_on_press))
+            }
+            7 => format!("newline {}", toggle(s.newline)),
+            8 => format!("tab {}", toggle(s.tab)),
+            9 => continue,
+            10 => {
+                if let Err(e) = cli::external(&["revoke", id]) {
+                    show(&title, e.to_string())
+                }
+                continue;
+            }
+            _ => return Ok(()),
+        };
+        let mut args = vec!["streaming", id];
+        args.extend(setting.split_whitespace());
+        if let Err(e) = cli::external(&args) {
+            show(&title, e.to_string())
+        }
+    }
+}
+
 fn external_screen(row: &DeviceRow) -> Result<()> {
     let title = format!("Devices / {} / External Access", row.name);
     let id = row.id.as_str();
@@ -1748,6 +1832,9 @@ fn external_screen(row: &DeviceRow) -> Result<()> {
             "Enable external keyboard"
         };
         let mut choices = vec![toggle.to_owned()];
+        if state.enabled {
+            choices.push("Streaming".into());
+        }
         if state.approval.is_some() {
             choices.push("Authorize client".into());
         }
@@ -1761,6 +1848,10 @@ fn external_screen(row: &DeviceRow) -> Result<()> {
         let result = match choices[choice].as_str() {
             "Back" => return Ok(()),
             "Refresh state" => continue,
+            "Streaming" => {
+                streaming_screen(&title, id)?;
+                continue;
+            }
             "Authorize client" => {
                 let code = state.approval.as_deref().unwrap();
                 if !confirm(&format!(

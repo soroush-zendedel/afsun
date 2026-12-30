@@ -1,8 +1,12 @@
 # Development Proposal: Releases, Debian Packages, and Optional systemd
 
-**Status:** Local archive and Debian packaging plus GitHub CI/release
-workflows are prepared. The workflows have not yet run on the empty public
-repository, and no release tag or package has been published.
+Development packages on the native streaming branch retain the beta.3
+version for validation only. Keep them separate from published packages.
+The archive includes `docs/architecture/0022-native-text-streaming.md` and
+`docs/examples/native_stream.rs`. Debian installs the same files under
+`/usr/share/doc/afsun/{architecture,examples}/`. The source example uses
+the Afsun crate from a checkout. The installed binary includes
+`afsun stream --demo` with no extra runtime dependency.
 
 ## Current implementation status
 
@@ -14,7 +18,7 @@ install/upgrade/removal lifecycle. GitHub Actions are configured for native
 Ubuntu 22.04 x86_64 and AArch64 runners. The release workflow requires a tag to
 match Cargo.toml, runs validation first, builds both architectures, creates
 SHA-256 checksums, and grants release-write permission only to its publish
-job. It has not yet run on GitHub.
+job.
 
 The Afsun project license is still awaiting owner approval; no release should
 be published until the approved license is added. No license file is created

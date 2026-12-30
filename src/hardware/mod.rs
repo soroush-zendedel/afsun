@@ -33,6 +33,24 @@ pub fn driver(d: &Device) -> io::Result<&'static str> {
     }
 }
 
+/// Observe only the verified keyboard interface, without taking a grab.
+pub fn observe_presses(device: &Device) -> io::Result<evdev::raw_stream::RawDevice> {
+    let interface = if let Some(i) = keyboard::interface(device)? {
+        i
+    } else {
+        let (node, _) = RemoteDriver::managed_interface(device)?;
+        device
+            .interfaces
+            .iter()
+            .find(|i| i.node == node)
+            .ok_or(io::ErrorKind::NotFound)?
+    };
+    evdev_io::observe_on_bus(
+        interface,
+        device.identity.bus.ok_or(io::ErrorKind::InvalidData)?,
+    )
+}
+
 pub enum Managed {
     Remote(Remote),
     VendorUsb(vendor::UsbVendorSession),
