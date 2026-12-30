@@ -248,6 +248,10 @@ class StreamingTests(unittest.TestCase):
                 elif scenario == 'after-grant':
                     self.assertTrue(events['grant'].wait(2))
                     self.wait_for_stderr(process, 'External keyboard session authorized')
+                    # The diagnostic follows consumption of the grant. Wait
+                    # for the next protocol barrier so SIGTERM is delivered
+                    # with a well-defined capabilities request in flight.
+                    self.assertTrue(events['capabilities'].wait(2), scenario)
                 elif scenario in ('capabilities-reply', 'broken-capabilities'):
                     self.assertTrue(events['capabilities'].wait(2))
                 else:
@@ -276,7 +280,11 @@ class StreamingTests(unittest.TestCase):
 
                 if scenario not in ('open-reply', 'before-approval', 'approval-race',
                                     'broken-capabilities', 'session-cleanup'):
-                    self.assertTrue(events['release_all'].wait(2), scenario)
+                    if not events['release_all'].wait(2):
+                        process.kill()
+                        out, err = process.communicate(timeout=2)
+                        self.fail(f'{scenario}: no release_all; operations={operations!r}; '
+                                  f'stdout={out!r}; stderr={err!r}')
                 out, err = process.communicate(timeout=3)
                 thread.join(2)
                 listener.close()
