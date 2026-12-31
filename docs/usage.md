@@ -2650,3 +2650,18 @@ with the newly introduced `streaming` settings removed. Beta.3 may reject the
 streaming table. Preserve the version 1 configuration and all unrelated
 device, profile, and permission settings; external access and new streaming
 permissions keep their safe defaults.
+
+### Pause native text delivery
+
+For producers that negotiate `pause_resume`, assign `stream.toggle_pause`
+to a programmable button using the TUI internal-action selector. Explicit
+`stream.pause` and `stream.resume` are also available. Existing bindings are
+not changed. Optional notifications announce “Afsun — Typing paused” and
+“Afsun — Typing resumed”; external status shows paused/running state.
+Speed controls work during pause. Cancel, physical disconnection, revocation
+and configured stop-on-press remain authoritative. With stop-on-press enabled,
+a physical press can revoke the session instead of pausing it.
+
+Legacy producers, including the current Rust text client, cannot pause and
+receive operator feedback if pause is attempted. See the
+[Stage 23B protocol contract](architecture/0022-native-text-streaming.md#stage-23a-negotiated-pauseresume-stage-23b-contract).

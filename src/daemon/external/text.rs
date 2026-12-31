@@ -7,6 +7,8 @@ use std::collections::VecDeque;
 
 pub(super) struct Stream {
     pub settings: Settings,
+    pub pause_resume: bool,
+    pub paused: bool,
     policy: Settings,
     managed: bool,
     pub observer: Option<RawDevice>,
@@ -27,6 +29,8 @@ impl Stream {
         let policy = cfg.streaming.get(id).copied().unwrap_or_default();
         let now = Instant::now();
         Self {
+            pause_resume: false,
+            paused: false,
             settings: Settings {
                 layout: layout.unwrap_or(policy.layout),
                 ..policy
@@ -67,12 +71,28 @@ impl Stream {
     }
 
     pub fn capabilities(&self) -> Value {
-        json!({"capabilities":["text"],"layout":self.settings.layout,
+        let mut data = json!({"capabilities":["text"],"layout":self.settings.layout,
             "layouts":["us","fa"],"pace":self.settings.pace,
             "newline":self.settings.newline,"tab":self.settings.tab,
             "stop_on_press":self.settings.stop_on_press,
             "max_chars":MAX_CHARS,"max_line_bytes":MAX_LINE,"max_in_flight":1,
-            "chunks_per_second":CHUNKS_PER_SECOND})
+            "chunks_per_second":CHUNKS_PER_SECOND});
+        if self.pause_resume {
+            data["features"] = json!(["pause_resume"]);
+            data["state"] = json!(if self.paused { "paused" } else { "running" });
+        }
+        data
+    }
+
+    pub fn set_paused(&mut self, paused: bool, now: Instant) -> bool {
+        if !self.pause_resume || self.paused == paused {
+            return false;
+        }
+        self.paused = paused;
+        if !paused {
+            self.due = now.max(self.window);
+        }
+        true
     }
 
     pub fn change_pace(&mut self, action: &str, now: Instant) -> Option<afsun::streaming::Pace> {
@@ -168,7 +188,7 @@ impl Server {
         let Some(stream) = self
             .binding()
             .and_then(|b| b.stream.as_ref())
-            .filter(|s| !s.queue.is_empty())
+            .filter(|s| !s.paused && !s.queue.is_empty())
         else {
             return limit;
         };
@@ -236,7 +256,7 @@ impl Server {
         let Some(s) = &binding.stream else {
             return Ok(());
         };
-        if s.queue.is_empty() || now < s.due {
+        if s.paused || s.queue.is_empty() || now < s.due {
             return Ok(());
         }
         let snapshot = inventory::scan_sysfs(&self.root).map_err(|_| REVOKED)?;

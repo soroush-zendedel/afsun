@@ -382,39 +382,57 @@ fn lost_press_source_cancels_before_first_key_and_default_is_opt_in() {
 
 #[test]
 fn stream_shutdown_exit_revoke_cancel_and_device_loss() {
-    for cause in ["shutdown", "exit", "revoke", "cancel", "loss", "policy"] {
-        let mut h = Harness::new(false);
-        let id = h.text_session();
-        h.chunk(&id, "ABCDEFGHcancelled");
-        h.tick();
-        match cause {
-            "shutdown" => h.server.shutdown(),
-            "exit" => {
-                h.socket
-                    .get_mut()
-                    .shutdown(std::net::Shutdown::Both)
-                    .unwrap();
-                Harness::pump(&mut h.server, &h.cfg);
+    for paused in [false, true] {
+        for cause in ["shutdown", "exit", "revoke", "cancel", "loss", "policy"] {
+            let mut h = Harness::new(false);
+            let id = h.text_session();
+            h.chunk(&id, "ABCDEFGHcancelled");
+            h.tick();
+            if paused {
+                h.server
+                    .client
+                    .as_mut()
+                    .unwrap()
+                    .binding
+                    .as_mut()
+                    .unwrap()
+                    .stream
+                    .as_mut()
+                    .unwrap()
+                    .pause_resume = true;
+                h.server.rhythm_action("pause").unwrap();
+                assert_eq!(h.read()["state"], "paused");
             }
-            "revoke" => {
-                h.server.revoke(&h.id).unwrap();
+            match cause {
+                "shutdown" => h.server.shutdown(),
+                "exit" => {
+                    h.socket
+                        .get_mut()
+                        .shutdown(std::net::Shutdown::Both)
+                        .unwrap();
+                    Harness::pump(&mut h.server, &h.cfg);
+                }
+                "revoke" => {
+                    h.server.revoke(&h.id).unwrap();
+                }
+                "cancel" => assert_eq!(h.request(json!({"v":1,"op":"cancel"}))["closed"], true),
+                "policy" => {
+                    h.settings().newline = true;
+                    h.server.configure(&h.cfg, true);
+                }
+                _ => {
+                    fs::remove_dir_all(h.tree.0.join("class/input/event1")).unwrap();
+                    h.server.check(&h.cfg, Some(&h.tree.scan()));
+                    h.tick();
+                }
             }
-            "cancel" => assert_eq!(h.request(json!({"v":1,"op":"cancel"}))["closed"], true),
-            "policy" => {
-                h.settings().newline = true;
-                h.server.configure(&h.cfg, true);
+            if !matches!(cause, "cancel" | "exit") {
+                assert_eq!(h.read()["error"], REVOKED)
             }
-            _ => {
-                fs::remove_dir_all(h.tree.0.join("class/input/event1")).unwrap();
-                h.tick();
-            }
+            h.tick();
+            assert_eq!(h.trace.borrow().events.len(), 32);
+            assert_eq!(h.trace.borrow().destroyed, 1);
         }
-        if !matches!(cause, "cancel" | "exit") {
-            assert_eq!(h.read()["error"], REVOKED)
-        }
-        h.tick();
-        assert_eq!(h.trace.borrow().events.len(), 32);
-        assert_eq!(h.trace.borrow().destroyed, 1);
     }
 }
 
@@ -639,4 +657,72 @@ fn bluetooth_link_loss_cancels_pending_text_without_a_client_write() {
     assert_eq!(h.read()["error"], REVOKED);
     assert!(h.trace.borrow().events.is_empty());
     assert_eq!(h.trace.borrow().destroyed, 1);
+}
+
+#[test]
+fn negotiated_pause_retains_credit_order_and_pace() {
+    let mut h = Harness::new(false);
+    h.settings().default_device = true;
+    h.settings().pace = Pace::Fixed { cps: 1 };
+    let pending =
+        h.request(json!({"v":1,"op":"open","capability":"text","features":["pause_resume"]}));
+    h.server
+        .approve(&h.cfg, &h.id, pending["pending"].as_str().unwrap())
+        .unwrap();
+    let grant = h.read();
+    assert_eq!(grant["features"], json!(["pause_resume"]));
+    let id = grant["session"].as_str().unwrap();
+    assert_eq!(h.chunk(id, "abc")["accepted"], 3);
+    h.tick();
+    h.server.rhythm_action("pause").unwrap();
+    assert_eq!(h.read()["state"], "paused");
+    assert!(h.server.rhythm_action("pause").is_none());
+    let count = h.trace.borrow().events.len();
+    h.server
+        .advance(&h.cfg, Instant::now() + Duration::from_secs(3600))
+        .unwrap();
+    assert_eq!(h.trace.borrow().events.len(), count);
+    assert_eq!(h.server.timeout(1000), 1000);
+    let status = h.request(json!({"v":1,"op":"capabilities","session":id}));
+    assert_eq!(status["state"], "paused");
+    h.server.rhythm_action("speed_up").unwrap();
+    h.server.rhythm_action("resume").unwrap();
+    assert_eq!(h.read()["state"], "running");
+    assert!(h.server.rhythm_action("resume").is_none());
+    h.tick();
+    assert_eq!(h.server.status(&h.cfg, None)[0].pending_chars, 1);
+    h.server.advance(&h.cfg, h.due()).unwrap();
+    assert_eq!(h.read()["complete"], 3);
+    let keys: Vec<_> = h
+        .trace
+        .borrow()
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Key(k, true) => Some(*k),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(keys, [KeyCode::KEY_A, KeyCode::KEY_B, KeyCode::KEY_C]);
+    h.server.rhythm_action("toggle_pause").unwrap();
+    assert_eq!(h.read()["state"], "paused");
+    assert_eq!(h.chunk(id, "d")["accepted"], 1);
+    h.tick();
+    assert_eq!(h.server.status(&h.cfg, None)[0].pending_chars, 1);
+    h.server.rhythm_action("cancel").unwrap();
+    assert_eq!(h.read()["error"], "stream_cancelled");
+    assert!(h.server.rhythm_action("resume").is_none());
+}
+
+#[test]
+fn legacy_pause_is_unavailable_and_stream_keeps_running() {
+    let mut h = Harness::new(false);
+    let id = h.text_session();
+    assert_eq!(
+        h.server.rhythm_action("pause").unwrap().0,
+        "Afsun — Pause unavailable"
+    );
+    h.chunk(&id, "a");
+    h.tick();
+    assert_eq!(h.read()["complete"], 1);
 }

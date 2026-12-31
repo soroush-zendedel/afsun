@@ -172,3 +172,56 @@ at most 64 bytes of stdin at a time.
 The owner reported successful physical validation of live typing-speed
 changes. This records the observed behavior; it does not establish physical
 timing guarantees or validate every controller and dial configuration.
+
+## Stage 23A: negotiated pause/resume (Stage 23B contract)
+
+Producers opt in on open:
+
+```json
+{"v":1,"op":"open","capability":"text","features":["pause_resume"]}
+```
+
+Only an authorization reply containing `"features":["pause_resume"]`
+confirms support. Unknown feature names are ignored. Authorization remains
+physical and unchanged. Missing features means legacy behavior, including
+no new asynchronous frames. The native Rust client remains in legacy mode.
+
+Negotiated grants and capabilities replies include `state`, initially
+`running`. Operator actions `stream.pause`, `stream.resume`, and
+`stream.toggle_pause` control delivery. State changes send:
+
+```json
+{"v":1,"ok":true,"event":"session_state","state":"paused"}
+{"v":1,"ok":true,"event":"session_state","state":"running"}
+```
+
+Repeated pause or resume is a no-op. Legacy pause attempts produce operator
+feedback and leave delivery running. Pausing completes the current chord,
+retains the keyboard and exact queue position, and disables scheduling of
+text until resumed. Resume discards elapsed pacing debt. Speed changes
+remain available while paused. Cancellation and revocation end the grant;
+no ended grant can resume and reconnecting needs fresh approval.
+
+One legal chunk may be accepted while paused and retained in the existing
+64-character slot. Its acceptance is not completion. A second chunk while
+the slot is occupied retains the existing fatal `queue_full` behavior.
+Only delivery of the final character produces `complete`.
+
+Liveness reuses `{"v":1,"op":"capabilities","session":"SESSION"}`.
+Negotiated clients may query this even with an occupied slot; replies carry
+current `state` and grant details, never completion credit. Producers should
+send one query every 15 seconds and close if its reply is absent for 10
+seconds. Maintain at most one outstanding query. These deadlines continue
+while paused. The daemon has no authorized-session idle timeout: Unix EOF,
+socket errors, authorization revocation and normal shutdown still clean up
+paused sessions. No heartbeat thread or extra polling is introduced.
+
+Stage 23B must read frames continuously, including between chunks, and
+separately track acceptance, completion, state and liveness replies. Suspend
+the chunk completion deadline only after observing `paused`; on `running`,
+restore the producer's normal bounded completion budget. Liveness replies
+must not reset completion waiting. Stop scheduling inference at a safe
+producer boundary while paused, continuing connection and revocation
+handling. Afsun does not suspend external inference processes. Do not opt in
+until all these behaviors are implemented; an older daemon may reject the
+new open field, requiring a fresh legacy connection and authorization.
