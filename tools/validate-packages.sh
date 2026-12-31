@@ -48,7 +48,11 @@ target_dir=${AFSUN_TARGET_DIR:-target}
 archive="$target_dir/afsun-v${version}-linux-${machine_arch}.tar.gz"
 deb="$target_dir/afsun-v${version}-linux-${deb_arch}.deb"
 deb_version=$(printf '%s' "$version" | tr '-' '~')
+manifest_version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+release_notes="docs/releases/v${version}.md"
 
+check_equal "Cargo.toml version" "$manifest_version" "$version"
+check_file "release notes for v$version" "$release_notes"
 check_file "Linux archive" "$archive"
 check_file "Debian package" "$deb"
 
@@ -57,8 +61,12 @@ trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 bundle="$tmp/afsun-v${version}-linux-${machine_arch}"
 run_or_fail "extract archive $archive" tar -xzf "$archive" -C "$tmp"
 
-for path in afsun README.md usage.md config.toml LICENSE THIRD_PARTY_NOTICES.md install.sh uninstall.sh docs/architecture/0018-sequential-macros.md docs/architecture/0019-command-script-manager.md docs/architecture/0020-native-notifications.md docs/architecture/0021-hardware-bound-external-input.md docs/architecture/0022-native-text-streaming.md docs/examples/external_keyboard.py docs/examples/keyboard_stream.py docs/examples/demo_text_producer.py docs/examples/llm_stream_producer.py docs/examples/native_stream.rs docs/releases/v0.1.0-beta.1.md docs/releases/v0.1.0-beta.1-validation.md docs/releases/v0.1.0-beta.2.md docs/releases/v0.1.0-beta.2-validation.md docs/releases/v0.1.0-beta.3.md docs/releases/v0.1.0-beta.3-validation.md docs/releases/v0.2.0-beta.1.md docs/releases/v0.2.0-beta.1-validation.md docs/releases/v0.1.0-alpha.3.md docs/releases/v0.1.0-alpha.3-validation.md; do
+for path in afsun README.md usage.md config.toml LICENSE THIRD_PARTY_NOTICES.md install.sh uninstall.sh docs/architecture/0018-sequential-macros.md docs/architecture/0019-command-script-manager.md docs/architecture/0020-native-notifications.md docs/architecture/0021-hardware-bound-external-input.md docs/architecture/0022-native-text-streaming.md docs/examples/external_keyboard.py docs/examples/keyboard_stream.py docs/examples/demo_text_producer.py docs/examples/llm_stream_producer.py docs/examples/native_stream.rs; do
     check_file "archive member $path" "$bundle/$path"
+done
+for release_doc in docs/releases/*.md; do
+    path=${release_doc#docs/releases/}
+    check_file "archive release document $path" "$bundle/docs/releases/$path"
 done
 for path in afsun install.sh uninstall.sh; do
     if [ ! -x "$bundle/$path" ]; then
@@ -102,17 +110,14 @@ for path in "./usr/bin/afsun" "./usr/share/afsun/config.toml" \
     "./usr/share/doc/afsun/examples/demo_text_producer.py" \
     "./usr/share/doc/afsun/examples/external_keyboard.py" \
     "./usr/share/doc/afsun/architecture/0020-native-notifications.md" \
-    "./usr/share/doc/afsun/docs/releases/v0.1.0-beta.1-validation.md" \
-    "./usr/share/doc/afsun/docs/releases/v0.1.0-beta.1.md" \
-    "./usr/share/doc/afsun/docs/releases/v0.1.0-beta.2-validation.md" \
-    "./usr/share/doc/afsun/docs/releases/v0.1.0-beta.2.md" \
-    "./usr/share/doc/afsun/docs/releases/v0.1.0-beta.3-validation.md" \
-    "./usr/share/doc/afsun/docs/releases/v0.1.0-beta.3.md" \
-    "./usr/share/doc/afsun/docs/releases/v0.2.0-beta.1-validation.md" \
-    "./usr/share/doc/afsun/docs/releases/v0.2.0-beta.1.md" \
-    "./usr/share/doc/afsun/docs/releases/v0.1.0-alpha.3-validation.md" \
-    "./usr/share/doc/afsun/docs/releases/v0.1.0-alpha.3.md" \
     "./usr/share/doc/afsun/copyright"; do
+    case "$contents" in
+        *"$path"*) printf 'OK: Debian package contains %s\n' "$path" ;;
+        *) fail "Debian package contents: expected $path; observed no matching member" ;;
+    esac
+done
+for release_doc in docs/releases/*.md; do
+    path="./usr/share/doc/afsun/docs/releases/${release_doc##*/}"
     case "$contents" in
         *"$path"*) printf 'OK: Debian package contains %s\n' "$path" ;;
         *) fail "Debian package contents: expected $path; observed no matching member" ;;
@@ -133,8 +138,8 @@ for example in external_keyboard.py keyboard_stream.py demo_text_producer.py llm
 done
 run_or_fail "archive license contents" cmp LICENSE "$bundle/LICENSE"
 run_or_fail "Debian license contents" cmp LICENSE "$tmp/deb-root/usr/share/doc/afsun/LICENSE"
-run_or_fail "archive release notes contents" cmp "docs/releases/v$version.md" "$bundle/docs/releases/v$version.md"
-run_or_fail "Debian release notes contents" cmp "docs/releases/v$version.md" "$tmp/deb-root/usr/share/doc/afsun/docs/releases/v$version.md"
+run_or_fail "archive release notes contents" cmp "$release_notes" "$bundle/docs/releases/v$version.md"
+run_or_fail "Debian release notes contents" cmp "$release_notes" "$tmp/deb-root/usr/share/doc/afsun/docs/releases/v$version.md"
 run_or_fail "x86_64/aarch64, amd64/arm64, filenames, and ELF architecture" \
     python3 tools/package_arch.py "$version" "$machine_arch" "$deb_arch" \
     "$archive" "$deb" "$bundle/afsun"
