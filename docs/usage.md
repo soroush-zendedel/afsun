@@ -2365,8 +2365,8 @@ the [alpha.3 validation record](releases/v0.1.0-alpha.3-validation.md).
 
 ## Native text streaming
 
-This experimental development feature requires a matching daemon and
-client. Use a regular account. Back up your configuration before editing.
+This experimental external input API requires a matching daemon and client.
+Use a regular account. Back up your configuration before editing.
 Older configurations have no streaming default and require no migration.
 Beta.3 may reject the optional `streaming` table. For rollback, stop the
 development daemon and start beta.3 with a separate pre-change config copy
@@ -2521,4 +2521,66 @@ Each paced run sent one chunk with no trailing wait. Acceptance and first
 key are median times from request start. Cancellation is a single request
 to closed reply with an accepted chunk pending. These figures exclude
 physical hardware, Bluetooth loss detection, application processing and
-model inference. Stage 21 desktop delivery remains unverified.
+model inference. These are simulated protocol measurements, not physical
+desktop typing speeds. See the release validation record for confirmed owner
+physical observations.
+
+## Ravi integration
+
+[Ravi](https://github.com/soroush-zendedel/ravi) is a separate, lightweight
+CPU-only GGUF inference engine. See its
+[v0.1.0-alpha.1 release](https://github.com/soroush-zendedel/ravi/releases/tag/v0.1.0-alpha.1).
+Ravi and Afsun can be installed and operated independently. Neither project
+automatically downloads, installs, or starts the other.
+
+First choose the intended enrolled physical device with `afsun discover`.
+Enable external keyboard access and choose it as the default streaming device.
+Set a supported layout and typing pace using the existing interfaces:
+
+```sh
+afsun external enable DEVICE_ID
+afsun external streaming DEVICE_ID default on
+afsun external streaming DEVICE_ID layout us
+afsun external streaming DEVICE_ID natural 12 20 80 300
+```
+
+For Standard Persian, select `layout fa` instead. These settings are also
+available under **Devices → selected device → External Access → Streaming**.
+Use the exact pace you want; for example `native` prioritizes throughput,
+`fixed 12` configures 12 characters per second, and Natural accepts a target
+rate, variation percentage, word pause, and sentence pause.
+
+Launch Ravi with Afsun output:
+
+```sh
+ravi -m model.gguf --output afsun
+ravi -m model.gguf --output afsun --afsun-layout fa
+```
+
+Compare Ravi's pending session in `afsun external status DEVICE_ID` and
+manually approve its code with `afsun external approve DEVICE_ID CODE`. Then
+focus the intended application. Adjust the pace through the streaming command
+or TUI while working, or revoke the session with `afsun external revoke
+DEVICE_ID`. Ravi receives producer-level backpressure from Afsun and can wait
+for output completion before continuing generation. An unrelated producer
+must cooperate with cancellation; Afsun does not automatically stop every
+producer's computation.
+
+The API permits one pending or active external session at a time and supports
+US English and Standard Persian text mappings. General Unicode input is not
+supported. The desktop's active keyboard layout must match Afsun's mapping;
+Afsun does not change the system layout. Keyboard events follow application
+focus, so physical and external input may interleave. A completion ACK means
+the requested output completed at the Afsun protocol boundary, not that the
+focused application processed it. Physical presence is not cryptographic
+client authentication. Linux and BlueZ determine hardware-disconnect detection
+latency, and revocation cannot undo input already delivered. Producers must
+cooperate with cancellation. Global keyboard output can operate focused
+applications, including terminals. Native throughput measurements are
+simulated and do not guarantee physical desktop typing speeds.
+
+For downgrade to beta.3, stop Afsun first and use a backup or reviewed copy
+with the newly introduced `streaming` settings removed. Beta.3 may reject the
+streaming table. Preserve the version 1 configuration and all unrelated
+device, profile, and permission settings; external access and new streaming
+permissions keep their safe defaults.
