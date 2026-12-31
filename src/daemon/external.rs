@@ -55,6 +55,8 @@ enum Request {
         device: Option<String>,
         capability: String,
         layout: Option<Layout>,
+        #[serde(default)]
+        features: Vec<String>,
     },
     Text {
         session: String,
@@ -373,6 +375,8 @@ pub(crate) struct Status {
     #[serde(default)]
     pub pending_chars: usize,
     #[serde(default)]
+    pub paused: bool,
+    #[serde(default)]
     pub effective_pace: Option<Pace>,
     #[serde(default)]
     pub pace_temporary: bool,
@@ -418,7 +422,10 @@ impl Status {
                 )
             }),
             match self.stream_layout {
-                Some(layout) => format!("text ({layout:?})"),
+                Some(layout) => format!(
+                    "text ({layout:?}) · {}",
+                    if self.paused { "paused" } else { "running" }
+                ),
                 None => self.capability.clone().unwrap_or_else(|| "none".into()),
             },
             self.pending_chars
@@ -502,9 +509,42 @@ impl Server {
             }
             return None;
         }
-        let binding = self.client.as_mut()?.binding.as_mut()?;
+        let client = self.client.as_mut()?;
+        let binding = client.binding.as_mut()?;
         binding.grant.as_ref()?;
         let stream = binding.stream.as_mut()?;
+        if matches!(action, "pause" | "resume" | "toggle_pause") {
+            if !stream.pause_resume {
+                return Some((
+                    "Afsun — Pause unavailable",
+                    "Producer did not negotiate pause_resume".into(),
+                ));
+            }
+            let paused = match action {
+                "pause" => true,
+                "resume" => false,
+                _ => !stream.paused,
+            };
+            if !stream.set_paused(paused, Instant::now()) {
+                return None;
+            }
+            let state = if paused { "paused" } else { "running" };
+            if let Err(error) = reply(
+                &mut client.socket,
+                Ok(json!({"event":"session_state", "state":state})),
+            ) {
+                self.end(Err(error));
+                return None;
+            }
+            return Some((
+                if paused {
+                    "Afsun — Typing paused"
+                } else {
+                    "Afsun — Typing resumed"
+                },
+                state.into(),
+            ));
+        }
         let pace = stream.change_pace(action, Instant::now())?;
         if pace == Pace::Native {
             Some(("Afsun — Native speed", "Native typing mode".into()))
@@ -667,6 +707,9 @@ impl Server {
                 };
                 let device_is_bluetooth = device.starts_with("0005-");
                 Status {
+                    paused: binding
+                        .and_then(|b| b.stream.as_ref())
+                        .is_some_and(|s| s.paused),
                     streaming: cfg.streaming.get(&device).copied().unwrap_or_default(),
                     capability: binding.map(|b| {
                         if b.stream.is_some() {
@@ -873,6 +916,7 @@ impl Server {
             device,
             capability,
             layout,
+            features,
         } = request
         {
             if self.binding().is_some() {
@@ -902,7 +946,11 @@ impl Server {
             {
                 return Err("press_monitor_unavailable");
             }
-            let stream = (capability == "text").then(|| Stream::new(cfg, &device, layout));
+            let stream = (capability == "text").then(|| {
+                let mut stream = Stream::new(cfg, &device, layout);
+                stream.pause_resume = features.iter().any(|f| f == "pause_resume");
+                stream
+            });
             let link = if let Some(address) = presence.bluetooth.clone() {
                 if self
                     .observer
@@ -961,6 +1009,7 @@ impl Server {
                 {
                     return Err("stale_session");
                 }
+                Request::Capabilities { .. } if stream.pause_resume => stream.capabilities(),
                 _ if !stream.queue.is_empty() => return Err("queue_full"),
                 Request::Capabilities { .. } => stream.capabilities(),
                 Request::Text { text, .. } => stream.accept(&text, Instant::now())?,

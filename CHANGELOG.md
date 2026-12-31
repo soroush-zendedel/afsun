@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.2.0-beta.3] — Tea Break
+
+Sometimes the most useful thing a machine can do is wait.
+
+- Add negotiated pause and resume for opted-in external streaming clients;
+  legacy clients retain their existing protocol behavior.
+- Keep paused sessions live and observable, while physical revocation,
+  disconnect, and producer termination clean them up without auto-resume.
+- Integrate Ravi's cooperative producer pause at safe inference boundaries.
+- Record owner-reported physical validation of pause, resume, revocation, and
+  cleanup with a local Qwen2.5-0.5B model and Bluetooth shortcut remote.
+
+See the [release notes](docs/releases/v0.2.0-beta.3.md).
+
 ## [0.2.0-beta.2] — In Your Hands
 
 Put the rhythm of artificial intelligence in human hands.

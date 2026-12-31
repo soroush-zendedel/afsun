@@ -89,6 +89,24 @@ pub const INTERNAL_ACTIONS: &[InternalAction] = &[
         requires_dial: false,
     },
     InternalAction {
+        name: "stream.pause",
+        scope: "stream",
+        operation: "pause",
+        requires_dial: false,
+    },
+    InternalAction {
+        name: "stream.resume",
+        scope: "stream",
+        operation: "resume",
+        requires_dial: false,
+    },
+    InternalAction {
+        name: "stream.toggle_pause",
+        scope: "stream",
+        operation: "toggle_pause",
+        requires_dial: false,
+    },
+    InternalAction {
         name: "stream.cancel",
         scope: "stream",
         operation: "cancel",
