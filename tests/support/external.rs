@@ -1,4 +1,6 @@
 use super::*;
+#[path = "native_text.rs"]
+mod native_text;
 use fixtures::{Tree, bluetooth_remote, keyboard as usb};
 use std::{
     cell::RefCell,
@@ -88,8 +90,8 @@ impl Harness {
 
     fn pump(server: &mut Server, cfg: &Config) {
         let mut fds = server.polls();
-        // SAFETY: the two polled descriptors are live throughout the call.
-        assert!(unsafe { libc::poll(fds.as_mut_ptr(), 2, 1000) } > 0);
+        // SAFETY: the polled descriptors are live throughout the call.
+        assert!(unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, 1000) } > 0);
         server.service(cfg, &fds);
     }
 

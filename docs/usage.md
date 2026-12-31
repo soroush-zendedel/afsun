@@ -2362,3 +2362,225 @@ Do not overwrite your only copy or delete device/profile settings. Running
 empty. Neither permission edits nor package installation automatically approve
 clients. Historical physical and performance observations are preserved in
 the [alpha.3 validation record](releases/v0.1.0-alpha.3-validation.md).
+
+## Native text streaming
+
+This experimental external input API requires a matching daemon and client.
+Use a regular account. Back up your configuration before editing.
+Older configurations have no streaming default and require no migration.
+Beta.3 may reject the optional `streaming` table. For rollback, stop the
+development daemon and start beta.3 with a separate pre-change config copy
+via `AFSUN_CONFIG`. Keep the edited configuration.
+
+### Select the device and pace
+
+Use `afsun discover` and choose one verified device. Enable external keyboard
+access using the procedure above. Inspect any location-identity warning
+before proceeding. Start the regular daemon if needed. Replace ID with the
+actual device ID. These operator commands persist per-device settings.
+
+```sh
+afsun external enable ID
+afsun external streaming ID default on
+afsun external streaming ID layout us
+afsun external streaming ID native
+afsun external status ID
+```
+
+In the TUI choose **Devices → selected device → External Access**. Enable
+external access, then open **Streaming**. Set the default, layout and pace.
+**Refresh** shows the request, PID, session state and number of remaining
+characters without the text. Return to **External Access** to refresh and
+approve a matching pending code. **Revoke access** ends the request or
+session. `afsun status --json` exposes the same data in `external_access`.
+
+* `default off` removes this default. Selecting a different default affects
+  future requests. No other device takes over on loss. Disabling external
+  permission clears this device's streaming settings.
+* `layout us` (default) supports printable ASCII. `layout fa` requires
+  Standard Persian XKB ir(pes) with Right Alt as the level selector. The
+  [layout reference](architecture/0022-native-text-streaming.md) details
+  digits, punctuation, Arabic variants and joiners. No OS layout is changed.
+* `native` has no artificial typing delays. Try the following alternatives
+  one at a time. Fixed and Natural accept 1–1000 characters/s. The Natural
+  example varies the interval by up to 20% and adds 80 ms after a word
+  separator and 300 ms after sentence punctuation. Change speed live without
+  affecting physical key repeat. Rates are targets and actual throughput
+  depends on scheduling and the desktop.
+
+```sh
+afsun external streaming ID fixed 12
+afsun external streaming ID natural 12 20 80 300
+afsun external streaming ID stop-on-press on
+afsun external streaming ID newline off
+afsun external streaming ID tab off
+```
+
+Stop on press, LF and Tab all default to off. Switch each independently
+with `on` or `off`. Enabling LF allows Enter and Tab can change focus.
+Editing those permissions, press policy or saved layout ends any current
+text grant on this device. Stop on press consents to observing physical
+presses during that stream. Use an already managed keyboard/remote or a
+verified readable keyboard interface. There is no new grab or automatic
+permission change. Missing access prevents protected operation. Check the
+intended key physically before relying on it. A mouse, a key hidden by an
+exclusive grab or a remote that produces no press on that interface cannot
+provide this protection. An unrelated keyboard or mouse never serves as
+the stop button. Disconnection always revokes after detection.
+
+### Run a producer
+
+**Use an empty editor.** Each invocation needs separate approval. Choose one.
+
+```sh
+afsun stream --demo
+afsun stream ID --layout fa --start-delay 12 --demo
+printf 'A short line.' | afsun stream
+cargo run --locked --example native_stream
+cargo run --locked --example native_stream -- fa
+```
+
+The Cargo examples run from a source checkout and call the Unix socket
+directly. The installed demo also needs no stdin. For stdin, use UTF-8.
+The client adds no newline and rejects invalid encoding. It waits for each
+chunk to complete before reading more. An unsupported character rejects its
+whole chunk. Previously dispatched input remains. Send SIGINT or SIGTERM
+to the client to cancel. EOF closes after completion.
+
+In another terminal or the TUI compare the pending code, device, text
+capability and layout. Approve only your intended client, then focus the
+editor during the delay (default eight seconds). Do not use terminals,
+authentication prompts or sensitive windows as destinations.
+
+```sh
+afsun external status ID
+afsun external approve ID CODE
+```
+
+For manual cancellation use `afsun external revoke ID`. The client also
+observes revocation when idle. A separate producer may continue computing
+until it cooperates. Physical input and external keys can interleave,
+modifiers can alter the result, and focus changes can redirect text. There
+is no system lock or application isolation. Global keys can operate a shell
+indirectly even with no command API.
+
+### Owner validation checklist
+
+1. Save current settings and start with a verified device. Check that the
+   default fails when unset or disconnected, even with a second permitted
+   device available. Confirm that selection alone creates no virtual keyboard.
+2. Select US in Afsun and the desktop. Run the default demo, compare and
+   approve, then focus the empty editor. Expect exactly
+   `A little light moves across the page.` with no Enter. Check session
+   count zero and keyboard destruction after EOF.
+3. Switch the desktop to Standard Persian. Run the explicit Persian demo.
+   Expect `سلام، این یک آزمایش است.`. Check Persian digits and a ZWNJ
+   separately. Compare the actual code points. Restore the original layout.
+4. Use Fixed at 2 characters/s with a long harmless line. Observe one
+   in-flight chunk (at most 64 characters). Try Natural, then Native. Check
+   order, Shift release and unchanged ordinary remapping. Check a denied
+   newline and unsupported symbol on separate runs.
+5. Enable stop on press and reapprove. Move an unrelated mouse, type on an
+   unrelated keyboard and disconnect an unrelated test device. The stream
+   should continue. Press a harmless designated key. Expect `physical_input`,
+   no further stream output, no stuck keys and no remaining session.
+6. On separate approved runs revoke manually, interrupt the client, stop the
+   daemon, and disconnect the designated device during a pause and mid-chunk.
+   Verify terminal error or EOF, cleanup and normal personal input. On
+   reconnect check no replay, no virtual keyboard and fresh approval. Record
+   detection, revocation and cleanup separately as in decision 0021.
+7. Restore the original settings. Disable any test-only permission with
+   `afsun external disable ID`. Record the transport, layout, missing or
+   altered characters and any delivery limits separately from simulation.
+
+### Stage 21 development measurements
+
+On Linux x86_64 with Rust 1.100.1, the stripped release executable measured
+7,990,080 bytes. An isolated `daemon --simulate` with a fresh configuration
+and no external session used 5,704 KiB RSS and accumulated zero CPU ticks
+over ten seconds at 100 ticks/s. This sample is below timer resolution.
+There are no new Cargo dependencies.
+
+Reproduce the following Unix-socket sample with
+`AFSUN_MEASURE_STREAM=1 cargo test --release --locked --bin afsun native_mock_measurements -- --nocapture`.
+It uses a synthetic USB inventory, real protocol and poll loop in the
+harness, and recorded key events in place of uinput. The producer and
+server share a test thread. CPU is thread CPU time divided by wall time.
+Each chunk has 64 alternating lowercase and uppercase letters, averaging
+three key transitions per character, excluding synchronization events.
+
+| Mode | Characters/s | Key events/s | CPU | Acceptance µs | First key µs | Cancel µs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Native | 16,397.8 | 49,193.3 | 35.95% | 171 | 325 | 13 |
+| Fixed 20 | 20.2 | 60.5 | 0.57% | 181 | 337 | 15 |
+| Fixed 100 | 97.7 | 293.0 | 2.70% | 184 | 345 | 16 |
+
+Native sent 769 chunks over approximately three seconds, including the first
+chunk of a fourth window. Budget is 256 × 64 characters per full window.
+Each paced run sent one chunk with no trailing wait. Acceptance and first
+key are median times from request start. Cancellation is a single request
+to closed reply with an accepted chunk pending. These figures exclude
+physical hardware, Bluetooth loss detection, application processing and
+model inference. These are simulated protocol measurements, not physical
+desktop typing speeds. See the release validation record for confirmed owner
+physical observations.
+
+## Ravi integration
+
+[Ravi](https://github.com/soroush-zendedel/ravi) is a separate, lightweight
+CPU-only GGUF inference engine. See its
+[v0.1.0-alpha.1 release](https://github.com/soroush-zendedel/ravi/releases/tag/v0.1.0-alpha.1).
+Ravi and Afsun can be installed and operated independently. Neither project
+automatically downloads, installs, or starts the other.
+
+First choose the intended enrolled physical device with `afsun discover`.
+Enable external keyboard access and choose it as the default streaming device.
+Set a supported layout and typing pace using the existing interfaces:
+
+```sh
+afsun external enable DEVICE_ID
+afsun external streaming DEVICE_ID default on
+afsun external streaming DEVICE_ID layout us
+afsun external streaming DEVICE_ID natural 12 20 80 300
+```
+
+For Standard Persian, select `layout fa` instead. These settings are also
+available under **Devices → selected device → External Access → Streaming**.
+Use the exact pace you want; for example `native` prioritizes throughput,
+`fixed 12` configures 12 characters per second, and Natural accepts a target
+rate, variation percentage, word pause, and sentence pause.
+
+Launch Ravi with Afsun output:
+
+```sh
+ravi -m model.gguf --output afsun
+ravi -m model.gguf --output afsun --afsun-layout fa
+```
+
+Compare Ravi's pending session in `afsun external status DEVICE_ID` and
+manually approve its code with `afsun external approve DEVICE_ID CODE`. Then
+focus the intended application. Adjust the pace through the streaming command
+or TUI while working, or revoke the session with `afsun external revoke
+DEVICE_ID`. Ravi receives producer-level backpressure from Afsun and can wait
+for output completion before continuing generation. An unrelated producer
+must cooperate with cancellation; Afsun does not automatically stop every
+producer's computation.
+
+The API permits one pending or active external session at a time and supports
+US English and Standard Persian text mappings. General Unicode input is not
+supported. The desktop's active keyboard layout must match Afsun's mapping;
+Afsun does not change the system layout. Keyboard events follow application
+focus, so physical and external input may interleave. A completion ACK means
+the requested output completed at the Afsun protocol boundary, not that the
+focused application processed it. Physical presence is not cryptographic
+client authentication. Linux and BlueZ determine hardware-disconnect detection
+latency, and revocation cannot undo input already delivered. Producers must
+cooperate with cancellation. Global keyboard output can operate focused
+applications, including terminals. Native throughput measurements are
+simulated and do not guarantee physical desktop typing speeds.
+
+For downgrade to beta.3, stop Afsun first and use a backup or reviewed copy
+with the newly introduced `streaming` settings removed. Beta.3 may reject the
+streaming table. Preserve the version 1 configuration and all unrelated
+device, profile, and permission settings; external access and new streaming
+permissions keep their safe defaults.

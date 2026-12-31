@@ -17,6 +17,10 @@ const HELP: &str = r#"afsun • Linux input remapper
   check --replay LOG              preview a saved raw dial trace offline
   inspect | doctor                 verify interface or check current access
   discover [--raw]                 input inventory or original USB remote paths
+  stream [ID] [--layout us|fa] [--start-delay SEC] [--demo]  type UTF-8 stdin or demo
+  external streaming ID default|stop-on-press|newline|tab on|off
+  external streaming ID layout us|fa
+  external streaming ID native | fixed CPS | natural CPS VAR_PERCENT WORD_MS SENTENCE_MS
   external enable ID [--allow-location-identity]   allow keyboard approval without a grab
   external disable ID              disable external access and end the session
   external status [ID]             inspect presence, requests and virtual keyboard
@@ -495,6 +499,7 @@ pub(crate) fn external(args: &[&str]) -> Result<String> {
         return Err("invalid external access argument".into());
     }
     match args {
+        ["streaming", _, ..] => daemon::device_command(&path()?, args),
         ["enable", id] => daemon::device_command(&path()?, &["external-enable", id]),
         ["enable", id, "--allow-location-identity"] => {
             eprintln!("{}", afsun::devices::LOCATION_WARNING);
@@ -503,7 +508,7 @@ pub(crate) fn external(args: &[&str]) -> Result<String> {
         ["disable", id] => daemon::device_command(&path()?, &["external-disable", id]),
         ["status"] | ["status", _] => Ok(daemon::external::summary(&external_status(args.get(1).copied())?)),
         ["approve", _, _] | ["revoke", _] => daemon::client(&format!("external {}",args.join(" "))),
-        _ => Err("usage: afsun external status [ID] | enable ID [--allow-location-identity] | disable ID | approve ID CODE | revoke ID".into()),
+        _ => Err("usage: afsun external status [ID] | streaming ID SETTING ... | enable ID [--allow-location-identity] | disable ID | approve ID CODE | revoke ID".into()),
     }
 }
 
@@ -520,6 +525,7 @@ pub fn run(args: &[String]) -> Result<()> {
                 .map(|part| (*part).to_owned())
                 .collect::<Vec<_>>(),
         )?,
+        ["stream", rest @ ..] => crate::stream::run(rest)?,
         ["external", rest @ ..] => println!("{}", external(rest)?),
         ["devices", rest @ ..] => {
             if matches!(rest, ["enable", _, "--allow-location-identity"]) {

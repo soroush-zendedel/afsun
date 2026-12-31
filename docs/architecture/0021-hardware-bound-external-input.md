@@ -32,6 +32,8 @@ connection check. It requires no evdev or hidraw acquisition, grab, keystroke
 observation, pairing, driver changes or new permissions. The live daemon
 still requires its usual uinput access. Simulation exposes no client socket.
 Ordinary remapping, if separately enabled, retains its existing device access.
+The optional text interruption policy in decision 0022 additionally needs
+a working press source on that device. Only the operator can enable it.
 
 - The same [managed verification](0004-managed-devices.md) checks model,
   identity, function and driver. Missing or duplicate evidence, incomplete
@@ -95,8 +97,9 @@ operator retains the approval path. Container enforcement remains external.
 **Global keyboard output can operate any focused application, including a
 terminal.** A client can indirectly type shell commands or invoke shortcuts.
 There is no focus restriction or application sandbox. Physical and virtual
-modifiers can interact at the desktop. Physical input does not automatically
-cancel a session. The protocol provides no input reading, commands (including
+modifiers can interact at the desktop. Ordinary keyboard grants ignore
+physical input. The operator can enable text interruption on the selected
+device. The protocol provides no input reading, commands (including
 named Bash), settings changes, raw event injection, profiles, timers, macro
 scheduling, pointer or stylus access. `--allow-bash` has no effect here.
 
@@ -105,11 +108,12 @@ scheduling, pointer or stylus access. `--allow-bash` has no effect here.
 Use a connected Unix stream with one UTF-8 JSON object per LF-terminated
 line. Wait for each reply. Keep the write side open. One client at a time
 may be pending or active across all devices. The daemon processes one frame
-per poll turn, holds at most one incomplete request, and schedules no
-external actions. Maximum line length is 2048 bytes including LF. Coalesced
+per poll turn and holds at most one incomplete request. Keyboard operations
+are synchronous. [Native text streaming](0022-native-text-streaming.md) adds
+a separate text grant with one bounded chunk and two ordered replies. Maximum line length is 2048 bytes including LF. Coalesced
 requests are rejected. The kernel socket buffers are bounded. Replies are
 nonblocking. Slow readers lose their grant. The daemon allows 32 parsed
-operations per one-second window across connections. Close and cancel are
+keyboard and control operations per one-second window across connections. Close and cancel are
 always available. Pending clients expire 60 seconds after acceptance.
 
 A sample exchange uses the fixture ID above. Send

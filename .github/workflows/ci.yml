@@ -72,6 +72,13 @@ jobs:
               test_keyboard_stream.StreamingTests.test_sigterm_while_waiting_for_stdin_releases_session
           done
 
+      - name: Repeat native text lifecycle on both scheduling priorities
+        run: |
+          for attempt in 1 2 3; do
+            cargo test --locked native_text
+            nice -n 10 cargo test --locked native_text -- --test-threads=1
+          done
+
       - name: Run complete project check
         run: make check
 

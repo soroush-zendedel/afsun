@@ -1,6 +1,7 @@
 //! One connection, one human approval, one independently owned keyboard.
 //! The daemon poll thread serializes control operations, hotplug and output.
 use super::{SocketGuard, remove_stale_socket, stopping};
+use afsun::streaming::{CHUNKS_PER_SECOND, Layout, MAX_CHARS, Settings};
 use afsun::{
     Result,
     config::Config,
@@ -13,6 +14,7 @@ use afsun::{
     output::uinput::Keyboard,
 };
 use evdev::KeyCode;
+mod text;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -30,6 +32,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use text::Stream;
 
 const MAX_LINE: usize = 2048;
 const REQUESTS: u32 = 32;
@@ -48,13 +51,37 @@ struct Message {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
-    Open { device: String, capability: String },
-    Capabilities { session: String },
-    Tap { session: String, key: String },
-    Press { session: String, key: String },
-    Release { session: String, key: String },
-    Shortcut { session: String, keys: String },
-    ReleaseAll { session: String },
+    Open {
+        device: Option<String>,
+        capability: String,
+        layout: Option<Layout>,
+    },
+    Text {
+        session: String,
+        text: String,
+    },
+    Capabilities {
+        session: String,
+    },
+    Tap {
+        session: String,
+        key: String,
+    },
+    Press {
+        session: String,
+        key: String,
+    },
+    Release {
+        session: String,
+        key: String,
+    },
+    Shortcut {
+        session: String,
+        keys: String,
+    },
+    ReleaseAll {
+        session: String,
+    },
     Cancel {},
     Close {},
 }
@@ -75,7 +102,7 @@ fn verify(cfg: &Config, snapshot: &Inventory, id: &str) -> Option<Presence> {
     let saved = cfg.devices.iter().flatten().find(|d| d.id == id);
     let device = devices::resolve(snapshot, id).ok()?;
     let current = driver(device).ok()?;
-    if saved.is_some_and(|d| d.driver != current) {
+    if saved?.driver != current {
         return None;
     }
     let mut interfaces = device
@@ -178,20 +205,25 @@ impl Grant {
             if keys.iter().any(|k| self.held.contains(k)) {
                 return Err("already_held");
             }
-            let start = self.held.len();
-            for key in keys {
-                self.held.push(key);
-                self.send(&[Event::Key(key, true)])?;
-            }
-            if !matches!(request, Press { .. }) {
-                while self.held.len() > start {
-                    let key = *self.held.last().unwrap();
-                    self.send(&[Event::Key(key, false)])?;
-                    self.held.pop();
-                }
-            }
+            self.chord(keys, matches!(request, Press { .. }))?;
         }
         Ok(json!({}))
+    }
+
+    fn chord(&mut self, keys: Vec<KeyCode>, hold: bool) -> Check<()> {
+        let start = self.held.len();
+        for key in keys {
+            self.held.push(key);
+            self.send(&[Event::Key(key, true)])?;
+        }
+        if !hold {
+            while self.held.len() > start {
+                let key = *self.held.last().unwrap();
+                self.send(&[Event::Key(key, false)])?;
+                self.held.pop();
+            }
+        }
+        Ok(())
     }
 }
 
@@ -232,6 +264,7 @@ impl Link {
 }
 
 struct Binding {
+    stream: Option<Stream>,
     link: Option<Link>,
     device: String,
     presence: Presence,
@@ -331,6 +364,14 @@ fn monotonic_ns() -> u64 {
 pub(crate) struct Status {
     pub device: String,
     pub enabled: bool,
+    #[serde(default)]
+    pub streaming: Settings,
+    #[serde(default)]
+    pub capability: Option<String>,
+    #[serde(default)]
+    pub stream_layout: Option<Layout>,
+    #[serde(default)]
+    pub pending_chars: usize,
     pub presence: String,
     pub authorization: String,
     pub virtual_keyboard: String,
@@ -343,7 +384,7 @@ pub(crate) struct Status {
 impl Status {
     pub fn describe(&self) -> String {
         format!(
-            "External access · {}\nPhysical presence · {}\nAuthorization · {}{}\nVirtual keyboard · {}\nExternal sessions · {}{}",
+            "External access · {}\nPhysical presence · {}\nAuthorization · {}{}\nVirtual keyboard · {}\nExternal sessions · {}{}\nStreaming · {}\nRequest · {} · in flight {} characters",
             if self.enabled {
                 "keyboard allowed"
             } else {
@@ -359,7 +400,13 @@ impl Status {
             self.sessions,
             self.peer_pid
                 .map(|pid| format!(" · client PID {pid}"))
-                .unwrap_or_default()
+                .unwrap_or_default(),
+            self.streaming.describe(),
+            match self.stream_layout {
+                Some(layout) => format!("text ({layout:?})"),
+                None => self.capability.clone().unwrap_or_else(|| "none".into()),
+            },
+            self.pending_chars
         )
     }
 }
@@ -429,11 +476,27 @@ impl Server {
     }
 
     pub fn configure(&mut self, cfg: &Config, live: bool) {
-        if self
-            .binding()
-            .is_some_and(|b| !cfg.external_keyboard.contains(&b.device))
-        {
+        if self.binding().is_some_and(|b| {
+            !cfg.external_keyboard.contains(&b.device)
+                || b.stream
+                    .as_ref()
+                    .is_some_and(|s| s.policy_changed(cfg, &b.device))
+        }) {
             self.end(Err(REVOKED));
+        }
+        if let Some(b) = self.client.as_mut().and_then(|c| c.binding.as_mut())
+            && let Some(s) = &mut b.stream
+        {
+            let pace = cfg
+                .streaming
+                .get(&b.device)
+                .copied()
+                .unwrap_or_default()
+                .pace;
+            if s.settings.pace != pace {
+                s.settings.pace = pace;
+                s.due = Instant::now().max(s.window);
+            }
         }
         self.cleanup
             .retain(|id, _| cfg.external_keyboard.contains(id));
@@ -554,6 +617,20 @@ impl Server {
                 };
                 let device_is_bluetooth = device.starts_with("0005-");
                 Status {
+                    streaming: cfg.streaming.get(&device).copied().unwrap_or_default(),
+                    capability: binding.map(|b| {
+                        if b.stream.is_some() {
+                            "text"
+                        } else {
+                            "keyboard"
+                        }
+                        .into()
+                    }),
+                    stream_layout: binding
+                        .and_then(|b| b.stream.as_ref().map(|s| s.settings.layout)),
+                    pending_chars: binding
+                        .and_then(|b| b.stream.as_ref())
+                        .map_or(0, |s| s.queue.len()),
                     last_cleanup: self.cleanup.get(&device).cloned(),
                     device,
                     enabled,
@@ -600,7 +677,8 @@ impl Server {
         {
             return Err("no matching pending keyboard request".into());
         }
-        self.check(cfg, inventory::scan_sysfs(&self.root).ok().as_ref());
+        let snapshot = inventory::scan_sysfs(&self.root).ok();
+        self.check(cfg, snapshot.as_ref());
         match self.link_ready() {
             Ok(true) => (),
             Ok(false) => return Err("Bluetooth verification pending, retry approval".into()),
@@ -610,7 +688,18 @@ impl Server {
             }
         }
         let client = self.client.as_mut().ok_or(REVOKED)?;
+        let binding = client.binding.as_mut().unwrap();
+        let mut data = if let Some(stream) = &mut binding.stream {
+            if let Err(error) = stream.monitor(snapshot.as_ref().ok_or(REVOKED)?, id) {
+                self.end(Err(error));
+                return Err(error.into());
+            }
+            stream.capabilities()
+        } else {
+            json!({"capabilities":["keyboard"]})
+        };
         let session = nonce()?;
+        data["session"] = json!(session);
         let emit = match (self.create)() {
             Ok(emit) => emit,
             Err(error) => {
@@ -623,10 +712,7 @@ impl Server {
             held: vec![],
             emit,
         });
-        if let Err(error) = reply(
-            &mut client.socket,
-            Ok(json!({"session":session,"capabilities":["keyboard"]})),
-        ) {
+        if let Err(error) = reply(&mut client.socket, Ok(data)) {
             self.end(Err(error));
             return Err(error.into());
         }
@@ -646,7 +732,7 @@ impl Server {
         }
     }
 
-    pub fn polls(&self) -> [libc::pollfd; 2] {
+    pub fn polls(&self) -> [libc::pollfd; 3] {
         let poll = |fd| libc::pollfd {
             fd,
             events: libc::POLLIN | libc::POLLRDHUP,
@@ -659,11 +745,21 @@ impl Server {
                     .map_or(-1, |e| e.listener.as_raw_fd()),
             ),
             poll(self.client.as_ref().map_or(-1, |c| c.socket.as_raw_fd())),
+            poll(
+                self.binding()
+                    .and_then(|b| b.stream.as_ref()?.observer.as_ref())
+                    .map_or(-1, AsRawFd::as_raw_fd),
+            ),
         ]
     }
 
     pub fn service(&mut self, cfg: &Config, ready: &[libc::pollfd]) {
         self.expire();
+        if ready[2].revents != 0
+            && let Err(error) = self.observe(ready[2].revents)
+        {
+            self.end(Err(error));
+        }
         if let Some(client) = &mut self.client
             && ready[1].revents != 0
         {
@@ -680,6 +776,11 @@ impl Server {
                     Err(error) => self.end(Err(error)),
                 }
             }
+        }
+        if ready[1].revents == 0
+            && let Err(error) = self.advance(cfg, Instant::now())
+        {
+            self.end(Err(error));
         }
         if ready[0].revents != 0
             && let Some(endpoint) = &self.endpoint
@@ -708,14 +809,29 @@ impl Server {
             self.remaining = REQUESTS;
             self.window = Instant::now();
         }
-        self.remaining = self.remaining.checked_sub(1).ok_or("rate_limit")?;
-        if let Request::Open { device, capability } = request {
+        if !matches!(request, Request::Text { .. }) {
+            self.remaining = self.remaining.checked_sub(1).ok_or("rate_limit")?;
+        }
+        if let Request::Open {
+            device,
+            capability,
+            layout,
+        } = request
+        {
             if self.binding().is_some() {
                 return Err("already_open");
             }
-            if capability != "keyboard" {
-                return Err("capability_denied");
-            }
+            let device = match (capability.as_str(), device) {
+                ("keyboard", Some(id)) if layout.is_none() => id,
+                ("text", Some(id)) => id,
+                ("text", None) => cfg
+                    .streaming
+                    .iter()
+                    .find(|(_, s)| s.default_device)
+                    .map(|(id, _)| id.clone())
+                    .ok_or("no_default_device")?,
+                _ => return Err("capability_denied"),
+            };
             if !cfg.external_keyboard.contains(&device) {
                 return Err("disabled");
             }
@@ -723,6 +839,13 @@ impl Server {
                 .ok()
                 .and_then(|s| verify(cfg, &s, &device))
                 .ok_or("device_unavailable")?;
+            if capability == "text"
+                && cfg.streaming.get(&device).is_some_and(|s| s.stop_on_press)
+                && presence.driver == "usb-mouse"
+            {
+                return Err("press_monitor_unavailable");
+            }
+            let stream = (capability == "text").then(|| Stream::new(cfg, &device, layout));
             let link = if let Some(address) = presence.bluetooth.clone() {
                 if self
                     .observer
@@ -748,6 +871,7 @@ impl Server {
             let approval = nonce()?;
             let client = self.client.as_mut().unwrap();
             client.binding = Some(Binding {
+                stream,
                 link,
                 device,
                 presence,
@@ -771,6 +895,22 @@ impl Server {
             return Err(REVOKED);
         }
         let client = self.client.as_mut().unwrap();
+        let b = client.binding.as_mut().unwrap();
+        if let Some(stream) = &mut b.stream {
+            let session = &b.grant.as_ref().unwrap().session;
+            let response = match request {
+                Request::Capabilities { session: id } | Request::Text { session: id, .. }
+                    if id != *session =>
+                {
+                    return Err("stale_session");
+                }
+                _ if !stream.queue.is_empty() => return Err("queue_full"),
+                Request::Capabilities { .. } => stream.capabilities(),
+                Request::Text { text, .. } => stream.accept(&text, Instant::now())?,
+                _ => return Err("capability_denied"),
+            };
+            return reply(&mut client.socket, Ok(response));
+        }
         let data = client
             .binding
             .as_mut()

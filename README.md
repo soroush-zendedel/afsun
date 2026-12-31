@@ -1,4 +1,4 @@
-# Afsun v0.1.0-beta.3 — Make every button programmable.
+# Afsun v0.2.0-beta.1 — Human Rhythm
 
 A programmable input remapper and automation engine for Linux.
 
@@ -8,12 +8,13 @@ backwards, repeat an action while a control is held, or run a short input
 sequence from one press. Afsun is terminal-first and runs as an ordinary user
 after explicit device permission setup.
 
-[**Download Afsun v0.1.0-beta.3**](https://github.com/soroush-zendedel/afsun/releases/tag/v0.1.0-beta.3)
+[**Download Afsun v0.2.0-beta.1**](https://github.com/soroush-zendedel/afsun/releases/tag/v0.2.0-beta.1)
 
-The first beta brings Afsun's Linux input remapping and automation features
-together with independent device profiles, macros, cycles, repeat, named
-command execution, and optional native notifications. Hardware-bound external
-keyboard access remains explicitly experimental.
+This minor release adds native text streaming to Afsun's Linux input
+remapping and automation features. It preserves independent device profiles,
+macros, cycles, repeat, named command execution, and optional native
+notifications. The external input API remains experimental and manually
+authorized.
 
 **Physical presence. Programmable access.**
 
@@ -121,10 +122,10 @@ documented in [the operator guide](docs/usage.md#status-and-device-health).
 
 Binary archives and Debian packages are published on the
 [Afsun GitHub Releases page](https://github.com/soroush-zendedel/afsun/releases).
-The v0.1.0-beta.3 release provides x86_64 and AArch64 Linux archives and
+The v0.2.0-beta.1 release provides x86_64 and AArch64 Linux archives and
 Debian packages, plus SHA-256 checksums. See the
-[beta.3 release notes](docs/releases/v0.1.0-beta.3.md) and
-[validation record](docs/releases/v0.1.0-beta.3-validation.md).
+[Human Rhythm release notes](docs/releases/v0.2.0-beta.1.md) and
+[validation record](docs/releases/v0.2.0-beta.1-validation.md).
 
 For the user-local archive, download the matching x86_64 or AArch64 archive,
 verify it against SHA256SUMS, extract it, then run install.sh as your regular
@@ -293,17 +294,85 @@ preserves the observed output. Models remain optional content producers.
 Afsun has no AI framework or model runtime dependency.
 
 Only one pending or active external session and only keyboard output are
-supported. The streaming mapping is ASCII/US-QWERTY, with explicit newline
-and tab options. Unicode/Persian, external pointer/stylus and generic Bluetooth
+supported. The Python streaming example maps ASCII/US-QWERTY, with explicit
+newline and tab options. General Unicode, external pointer/stylus and generic Bluetooth
 keyboard authorization remain future work. Bluetooth presence depends on the
 verified supported topology and Linux/BlueZ detection. Delivered text cannot
 be undone. No automatic reauthorization is provided.
+
+### Native text streaming
+
+> Don't print the model's output. Type it.
+>
+> The machine should adapt to the rhythm of the human, not require the human to adapt to the machine.
+
+An authorized local application can send bounded UTF-8 text chunks directly
+over a Unix-domain socket. Afsun maps English US or Standard Persian to key
+chords and owns timing, releases and cancellation. Native mode prioritizes
+reliable throughput; Fixed mode uses a configured character rate; Natural mode
+adds configurable timing variation and pauses for a human-readable,
+collaborative communication rhythm. The user controls authorization, pace and
+revocation. This is not a means of impersonation or bypassing security or
+automation detection.
+
+With the daemon running and a verified external keyboard permission as
+above, try a short demo in an **empty editor**. Use the actual enrolled ID.
+
+```sh
+afsun external streaming DEVICE_ID default on
+afsun stream --demo
+# In another terminal, inspect and compare the code, then approve
+afsun external status DEVICE_ID
+afsun external approve DEVICE_ID CODE
+# Focus the editor within eight seconds
+```
+
+The default is US with no artificial typing delays. Match the desktop layout
+before starting. Try `afsun stream --layout fa --demo` for Persian, or
+`printf 'Hello' | afsun stream` for stdin. Each invocation needs approval.
+Under **Devices → External Access → Streaming** set a slower pace or opt in
+to interruption by the selected device. Use `afsun external revoke DEVICE_ID`
+to stop. See the [operator guide](docs/usage.md#native-text-streaming),
+[wire protocol](docs/architecture/0022-native-text-streaming.md) and
+[direct Rust example](examples/native_stream.rs).
 
 Physical presence is not cryptographic device authentication. Same-user
 processes are not inherently isolated. Global keys affect the focused app and
 can indirectly enter shell commands. Use an empty editor, never a sensitive
 application. Read the [beta.3 security limitations](docs/releases/v0.1.0-beta.3.md)
 before opting in.
+
+### Ravi integration
+
+[Ravi](https://github.com/soroush-zendedel/ravi) is a separate, lightweight
+CPU-only GGUF inference engine. Ravi and Afsun are independently installable;
+neither downloads, installs, or starts the other. Ravi can send generated text
+to Afsun with:
+
+```sh
+ravi -m model.gguf --output afsun
+ravi -m model.gguf --output afsun --afsun-layout fa
+```
+
+The operator enrolls and authorizes the intended physical device, enables its
+external access and selects it as the default streaming device, sets the
+keyboard layout and pace, and launches Ravi. The operator then compares and
+manually approves the external session, focuses the intended application, and
+can change the typing speed or revoke access at any time. Ravi receives
+backpressure from Afsun and can wait for output completion before continuing
+generation. This cooperation does not make every independent producer stop
+computing automatically. See the [Ravi integration workflow](docs/usage.md#ravi-integration).
+
+The API supports one pending or active external session at a time, US English
+and Standard Persian mappings, and no general Unicode input. Match the
+desktop's active layout; Afsun does not change it. Keyboard events follow
+application focus and may interleave with physical input. A completion ACK
+does not guarantee application processing. Physical presence is not
+cryptographic client authentication, disconnect detection depends on Linux
+and BlueZ, and revocation cannot undo delivered input. Producers must
+cooperate with cancellation. Global keyboard output can operate focused
+applications, including terminals. Native throughput measurements use
+simulation and are not physical desktop typing-speed guarantees.
 
 ## Earlier release notes
 

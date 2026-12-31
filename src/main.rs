@@ -10,6 +10,7 @@ mod daemon;
 mod notifications;
 mod permissions;
 mod status;
+mod stream;
 mod tui;
 mod wheel;
 mod wizard;

@@ -57,7 +57,7 @@ trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 bundle="$tmp/afsun-v${version}-linux-${machine_arch}"
 run_or_fail "extract archive $archive" tar -xzf "$archive" -C "$tmp"
 
-for path in afsun README.md usage.md config.toml LICENSE THIRD_PARTY_NOTICES.md install.sh uninstall.sh docs/architecture/0018-sequential-macros.md docs/architecture/0019-command-script-manager.md docs/architecture/0020-native-notifications.md docs/architecture/0021-hardware-bound-external-input.md docs/examples/external_keyboard.py docs/examples/keyboard_stream.py docs/examples/demo_text_producer.py docs/examples/llm_stream_producer.py docs/releases/v0.1.0-beta.1.md docs/releases/v0.1.0-beta.1-validation.md docs/releases/v0.1.0-beta.2.md docs/releases/v0.1.0-beta.2-validation.md docs/releases/v0.1.0-beta.3.md docs/releases/v0.1.0-beta.3-validation.md docs/releases/v0.1.0-alpha.3.md docs/releases/v0.1.0-alpha.3-validation.md; do
+for path in afsun README.md usage.md config.toml LICENSE THIRD_PARTY_NOTICES.md install.sh uninstall.sh docs/architecture/0018-sequential-macros.md docs/architecture/0019-command-script-manager.md docs/architecture/0020-native-notifications.md docs/architecture/0021-hardware-bound-external-input.md docs/architecture/0022-native-text-streaming.md docs/examples/external_keyboard.py docs/examples/keyboard_stream.py docs/examples/demo_text_producer.py docs/examples/llm_stream_producer.py docs/examples/native_stream.rs docs/releases/v0.1.0-beta.1.md docs/releases/v0.1.0-beta.1-validation.md docs/releases/v0.1.0-beta.2.md docs/releases/v0.1.0-beta.2-validation.md docs/releases/v0.1.0-beta.3.md docs/releases/v0.1.0-beta.3-validation.md docs/releases/v0.2.0-beta.1.md docs/releases/v0.2.0-beta.1-validation.md docs/releases/v0.1.0-alpha.3.md docs/releases/v0.1.0-alpha.3-validation.md; do
     check_file "archive member $path" "$bundle/$path"
 done
 for path in afsun install.sh uninstall.sh; do
@@ -95,8 +95,10 @@ for path in "./usr/bin/afsun" "./usr/share/afsun/config.toml" \
     "./usr/share/doc/afsun/architecture/0018-sequential-macros.md" \
     "./usr/share/doc/afsun/architecture/0019-command-script-manager.md" \
     "./usr/share/doc/afsun/architecture/0021-hardware-bound-external-input.md" \
+    "./usr/share/doc/afsun/architecture/0022-native-text-streaming.md" \
     "./usr/share/doc/afsun/examples/keyboard_stream.py" \
     "./usr/share/doc/afsun/examples/llm_stream_producer.py" \
+    "./usr/share/doc/afsun/examples/native_stream.rs" \
     "./usr/share/doc/afsun/examples/demo_text_producer.py" \
     "./usr/share/doc/afsun/examples/external_keyboard.py" \
     "./usr/share/doc/afsun/architecture/0020-native-notifications.md" \
@@ -106,6 +108,8 @@ for path in "./usr/bin/afsun" "./usr/share/afsun/config.toml" \
     "./usr/share/doc/afsun/docs/releases/v0.1.0-beta.2.md" \
     "./usr/share/doc/afsun/docs/releases/v0.1.0-beta.3-validation.md" \
     "./usr/share/doc/afsun/docs/releases/v0.1.0-beta.3.md" \
+    "./usr/share/doc/afsun/docs/releases/v0.2.0-beta.1-validation.md" \
+    "./usr/share/doc/afsun/docs/releases/v0.2.0-beta.1.md" \
     "./usr/share/doc/afsun/docs/releases/v0.1.0-alpha.3-validation.md" \
     "./usr/share/doc/afsun/docs/releases/v0.1.0-alpha.3.md" \
     "./usr/share/doc/afsun/copyright"; do
@@ -123,7 +127,7 @@ observed=$("$bundle/afsun" --version) || fail "cannot read archive executable ve
 check_equal "archive executable version" "afsun $version" "$observed"
 observed=$("$deb_binary" --version) || fail "cannot read Debian executable version"
 check_equal "Debian executable version" "afsun $version" "$observed"
-for example in external_keyboard.py keyboard_stream.py demo_text_producer.py llm_stream_producer.py; do
+for example in external_keyboard.py keyboard_stream.py demo_text_producer.py llm_stream_producer.py native_stream.rs; do
     run_or_fail "archive example contents $example" cmp "examples/$example" "$bundle/docs/examples/$example"
     run_or_fail "Debian example contents $example" cmp "examples/$example" "$tmp/deb-root/usr/share/doc/afsun/examples/$example"
 done
