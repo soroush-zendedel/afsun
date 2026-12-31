@@ -1014,6 +1014,7 @@ impl Session {
                             | "profile-disable-binding"
                             | "profile-repeat"
                             | "profile-setting"
+                            | "profile-dial-create"
                             | "profile-cycle"
                             | "profile-cycle-repeat"
                             | "profile-cycle-config"

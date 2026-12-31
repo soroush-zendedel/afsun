@@ -2143,6 +2143,128 @@ fn device_profiles_screen(row: &DeviceRow) -> Result<()> {
     }
 }
 
+fn typing_speed_mode_setup(row: &DeviceRow) -> Result<()> {
+    let path = cli::path()?;
+    let cfg = if path.exists() {
+        Config::load(&path)?
+    } else {
+        Config::initial()?
+    };
+    let saved = cfg
+        .devices
+        .as_ref()
+        .and_then(|devices| devices.iter().find(|device| device.id == row.id))
+        .ok_or("device is not saved")?;
+    let profiles = if saved.profile_order.is_empty() {
+        cfg.profiles
+            .iter()
+            .map(|profile| profile.name.clone())
+            .collect::<Vec<_>>()
+    } else {
+        saved.profile_order.clone()
+    };
+    let mut choices = profiles.clone();
+    choices.push("Cancel".into());
+    let Some(index) = menu(
+        "Create Typing Speed dial mode",
+        format!(
+            "Add actions to one shared profile for {}. Existing modes and bindings stay in place.",
+            row.name
+        ),
+        &choices,
+    )?
+    else {
+        return Ok(());
+    };
+    let Some(profile) = profiles.get(index) else {
+        return Ok(());
+    };
+
+    match daemon::device_command(&path, &["profile-dial-create", &row.id, profile]) {
+        Ok(message) => show("Typing Speed mode ready", message),
+        Err(error) => {
+            show("Typing Speed mode preserved", error.to_string());
+            return Ok(());
+        }
+    }
+
+    let refreshed = Config::load(&path)?;
+    let saved = refreshed
+        .devices
+        .as_ref()
+        .and_then(|devices| devices.iter().find(|device| device.id == row.id))
+        .ok_or("device is not saved")?;
+    let mut conflicts = Vec::new();
+    for control in ["+", "-"] {
+        if let Some(action) = saved.bindings.get(control) {
+            conflicts.push(("device-wide", control, action.as_str()));
+        }
+        if let Some(action) = saved
+            .profile_overrides
+            .get(profile)
+            .and_then(|override_| override_.bindings.get(control))
+        {
+            conflicts.push(("profile-specific", control, action.as_str()));
+        }
+    }
+    if !conflicts.is_empty() {
+        let details = conflicts
+            .iter()
+            .map(|(scope, control, action)| format!("{scope} {control} → {action}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        show(
+            "Existing dial overrides take precedence",
+            format!("The new mode is intact, but these overrides shadow its actions:\n{details}"),
+        );
+        let summary = conflicts
+            .iter()
+            .map(|(scope, control, _)| format!("{scope} {control}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if !confirm(&format!(
+            "Remove {summary} so this device uses profile dial actions? This changes those controls across this device's dial modes."
+        ))? {
+            show(
+                "Overrides preserved",
+                "Typing Speed was created but not selected. Reopen this option to resolve the listed overrides and select the mode.",
+            );
+            return Ok(());
+        }
+        for (scope, control, _) in conflicts {
+            let result = if scope == "device-wide" {
+                daemon::device_command(&path, &["unbind", &row.id, control])
+            } else {
+                daemon::device_command(&path, &["profile-unbind", &row.id, profile, control])
+            };
+            if let Err(error) = result {
+                show("Override resolution stopped", error.to_string());
+                return Ok(());
+            }
+        }
+    }
+
+    if confirm(&format!(
+        "Select Typing Speed for {} when it uses profile {profile}?",
+        row.name
+    ))? {
+        match daemon::device_command(
+            &path,
+            &[
+                "profile-setting",
+                &row.id,
+                profile,
+                "dial",
+                afsun::devices::TYPING_SPEED_DIAL_MODE,
+            ],
+        ) {
+            Ok(message) => show("Typing Speed selected", message),
+            Err(error) => show("Mode selection failed", error.to_string()),
+        }
+    }
+    Ok(())
+}
+
 fn device_settings_screen(row: &DeviceRow) -> Result<()> {
     let remote = row.driver.as_deref().is_some_and(|driver| {
         driver == afsun::hardware::RemoteDriver::ID
@@ -2151,6 +2273,7 @@ fn device_settings_screen(row: &DeviceRow) -> Result<()> {
     let mut options = Vec::new();
     if remote {
         options.push("Select dial mode".into());
+        options.push("Create Typing Speed dial mode for profile".into());
     }
     if remote || row.driver.as_deref() == Some(afsun::hardware::mouse::Mouse::ID) {
         options.push("Configure reversal filter".into());
@@ -2177,6 +2300,10 @@ fn device_settings_screen(row: &DeviceRow) -> Result<()> {
                 Ok(_) => {}
                 Err(error) => show("Device setting failed", error.to_string()),
             },
+            "Create Typing Speed dial mode for profile" => {
+                typing_speed_mode_setup(row)?;
+                return Ok(());
+            }
             "Configure reversal filter" => {
                 let Some(value) = line("Reversal window in ms, or 'inherit': ")? else {
                     continue;

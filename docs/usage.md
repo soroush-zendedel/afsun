@@ -2556,24 +2556,36 @@ The saved pace above is the starting pace for a session. These internal
 actions adjust only the active text session; they do not write device
 settings. Use `stream.speed_up`, `stream.speed_down`, `stream.native_speed`,
 and `stream.cancel` on any enabled controller, including a controller other
-than the device authorizing the text session. With a dial, create and select
-a dedicated mode so existing bindings remain intact:
+than the device authorizing the text session. Dial modes belong to profiles.
+`afsun dial list` lists modes in the CLI's active profile; **Select dial mode**
+reloads configuration and lists modes in the selected device's resolved
+profile. This is profile-scoped enumeration, not stale TUI state, so the lists
+can differ when the profiles differ.
+
+For a managed device, create the mode in its intended assigned profile and
+select it for that device/profile:
 
 ```sh
-afsun dial create typing-speed
-afsun dial activate typing-speed
-afsun bind + stream.speed_up
-afsun bind - stream.speed_down
-afsun save
+afsun devices profile-dial-create DEVICE_ID PROFILE
+afsun devices profile-setting DEVICE_ID PROFILE dial typing-speed
 ```
 
-The commands explicitly replace the `+` and `-` actions in the selected dial
-mode. The equivalent TUI path is **Profiles & Groups → Dial modes → Create**,
-then **Devices → selected device → Select dial mode** and **Bindings → + / -
-→ Edit action**. On configurations without managed devices, select it under
-**Profiles & Groups → Dial modes** instead. For a programmable button, edit
-its row in **Bindings** and choose an action from the internal action list.
-No existing binding changes until the operator edits and saves them.
+Creation adds `typing-speed` with clockwise `stream.speed_up` and
+counterclockwise `stream.speed_down`. It is safe to repeat. If that mode name
+already has customized actions, creation reports the conflict and preserves
+the mode. The TUI path is **Devices → selected device → Settings → Create
+Typing Speed dial mode for profile**; choose the intended profile, then
+confirm selecting the new mode. This flow refreshes the device screen after
+the settings apply.
+
+The TUI reports device-wide or profile-specific `+`/`-` overrides that shadow
+the mode actions and asks before removing them. Removing such an override
+changes that device's behavior in every dial mode in its scope. Leave it in
+place to preserve the existing behavior, or explicitly remove only the
+conflicting direction with `afsun devices unbind DEVICE_ID +` or
+`afsun devices profile-unbind DEVICE_ID PROFILE +` (and likewise for `-`).
+For a programmable button, edit its row in **Bindings** and choose a stream
+action. Existing bindings are not replaced automatically.
 
 Each dial turn changes Fixed or Natural by one character per second, clamped
 to 1–1000. Natural keeps its configured variation and word/sentence pauses.
