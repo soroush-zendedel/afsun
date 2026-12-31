@@ -464,6 +464,7 @@ impl Session {
         since: Instant,
         simulate: bool,
         key: &str,
+        stream_actions: &mut Vec<String>,
     ) -> Result<Vec<Event>> {
         Self::press_at(
             engine,
@@ -471,6 +472,7 @@ impl Session {
             since.elapsed().as_micros().min(u128::from(u64::MAX)) as u64,
             simulate,
             key,
+            stream_actions,
         )
     }
 
@@ -480,19 +482,34 @@ impl Session {
         now_us: u64,
         simulate: bool,
         key: &str,
+        stream_actions: &mut Vec<String>,
     ) -> Result<Vec<Event>> {
         let p = &engine.cfg.profiles[engine.indices().0];
         let context = format!("{}/{}/{}", p.name, p.group, p.mode);
         let Some((binding, events)) = engine.activate(key, now_us)? else {
             return Ok(vec![]);
         };
-        let status = commands.dispatch(&binding, simulate);
+        let status = Self::dispatch_binding(commands, &binding, simulate, stream_actions);
         if engine.cfg.log_limit != 0
             && let Err(e) = crate::activity::record(&context, key, &binding, status)
         {
             eprintln!("history unavailable: {e}");
         }
         Ok(events)
+    }
+
+    fn dispatch_binding(
+        commands: &mut crate::activity::Commands,
+        binding: &str,
+        simulate: bool,
+        stream_actions: &mut Vec<String>,
+    ) -> &'static str {
+        if let Some(action) = binding.strip_prefix("stream.") {
+            stream_actions.push(action.to_owned());
+            "runtime"
+        } else {
+            commands.dispatch(binding, simulate)
+        }
     }
 
     fn emit(&mut self, events: Vec<Event>) -> Result<String> {
@@ -997,6 +1014,7 @@ impl Session {
                             | "profile-disable-binding"
                             | "profile-repeat"
                             | "profile-setting"
+                            | "profile-dial-create"
                             | "profile-cycle"
                             | "profile-cycle-repeat"
                             | "profile-cycle-config"
@@ -1233,8 +1251,14 @@ impl Session {
             ["tap" | "press" | "release", key] if self.output.is_none() => {
                 let mut events = vec![];
                 if words[0] != "release" {
-                    events =
-                        Self::press(&mut self.engine, &mut self.commands, self.since, true, key)?
+                    events = Self::press(
+                        &mut self.engine,
+                        &mut self.commands,
+                        self.since,
+                        true,
+                        key,
+                        &mut vec![],
+                    )?
                 }
                 if words[0] != "press" {
                     events.extend(self.engine.up(key))
@@ -1473,13 +1497,16 @@ impl Session {
         let before = Self::selection(&self.engine);
         let failures_before = self.commands.failure_count();
         let launches_before = self.commands.launch_count();
+        let mut stream_actions = Vec::new();
         let events = Self::map_inputs(
             &mut self.engine,
             &mut self.commands,
             self.since,
             self.output.is_none(),
             inputs,
+            &mut stream_actions,
         )?;
+        self.apply_stream_actions(stream_actions);
         let after = Self::selection(&self.engine);
         for (changed, enabled, key, body) in [
             (
@@ -1524,12 +1551,21 @@ impl Session {
         }
         Ok(events)
     }
+    fn apply_stream_actions(&mut self, actions: Vec<String>) {
+        for action in actions {
+            if let Some((title, body)) = self.external.rhythm_action(&action) {
+                self.notifications
+                    .event("stream-rhythm", title, &body, true);
+            }
+        }
+    }
     fn map_inputs(
         engine: &mut Engine,
         commands: &mut crate::activity::Commands,
         since: Instant,
         simulate: bool,
         inputs: Vec<Input>,
+        stream_actions: &mut Vec<String>,
     ) -> Result<Vec<Event>> {
         let mut events = vec![];
         for input in inputs {
@@ -1542,14 +1578,21 @@ impl Session {
                     .saturating_duration_since(since)
                     .as_micros()
                     .min(u128::from(u64::MAX)) as u64;
-                events.extend(Self::press_at(engine, commands, now_us, simulate, key)?);
+                events.extend(Self::press_at(
+                    engine,
+                    commands,
+                    now_us,
+                    simulate,
+                    key,
+                    stream_actions,
+                )?);
                 continue;
             }
             if let Input::PointerFrame(frame) = input {
                 let now_us = since.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
                 let (actions, batch) = engine.pointer_frame_at(frame, now_us)?;
                 for action in actions {
-                    commands.dispatch(&action, simulate);
+                    Self::dispatch_binding(commands, &action, simulate, stream_actions);
                 }
                 events.extend(batch);
                 continue;
@@ -1562,14 +1605,21 @@ impl Session {
             ) {
                 let (action, batch) = engine.keyboard(input, since.elapsed().as_micros() as u64)?;
                 if let Some(action) = action {
-                    commands.dispatch(&action, simulate);
+                    Self::dispatch_binding(commands, &action, simulate, stream_actions);
                 }
                 events.extend(batch);
                 continue;
             }
             let (key, down) = binding(input)?;
             if down {
-                events.extend(Self::press(engine, commands, since, simulate, key)?);
+                events.extend(Self::press(
+                    engine,
+                    commands,
+                    since,
+                    simulate,
+                    key,
+                    stream_actions,
+                )?);
             } else {
                 events.extend(engine.up(key))
             }
@@ -1784,13 +1834,16 @@ impl Session {
                         let before = Self::selection(&slot.engine);
                         let failures_before = self.commands.failure_count();
                         let launches_before = self.commands.launch_count();
+                        let mut stream_actions = Vec::new();
                         let events = Self::map_inputs(
                             &mut slot.engine,
                             &mut self.commands,
                             self.since,
                             false,
                             routed,
+                            &mut stream_actions,
                         )?;
+                        self.apply_stream_actions(stream_actions);
                         let after = &self.fleet.active.get(id).unwrap().engine;
                         let after = Self::selection(after);
                         self.notify_selection_changes(
@@ -2479,8 +2532,15 @@ mod tests {
             Input::TurnAt(Control::Dial, -1, since + Duration::from_millis(199)),
             Input::TurnAt(Control::Dial, -1, since + Duration::from_millis(200)),
         ];
-        let events =
-            Session::map_inputs(&mut engine, &mut commands, since, true, inputs.into()).unwrap();
+        let events = Session::map_inputs(
+            &mut engine,
+            &mut commands,
+            since,
+            true,
+            inputs.into(),
+            &mut Vec::new(),
+        )
+        .unwrap();
         assert_eq!(events, [Event::Scroll(0, -1), Event::Scroll(0, 1)]);
         assert!(engine.advance_time(u64::MAX).unwrap().is_empty());
     }

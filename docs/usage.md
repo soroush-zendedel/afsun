@@ -2550,6 +2550,62 @@ Use the exact pace you want; for example `native` prioritizes throughput,
 `fixed 12` configures 12 characters per second, and Natural accepts a target
 rate, variation percentage, word pause, and sentence pause.
 
+### Live rhythm controls
+
+The saved pace above is the starting pace for a session. These internal
+actions adjust only the active text session; they do not write device
+settings. Use `stream.speed_up`, `stream.speed_down`, `stream.native_speed`,
+and `stream.cancel` on any enabled controller, including a controller other
+than the device authorizing the text session. Dial modes belong to profiles.
+`afsun dial list` lists modes in the CLI's active profile; **Select dial mode**
+reloads configuration and lists modes in the selected device's resolved
+profile. This is profile-scoped enumeration, not stale TUI state, so the lists
+can differ when the profiles differ.
+
+For a managed device, create the mode in its intended assigned profile and
+select it for that device/profile:
+
+```sh
+afsun devices profile-dial-create DEVICE_ID PROFILE
+afsun devices profile-setting DEVICE_ID PROFILE dial typing-speed
+```
+
+Creation adds `typing-speed` with clockwise `stream.speed_up` and
+counterclockwise `stream.speed_down`. It is safe to repeat. If that mode name
+already has customized actions, creation reports the conflict and preserves
+the mode. The TUI path is **Devices → selected device → Settings → Create
+Typing Speed dial mode for profile**; choose the intended profile, then
+confirm selecting the new mode. This flow refreshes the device screen after
+the settings apply.
+
+The TUI reports device-wide or profile-specific `+`/`-` overrides that shadow
+the mode actions and asks before removing them. Removing such an override
+changes that device's behavior in every dial mode in its scope. Leave it in
+place to preserve the existing behavior, or explicitly remove only the
+conflicting direction with `afsun devices unbind DEVICE_ID +` or
+`afsun devices profile-unbind DEVICE_ID PROFILE +` (and likewise for `-`).
+For a programmable button, edit its row in **Bindings** and choose a stream
+action. Existing bindings are not replaced automatically.
+
+Each dial turn changes Fixed or Natural by one character per second, clamped
+to 1–1000. Natural keeps its configured variation and word/sentence pauses.
+In Native mode, speed up does nothing; speed down enters Fixed at 10
+characters per second. Use `stream.native_speed` to return explicitly to
+Native. A change takes effect at the next character boundary. `stream.cancel`
+ends the authorized session through the normal cleanup path. An authorization
+device press still cancels first when stop-on-press is enabled; rhythm actions
+do not exempt it. Actions do nothing when there is no active text session.
+The session status distinguishes
+the effective active pace from the saved pace and labels a changed pace as
+temporary. Notification settings apply, with pace updates coalesced into one
+replaceable notification.
+
+Indefinite pause/resume is not offered: the current Afsun client waits for a
+completion ACK with a finite per-chunk timeout, and Ravi uses this
+completion-based flow. Holding an ACK during an indefinite pause would make
+the client time out. A coordinated protocol/client change is needed before
+adding pause controls.
+
 Launch Ravi with Afsun output:
 
 ```sh
@@ -2559,12 +2615,22 @@ ravi -m model.gguf --output afsun --afsun-layout fa
 
 Compare Ravi's pending session in `afsun external status DEVICE_ID` and
 manually approve its code with `afsun external approve DEVICE_ID CODE`. Then
-focus the intended application. Adjust the pace through the streaming command
-or TUI while working, or revoke the session with `afsun external revoke
+focus the intended application. Use the configured dial or button to adjust
+the temporary session pace, or revoke the session with `afsun external revoke
 DEVICE_ID`. Ravi receives producer-level backpressure from Afsun and can wait
 for output completion before continuing generation. An unrelated producer
 must cooperate with cancellation; Afsun does not automatically stop every
 producer's computation.
+
+**Owner physical check:** with the installed Ravi release and a spare device,
+configure a Fixed starting pace, launch `ravi -m model.gguf --output afsun`,
+approve the displayed request, and focus an empty editor. Generate a short
+line, turn the configured dial or press the configured button during the
+chunk, and check that output order is intact and the reported active pace
+changes. Exercise Native and `stream.cancel`; confirm cancellation ends the
+session in `afsun external status DEVICE_ID`. Repeat once with the rhythm
+controller separate from the authorization device. This procedure checks
+operator behavior only; it does not replace the focused automated regressions.
 
 The API permits one pending or active external session at a time and supports
 US English and Standard Persian text mappings. General Unicode input is not

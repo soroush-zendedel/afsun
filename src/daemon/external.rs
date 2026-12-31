@@ -1,7 +1,7 @@
 //! One connection, one human approval, one independently owned keyboard.
 //! The daemon poll thread serializes control operations, hotplug and output.
 use super::{SocketGuard, remove_stale_socket, stopping};
-use afsun::streaming::{CHUNKS_PER_SECOND, Layout, MAX_CHARS, Settings};
+use afsun::streaming::{CHUNKS_PER_SECOND, Layout, MAX_CHARS, Pace, Settings};
 use afsun::{
     Result,
     config::Config,
@@ -372,6 +372,10 @@ pub(crate) struct Status {
     pub stream_layout: Option<Layout>,
     #[serde(default)]
     pub pending_chars: usize,
+    #[serde(default)]
+    pub effective_pace: Option<Pace>,
+    #[serde(default)]
+    pub pace_temporary: bool,
     pub presence: String,
     pub authorization: String,
     pub virtual_keyboard: String,
@@ -384,7 +388,7 @@ pub(crate) struct Status {
 impl Status {
     pub fn describe(&self) -> String {
         format!(
-            "External access · {}\nPhysical presence · {}\nAuthorization · {}{}\nVirtual keyboard · {}\nExternal sessions · {}{}\nStreaming · {}\nRequest · {} · in flight {} characters",
+            "External access · {}\nPhysical presence · {}\nAuthorization · {}{}\nVirtual keyboard · {}\nExternal sessions · {}{}\nStreaming · {}{}\nRequest · {} · in flight {} characters",
             if self.enabled {
                 "keyboard allowed"
             } else {
@@ -402,12 +406,31 @@ impl Status {
                 .map(|pid| format!(" · client PID {pid}"))
                 .unwrap_or_default(),
             self.streaming.describe(),
+            self.effective_pace.map_or_else(String::new, |pace| {
+                format!(
+                    "\nActive pace · {}{}",
+                    pace_label(pace),
+                    if self.pace_temporary {
+                        " (temporary)"
+                    } else {
+                        ""
+                    }
+                )
+            }),
             match self.stream_layout {
                 Some(layout) => format!("text ({layout:?})"),
                 None => self.capability.clone().unwrap_or_else(|| "none".into()),
             },
             self.pending_chars
         )
+    }
+}
+
+fn pace_label(pace: Pace) -> String {
+    match pace {
+        Pace::Native => "Native".into(),
+        Pace::Fixed { cps } => format!("{cps} chars/s · Fixed"),
+        Pace::Natural { cps, .. } => format!("{cps} chars/s · Natural"),
     }
 }
 
@@ -463,6 +486,33 @@ impl Default for Server {
 }
 
 impl Server {
+    /// Applies a runtime action only to an already approved text grant.
+    /// Returns user-facing notice content when the action changed a session.
+    pub fn rhythm_action(&mut self, action: &str) -> Option<(&'static str, String)> {
+        if action == "cancel" {
+            let active_text = self
+                .binding()
+                .is_some_and(|binding| binding.grant.is_some() && binding.stream.is_some());
+            if active_text {
+                self.end(Err("stream_cancelled"));
+                return Some((
+                    "Afsun — Stream cancelled",
+                    "External text session ended".into(),
+                ));
+            }
+            return None;
+        }
+        let binding = self.client.as_mut()?.binding.as_mut()?;
+        binding.grant.as_ref()?;
+        let stream = binding.stream.as_mut()?;
+        let pace = stream.change_pace(action, Instant::now())?;
+        if pace == Pace::Native {
+            Some(("Afsun — Native speed", "Native typing mode".into()))
+        } else {
+            Some(("Afsun — Typing speed", pace_label(pace)))
+        }
+    }
+
     fn link_ready(&mut self) -> Check<bool> {
         self.client
             .as_mut()
@@ -631,6 +681,13 @@ impl Server {
                     pending_chars: binding
                         .and_then(|b| b.stream.as_ref())
                         .map_or(0, |s| s.queue.len()),
+                    effective_pace: binding
+                        .filter(|b| b.grant.is_some())
+                        .and_then(|b| b.stream.as_ref().map(|s| s.settings.pace)),
+                    pace_temporary: binding
+                        .filter(|b| b.grant.is_some())
+                        .and_then(|b| b.stream.as_ref())
+                        .is_some_and(Stream::pace_temporary),
                     last_cleanup: self.cleanup.get(&device).cloned(),
                     device,
                     enabled,
@@ -942,6 +999,19 @@ pub(crate) fn summary(rows: &[Status]) -> String {
         .map(|s| format!("{}\n{}", s.device, s.describe()))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[cfg(test)]
+mod rhythm_action_tests {
+    use super::Server;
+
+    #[test]
+    fn stream_actions_without_an_active_text_session_are_harmless() {
+        let mut server = Server::default();
+        for action in ["speed_up", "speed_down", "native_speed", "cancel"] {
+            assert!(server.rhythm_action(action).is_none());
+        }
+    }
 }
 
 #[cfg(test)]

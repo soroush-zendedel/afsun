@@ -2336,6 +2336,160 @@ fn dial_device_profile_bindings_persist_and_follow_the_selected_mode() {
     );
 }
 
+fn typing_speed_fixture() -> (Tree, String, afsun::config::Config) {
+    let tree = Tree::new();
+    managed_remote(&tree, "typing-speed", "event1", "hidraw5", "typing-speed");
+    let id = afsun::devices::id(&tree.scan().devices[0]).unwrap();
+    let mut cfg = afsun::devices::edit(
+        &afsun::config::Config::initial().unwrap(),
+        &tree.scan(),
+        "enable",
+        &id,
+    )
+    .unwrap();
+    let mut work = cfg.profiles[0].clone();
+    work.name = "work".into();
+    cfg.profiles.push(work);
+    let saved = cfg
+        .devices
+        .as_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|device| device.id == id)
+        .unwrap();
+    saved.profile_order = vec!["personal".into(), "work".into()];
+    (tree, id, cfg)
+}
+
+#[test]
+fn typing_speed_mode_creation_is_profile_scoped_idempotent_and_preserves_bindings() {
+    let (_tree, id, mut cfg) = typing_speed_fixture();
+    let original_personal = cfg.profiles[0].modes.clone();
+    let saved = cfg
+        .devices
+        .as_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|d| d.id == id)
+        .unwrap();
+    saved.bindings.insert("+".into(), "KEY_A".into());
+    saved.bindings.insert("K1".into(), "KEY_X".into());
+    saved
+        .profile_overrides
+        .entry("work".into())
+        .or_default()
+        .bindings
+        .insert("-".into(), "KEY_B".into());
+
+    let (created, changed) =
+        afsun::devices::target_profile_typing_speed_mode(&cfg, &id, "work").unwrap();
+    assert!(changed);
+    assert!(created.profiles[0].modes == original_personal);
+    let work = created
+        .profiles
+        .iter()
+        .find(|profile| profile.name == "work")
+        .unwrap();
+    let mode = work
+        .modes
+        .iter()
+        .find(|mode| mode.name == "typing-speed")
+        .unwrap();
+    assert_eq!(mode.clockwise, "stream.speed_up");
+    assert_eq!(mode.counterclockwise, "stream.speed_down");
+    let saved = created
+        .devices
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|d| d.id == id)
+        .unwrap();
+    assert_eq!(saved.bindings["+"], "KEY_A");
+    assert_eq!(saved.bindings["K1"], "KEY_X");
+    assert_eq!(saved.profile_overrides["work"].bindings["-"], "KEY_B");
+
+    let (again, changed) =
+        afsun::devices::target_profile_typing_speed_mode(&created, &id, "work").unwrap();
+    assert!(!changed);
+    assert!(again == created);
+}
+
+#[test]
+fn customized_typing_speed_mode_is_never_overwritten() {
+    let (_tree, id, mut cfg) = typing_speed_fixture();
+    let work = cfg
+        .profiles
+        .iter_mut()
+        .find(|profile| profile.name == "work")
+        .unwrap();
+    work.modes.push(afsun::config::Mode {
+        name: "typing-speed".into(),
+        clockwise: "KEY_Q".into(),
+        counterclockwise: "KEY_W".into(),
+    });
+    let before = cfg.clone();
+    let error = afsun::devices::target_profile_typing_speed_mode(&cfg, &id, "work")
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(error.contains("customized actions"));
+    assert!(cfg == before);
+    let mode = cfg
+        .profiles
+        .iter()
+        .find(|profile| profile.name == "work")
+        .unwrap()
+        .modes
+        .iter()
+        .find(|mode| mode.name == "typing-speed")
+        .unwrap();
+    assert_eq!(mode.clockwise, "KEY_Q");
+    assert_eq!(mode.counterclockwise, "KEY_W");
+}
+
+#[test]
+fn managed_typing_speed_command_selects_mode_and_cycles_with_profile_modes() {
+    let (tree, id, cfg) = typing_speed_fixture();
+    let path = tree.0.join("config.toml");
+    cfg.save(&path).unwrap();
+    let (_, changes) =
+        afsun::devices::command_at(&cfg, &["profile-dial-create", &id, "work"], &path, &tree.0)
+            .unwrap();
+    let cfg = changes.unwrap();
+    let (message, changes) = afsun::devices::command_at(
+        &cfg,
+        &["profile-setting", &id, "work", "dial", "typing-speed"],
+        &path,
+        &tree.0,
+    )
+    .unwrap();
+    assert!(message.contains("dial setting"));
+    let cfg = changes.unwrap();
+    let saved = cfg
+        .devices
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|device| device.id == id)
+        .unwrap();
+    assert_eq!(
+        saved.profile_overrides["work"].dial.as_deref(),
+        Some("typing-speed")
+    );
+    let mut engine = afsun::engine::Engine::new(saved.configuration(&cfg));
+    engine.select("profile", "work").unwrap();
+    assert!(
+        engine
+            .names("dial")
+            .unwrap()
+            .iter()
+            .any(|name| name == "typing-speed")
+    );
+    assert!(engine.status().contains("dial=typing-speed"));
+    engine.press("DIAL_PRESS", 10).unwrap();
+    assert!(engine.status().contains("dial=zoom"));
+}
+
 #[test]
 fn shared_dial_bindings_update_modes_without_becoming_group_buttons() {
     let mut cfg = Config::initial().unwrap();

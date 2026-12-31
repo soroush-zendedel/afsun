@@ -3,7 +3,7 @@ mod display;
 pub mod runtime;
 use crate::{
     Result,
-    config::Config,
+    config::{Config, Mode},
     hardware::{
         RemoteDriver, driver,
         inventory::{
@@ -1754,6 +1754,59 @@ pub fn target_profile_setting_edit(
     Ok(next)
 }
 
+pub const TYPING_SPEED_DIAL_MODE: &str = "typing-speed";
+
+/// Add the standard streaming pace dial to one shared profile without
+/// changing any of its existing modes or device bindings.
+pub fn target_profile_typing_speed_mode(
+    cfg: &Config,
+    id: &str,
+    profile_name: &str,
+) -> Result<(Config, bool)> {
+    let saved = cfg
+        .devices
+        .iter()
+        .flatten()
+        .find(|device| device.id == id)
+        .ok_or("device is not saved")?;
+    if saved.driver != RemoteDriver::ID && saved.driver != RemoteDriver::BLUETOOTH_ID {
+        return Err("Typing Speed dial mode requires a remote with a dial".into());
+    }
+    if !saved.profile_order.is_empty()
+        && !saved.profile_order.iter().any(|name| name == profile_name)
+    {
+        return Err("profile is not assigned to this device".into());
+    }
+    let mut next = cfg.clone();
+    let profile = next
+        .profiles
+        .iter_mut()
+        .find(|profile| profile.name == profile_name)
+        .ok_or("unknown profile")?;
+    if let Some(existing) = profile
+        .modes
+        .iter()
+        .find(|mode| mode.name == TYPING_SPEED_DIAL_MODE)
+    {
+        if existing.clockwise == "stream.speed_up"
+            && existing.counterclockwise == "stream.speed_down"
+        {
+            return Ok((cfg.clone(), false));
+        }
+        return Err(format!(
+            "{TYPING_SPEED_DIAL_MODE} already exists in profile {profile_name} with customized actions; it was preserved. Rename or edit that mode explicitly before retrying."
+        )
+        .into());
+    }
+    profile.modes.push(Mode {
+        name: TYPING_SPEED_DIAL_MODE.into(),
+        clockwise: "stream.speed_up".into(),
+        counterclockwise: "stream.speed_down".into(),
+    });
+    next.validate()?;
+    Ok((next, true))
+}
+
 pub fn target_remote_mode_edit(cfg: &Config, id: &str, value: &str) -> Result<Config> {
     let mut next = cfg.clone();
     let entry = next
@@ -2526,6 +2579,21 @@ pub fn command_at(
             let next = target_profile_setting_edit(cfg, key, profile, setting, value)?;
             next.save(path)?;
             Ok((format!("saved {setting} setting for device {key} in profile {profile}: {value}"), Some(next)))
+        }
+        ["profile-dial-create", key, profile] => {
+            let (next, created) = target_profile_typing_speed_mode(cfg, key, profile)?;
+            if created {
+                next.save(path)?;
+                Ok((
+                    format!("created {} dial mode in profile {profile}", TYPING_SPEED_DIAL_MODE),
+                    Some(next),
+                ))
+            } else {
+                Ok((
+                    format!("{} dial mode is already configured in profile {profile}", TYPING_SPEED_DIAL_MODE),
+                    None,
+                ))
+            }
         }
         ["profile-cycle", key, profile, control, "list"] => {
             let entry = cfg.devices.iter().flatten().find(|device| device.id == *key).ok_or("device is not saved")?;

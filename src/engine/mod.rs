@@ -70,6 +70,30 @@ pub const INTERNAL_ACTIONS: &[InternalAction] = &[
         operation: "previous",
         requires_dial: true,
     },
+    InternalAction {
+        name: "stream.speed_up",
+        scope: "stream",
+        operation: "speed_up",
+        requires_dial: false,
+    },
+    InternalAction {
+        name: "stream.speed_down",
+        scope: "stream",
+        operation: "speed_down",
+        requires_dial: false,
+    },
+    InternalAction {
+        name: "stream.native_speed",
+        scope: "stream",
+        operation: "native_speed",
+        requires_dial: false,
+    },
+    InternalAction {
+        name: "stream.cancel",
+        scope: "stream",
+        operation: "cancel",
+        requires_dial: false,
+    },
 ];
 
 pub fn internal_action_names(include_dial: bool) -> Vec<&'static str> {
@@ -95,7 +119,11 @@ pub fn command_name(s: &str) -> bool {
 pub fn action(s: &str) -> Result<Action> {
     use Action::*;
     if let Some(internal) = INTERNAL_ACTIONS.iter().find(|item| item.name == s) {
-        return Ok(Switch(internal.scope, internal.operation));
+        return Ok(if internal.scope == "stream" {
+            Disabled
+        } else {
+            Switch(internal.scope, internal.operation)
+        });
     }
     if let Some(name) = s.strip_prefix("bash:") {
         if !command_name(name) {

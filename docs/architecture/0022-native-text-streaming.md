@@ -116,9 +116,18 @@ adds no typing delay. Fixed uses a 1–1000 characters/s target. Natural varies
 that interval deterministically by up to 0–50% and adds 0–5000 ms after
 space or Tab and separately after period, exclamation mark, either question
 mark or LF. These are presentation controls. Delays use monotonic deadlines
-across chunk boundaries without catch-up bursts. A live speed edit resets
-the pacing deadline. Changing layout policy, interruption or control
-permissions revokes the stream.
+across chunk boundaries without catch-up bursts. The `stream.speed_up`,
+`stream.speed_down`, and `stream.native_speed` internal actions update the
+active grant at a character boundary and wake its existing deadline. They
+change session pace only; saved per-device settings are unchanged. From
+Native, speed down enters Fixed at 10 characters/s, and speed up is a no-op.
+`stream.cancel` ends the grant through standard session cleanup. Actions are
+no-ops without an active text grant. Changing layout policy, interruption or
+control permissions revokes the stream.
+
+Pause is deferred because the current one-credit client waits for a completion
+ACK under a finite timeout. An indefinite pause would time out existing Afsun
+and Ravi clients; it requires a coordinated protocol/client change.
 
 Keyboard and control operations retain the shared 32 requests/s limit.
 Close and cancel remain available. Text has a separate budget of 256 chunks
@@ -157,3 +166,9 @@ for a direct Rust producer using `TextClient::type_and_wait`. Use the client's
 file descriptor in a producer event loop or call `wait` to observe idle
 cancellation. The CLI additionally polls a signal descriptor and reads
 at most 64 bytes of stdin at a time.
+
+## Owner-reported live rhythm validation
+
+The owner reported successful physical validation of live typing-speed
+changes. This records the observed behavior; it does not establish physical
+timing guarantees or validate every controller and dial configuration.

@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.2.0-beta.2] — In Your Hands
+
+Put the rhythm of artificial intelligence in human hands.
+
+- Add live speed up, slow down, and return-to-native controls for active text
+  streaming sessions, without changing saved pace settings.
+- Add profile-scoped typing-speed dial setup in the TUI and CLI, preserving
+  customized modes and surfacing conflicting overrides.
+- Preserve Ravi compatibility, including producer backpressure and completion
+  acknowledgements.
+- Record the owner's physical validation of live typing-speed changes.
+- Defer pause and resume: the current completion-based client flow has a finite
+  acknowledgement timeout, so indefinite pause needs a coordinated protocol
+  and client change.
+
+See the [release notes](docs/releases/v0.2.0-beta.2.md).
+
 ## [0.2.0-beta.1] — Human Rhythm
 
 Compute at machine speed. Communicate at human speed.

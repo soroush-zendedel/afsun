@@ -1,4 +1,4 @@
-# Afsun v0.2.0-beta.1 — Human Rhythm
+# Afsun v0.2.0-beta.2 — In Your Hands
 
 A programmable input remapper and automation engine for Linux.
 
@@ -8,13 +8,13 @@ backwards, repeat an action while a control is held, or run a short input
 sequence from one press. Afsun is terminal-first and runs as an ordinary user
 after explicit device permission setup.
 
-[**Download Afsun v0.2.0-beta.1**](https://github.com/soroush-zendedel/afsun/releases/tag/v0.2.0-beta.1)
+[**Download Afsun v0.2.0-beta.2**](https://github.com/soroush-zendedel/afsun/releases/tag/v0.2.0-beta.2)
 
-This minor release adds native text streaming to Afsun's Linux input
-remapping and automation features. It preserves independent device profiles,
-macros, cycles, repeat, named command execution, and optional native
-notifications. The external input API remains experimental and manually
-authorized.
+This release puts the rhythm of artificial intelligence in human hands.
+Alongside native text streaming, it adds live speed controls for an active
+streaming session and profile-scoped TUI setup for a typing-speed dial. Ravi
+remains compatible as a separate, independently installable producer. The
+external input API remains experimental and manually authorized.
 
 **Physical presence. Programmable access.**
 
@@ -122,10 +122,9 @@ documented in [the operator guide](docs/usage.md#status-and-device-health).
 
 Binary archives and Debian packages are published on the
 [Afsun GitHub Releases page](https://github.com/soroush-zendedel/afsun/releases).
-The v0.2.0-beta.1 release provides x86_64 and AArch64 Linux archives and
+The v0.2.0-beta.2 release provides x86_64 and AArch64 Linux archives and
 Debian packages, plus SHA-256 checksums. See the
-[Human Rhythm release notes](docs/releases/v0.2.0-beta.1.md) and
-[validation record](docs/releases/v0.2.0-beta.1-validation.md).
+[In Your Hands release notes](docs/releases/v0.2.0-beta.2.md).
 
 For the user-local archive, download the matching x86_64 or AArch64 archive,
 verify it against SHA256SUMS, extract it, then run install.sh as your regular
