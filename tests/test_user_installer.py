@@ -13,7 +13,7 @@ class UserInstallerTests(unittest.TestCase):
     def make_bundle(self, directory: Path) -> Path:
         bundle = directory / "bundle"
         bundle.mkdir()
-        (bundle / "afsun").write_text("#!/bin/sh\necho afsun-test\n")
+        (bundle / "afsun").write_text("#!/bin/sh\necho 'afsun 9.9.9-test'\n")
         (bundle / "afsun").chmod(0o755)
         (bundle / "config.toml").write_text("version = 1\n")
         (bundle / "README.md").write_text("readme\n")
@@ -22,11 +22,23 @@ class UserInstallerTests(unittest.TestCase):
         (bundle / "THIRD_PARTY_NOTICES.md").write_text("third-party notice test\n")
         shutil.copy2(ROOT / "packaging/install-user.sh", bundle / "install.sh")
         shutil.copy2(ROOT / "packaging/uninstall-user.sh", bundle / "uninstall.sh")
-        for file in ["examples/llm_stream_producer.py", "releases/v0.1.0-beta.1.md",
-                     "releases/v0.1.0-beta.2.md", "releases/v0.1.0-beta.3.md"]:
+        for file in [
+            "architecture/0021-hardware-bound-external-input.md",
+            "architecture/0022-native-text-streaming.md",
+            "examples/external_keyboard.py",
+            "examples/keyboard_stream.py",
+            "examples/demo_text_producer.py",
+            "examples/llm_stream_producer.py",
+            "examples/native_stream.rs",
+            "releases/v9.9.9-test.md",
+        ]:
             target = bundle / "docs" / file
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text("optional release documentation\n")
+            source = ROOT / "docs" / file
+            if source.is_file():
+                shutil.copy2(source, target)
+            else:
+                target.write_text("test release documentation\n")
         return bundle
 
     def test_user_install_and_remove_preserve_user_configuration(self) -> None:
@@ -57,9 +69,7 @@ class UserInstallerTests(unittest.TestCase):
             self.assertTrue((home / ".local/share/doc/afsun/LICENSE").is_file())
             self.assertTrue((home / ".local/share/doc/afsun/THIRD_PARTY_NOTICES.md").is_file())
             self.assertTrue((home / ".local/share/doc/afsun/examples/llm_stream_producer.py").is_file())
-            self.assertTrue((home / ".local/share/doc/afsun/docs/releases/v0.1.0-beta.1.md").is_file())
-            self.assertTrue((home / ".local/share/doc/afsun/docs/releases/v0.1.0-beta.2.md").is_file())
-            self.assertTrue((home / ".local/share/doc/afsun/docs/releases/v0.1.0-beta.3.md").is_file())
+            self.assertTrue((home / ".local/share/doc/afsun/docs/releases/v9.9.9-test.md").is_file())
             self.assertEqual(config.read_text(), "owner configuration sentinel\n")
             self.assertFalse(config.stat().st_mode & 0o077)
 
@@ -73,9 +83,7 @@ class UserInstallerTests(unittest.TestCase):
             self.assertEqual(remove.returncode, 0, remove.stderr)
             self.assertFalse(binary.exists())
             self.assertFalse((home / ".local/share/doc/afsun/examples/llm_stream_producer.py").exists())
-            self.assertFalse((home / ".local/share/doc/afsun/docs/releases/v0.1.0-beta.1.md").exists())
-            self.assertFalse((home / ".local/share/doc/afsun/docs/releases/v0.1.0-beta.2.md").exists())
-            self.assertFalse((home / ".local/share/doc/afsun/docs/releases/v0.1.0-beta.3.md").exists())
+            self.assertFalse((home / ".local/share/doc/afsun/docs/releases/v9.9.9-test.md").exists())
             self.assertFalse((home / ".local/share/afsun/config.toml").exists())
             self.assertFalse((home / ".local/share/doc/afsun/LICENSE").exists())
             self.assertFalse((home / ".local/share/doc/afsun/THIRD_PARTY_NOTICES.md").exists())
@@ -97,6 +105,25 @@ class UserInstallerTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("absolute path", result.stderr)
             self.assertFalse((Path(temp) / "relative-prefix").exists())
+
+    def test_installer_requires_documentation_for_bundled_version(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            top = Path(temp)
+            bundle = self.make_bundle(top)
+            (bundle / "docs/releases/v9.9.9-test.md").unlink()
+            env = os.environ.copy()
+            env["HOME"] = str(top / "home")
+            env["PREFIX"] = str(top / "prefix")
+            result = subprocess.run(
+                ["sh", str(bundle / "install.sh")],
+                env=env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("missing", result.stderr)
+            self.assertFalse((top / "prefix/bin/afsun").exists())
 
     def test_incomplete_archive_is_rejected_without_writing(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
