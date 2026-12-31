@@ -1,9 +1,6 @@
 name: CI
 
 on:
-  push:
-    branches:
-      - "**"
   pull_request:
   workflow_dispatch:
   workflow_call:
@@ -78,17 +75,3 @@ jobs:
             cargo test --locked native_text
             nice -n 10 cargo test --locked native_text -- --test-threads=1
           done
-
-      - name: Run complete project check
-        run: make check
-
-      - name: Build locked release binary
-        run: cargo build --release --locked
-
-      - name: Build Linux archive and Debian package
-        run: |
-          make package
-          make deb
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
-          test -n "$version" || { echo "Could not read package version from Cargo.toml" >&2; exit 1; }
-          tools/validate-packages.sh "$version" "$(uname -m)" "$(dpkg --print-architecture)"

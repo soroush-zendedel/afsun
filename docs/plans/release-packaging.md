@@ -1,28 +1,22 @@
-# Development Proposal: Releases, Debian Packages, and Optional systemd
+# Release and Debian Package Workflow
 
-Development packages on the native streaming branch retain the beta.3
-version for validation only. Keep them separate from published packages.
-The archive includes `docs/architecture/0022-native-text-streaming.md` and
-`docs/examples/native_stream.rs`. Debian installs the same files under
-`/usr/share/doc/afsun/{architecture,examples}/`. The source example uses
-the Afsun crate from a checkout. The installed binary includes
-`afsun stream --demo` with no extra runtime dependency.
+`Cargo.toml` is the authoritative package version; keep `Cargo.lock`
+synchronized. The release tag must be `v` followed by that version, and
+`docs/releases/vVERSION.md` must contain the release title and notes. Release
+documentation is discovered from `docs/releases/*.md` by packaging and
+validation, so adding a release does not require editing package file lists.
 
 ## Current implementation status
 
-The Make targets build a user-local Linux archive and a Debian package. The
-archive includes install and uninstall scripts that operate under the regular
-user's prefix and leave user configuration and permission state alone. CI
-validates package contents and a disposable, unprivileged Debian
-install/upgrade/removal lifecycle. GitHub Actions are configured for native
-Ubuntu 22.04 x86_64 and AArch64 runners. The release workflow requires a tag to
-match Cargo.toml, runs validation first, builds both architectures, creates
-SHA-256 checksums, and grants release-write permission only to its publish
-job.
-
-The Afsun project license is still awaiting owner approval; no release should
-be published until the approved license is added. No license file is created
-by this preparation task.
+Local development uses focused formatting, compilation, and regression checks.
+`make check` and `make check-lean` remain optional comprehensive checks.
+Pull-request CI runs the required x86_64 and AArch64 tests, strict Clippy,
+formatting, and repeated lifecycle regressions once before merge. Release CI
+repeats authoritative checks against the exact tag, builds the binary once per
+architecture, creates both package formats, validates package contents and
+ELF architecture, and verifies SHA-256 checksums before publication. Only the
+publisher job has release-write permission and it targets the repository
+explicitly.
 
 
 ## Release goals
@@ -103,22 +97,19 @@ systemd command as the only startup or shutdown path.
 
 ## Build and release pipeline
 
-For each candidate tag:
+For each candidate tag, GitHub Actions:
 
-1. Run formatting, strict Clippy, Rust tests, Python investigation tests, and
-   configuration validation.
-2. Build the release executable with the committed lockfile.
-3. Build the standalone archive and each Debian package in a clean environment.
-4. Inspect package file lists, metadata, scripts, dependencies, and unit
-   enablement behavior.
-5. Install and remove the package in a disposable Debian-family environment.
-6. Verify `afsun --help`, `afsun init`, `afsun validate`, and simulation after
-   installation.
-7. Verify the executable runs without a systemd manager.
-8. If an optional user unit is included, verify it is disabled by default,
-   starts as the user when explicitly requested, and stops cleanly.
-9. Generate checksums and attach artifacts and release notes to the GitHub
-   release.
+1. Require the tag version to match Cargo.toml and require the matching
+   `docs/releases/vVERSION.md` file and title.
+2. Run formatting, locked compilation, Rust tests, Python tests, strict Clippy,
+   and repeated keyboard and native-stream lifecycle regressions.
+3. Build the executable once for each supported architecture, then create and
+   validate its archive and Debian package.
+4. Verify package file lists, metadata, dependencies, executable version,
+   license notices, docs, and ELF architecture. Exercise Debian installation,
+   upgrade, and removal in a private root.
+5. Generate and verify SHA256SUMS, then publish the prerelease or stable
+   release from its versioned notes.
 
 Keep hardware tests separate from packaging checks. A package smoke test must
 not capture or alter physical input. Physical validation results must be

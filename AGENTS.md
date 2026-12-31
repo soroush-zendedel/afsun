@@ -8,15 +8,23 @@ Follow the README’s proposed Rust layout as implementation develops: `src/hard
 
 ## Build, Test, and Development Commands
 
-Stable Rust and Cargo are selected in `docs/architecture/0001-rust.md`. Follow the README setup as the regular user. Run `python3 -B -m unittest discover -s tests` for offline tool checks. For Rust use:
+Stable Rust and Cargo are selected in `docs/architecture/0001-rust.md`. Follow the README setup as the regular user. For normal local development, run only checks relevant to the changed area:
 
-- `cargo build`: compile a development executable.
-- `cargo build --release`: build the optimized executable.
-- `cargo test`: run automated tests without connected hardware.
-- `cargo fmt --check`: verify Rust formatting.
-- `cargo clippy`: check code for common mistakes.
+- `cargo fmt --check` when Rust formatting may have changed.
+- `cargo check --locked` when a Rust change needs compilation validation.
+- `cargo test --locked TEST_FILTER` for focused Rust regressions.
+- `python3 -B -m unittest discover -s tests -p 'test_*.py'` or a focused module/test for Python tool changes.
 
-Keep Cargo.lock in version control. Use `--frozen` for offline Cargo builds with cached dependencies. Use `make check` for both test suites, formatting and strict Clippy. Use `make package` for a release archive.
+Keep Cargo.lock in version control and synchronized with Cargo.toml. Use `--frozen` for offline Cargo builds with cached dependencies. `make check` and `make check-lean` remain available for optional comprehensive local validation. Do not run full validation or build release packages before every push; GitHub Actions owns comprehensive CI and release packaging.
+
+## Development and Release Workflow
+
+- Inspect the smallest source and infrastructure area relevant to the task. Do not audit unrelated history or modules.
+- Prefer focused local formatting, compilation, and regression checks. Do not rebuild unchanged components unnecessarily.
+- Delegate comprehensive CI and release validation to GitHub Actions.
+- CI runs the full required matrix for pull requests and explicit manual runs. Release Actions validates the exact tag and builds release artifacts.
+- After pushing, report the commit, workflow links, and remaining automated checks, then finish. Do not repeatedly poll GitHub Actions or wait for remote workflows unless the user explicitly requests it.
+- Cargo.toml is the project version source. Release tags use `v` plus that version. Add release documentation under `docs/releases/`; packaging includes release documents dynamically.
 
 ## Coding Style & Naming Conventions
 
