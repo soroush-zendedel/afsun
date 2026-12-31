@@ -1,4 +1,4 @@
-# Afsun v0.2.0-beta.2 — In Your Hands
+# Afsun v0.2.0-beta.3 — Tea Break
 
 A programmable input remapper and automation engine for Linux.
 
@@ -8,13 +8,15 @@ backwards, repeat an action while a control is held, or run a short input
 sequence from one press. Afsun is terminal-first and runs as an ordinary user
 after explicit device permission setup.
 
-[**Download Afsun v0.2.0-beta.2**](https://github.com/soroush-zendedel/afsun/releases/tag/v0.2.0-beta.2)
+[**Download Afsun v0.2.0-beta.3**](https://github.com/soroush-zendedel/afsun/releases/tag/v0.2.0-beta.3)
 
-This release puts the rhythm of artificial intelligence in human hands.
-Alongside native text streaming, it adds live speed controls for an active
-streaming session and profile-scoped TUI setup for a typing-speed dial. Ravi
-remains compatible as a separate, independently installable producer. The
-external input API remains experimental and manually authorized.
+Sometimes the most useful thing a machine can do is wait. This release adds
+negotiated pause and resume for native text streaming, preserving legacy
+client behavior. Paused sessions remain live; physical revocation and
+disconnect end access, and reconnecting never resumes automatically. Ravi
+cooperates by pausing inference at safe producer boundaries. Afsun does not
+independently suspend arbitrary external processes. The external input API
+remains experimental and manually authorized.
 
 **Physical presence. Programmable access.**
 

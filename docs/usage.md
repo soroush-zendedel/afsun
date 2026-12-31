@@ -2662,6 +2662,9 @@ Speed controls work during pause. Cancel, physical disconnection, revocation
 and configured stop-on-press remain authoritative. With stop-on-press enabled,
 a physical press can revoke the session instead of pausing it.
 
-Legacy producers, including the current Rust text client, cannot pause and
-receive operator feedback if pause is attempted. See the
-[Stage 23B protocol contract](architecture/0022-native-text-streaming.md#stage-23a-negotiated-pauseresume-stage-23b-contract).
+Legacy producers, including clients that do not negotiate the feature, retain
+their existing behavior and receive operator feedback if pause is attempted.
+The Ravi integration cooperates by pausing inference at a safe producer
+boundary while keeping the session available for resume and revocation. Afsun
+does not suspend arbitrary external processes. See the
+[pause/resume protocol](architecture/0022-native-text-streaming.md#stage-23a-negotiated-pauseresume-stage-23b-contract).

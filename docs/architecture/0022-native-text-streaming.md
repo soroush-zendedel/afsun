@@ -126,8 +126,8 @@ no-ops without an active text grant. Changing layout policy, interruption or
 control permissions revokes the stream.
 
 Pause is deferred because the current one-credit client waits for a completion
-ACK under a finite timeout. An indefinite pause would time out existing Afsun
-and Ravi clients; it requires a coordinated protocol/client change.
+ACK under a finite timeout. Stage 23A adds negotiated pause/resume while
+preserving this behavior for legacy clients.
 
 Keyboard and control operations retain the shared 32 requests/s limit.
 Close and cancel remain available. Text has a separate budget of 256 chunks
@@ -216,12 +216,13 @@ while paused. The daemon has no authorized-session idle timeout: Unix EOF,
 socket errors, authorization revocation and normal shutdown still clean up
 paused sessions. No heartbeat thread or extra polling is introduced.
 
-Stage 23B must read frames continuously, including between chunks, and
+The cooperative Stage 23B producer reads frames continuously, including between chunks, and
 separately track acceptance, completion, state and liveness replies. Suspend
 the chunk completion deadline only after observing `paused`; on `running`,
 restore the producer's normal bounded completion budget. Liveness replies
 must not reset completion waiting. Stop scheduling inference at a safe
 producer boundary while paused, continuing connection and revocation
-handling. Afsun does not suspend external inference processes. Do not opt in
-until all these behaviors are implemented; an older daemon may reject the
-new open field, requiring a fresh legacy connection and authorization.
+handling. Afsun does not suspend external inference processes. Producers
+should opt in only when these behaviors are implemented; an older daemon may
+reject the new open field, requiring a fresh legacy connection and
+authorization.
