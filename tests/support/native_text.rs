@@ -277,6 +277,39 @@ fn deadlines_and_live_speed_never_replay() {
 }
 
 #[test]
+fn live_speed_change_applies_at_next_character_boundary_and_preserves_order() {
+    let mut h = Harness::new(false);
+    h.settings().pace = Pace::Fixed { cps: 1 };
+    let id = h.text_session();
+    h.chunk(&id, "abc");
+
+    h.server.advance(&h.cfg, Instant::now()).unwrap();
+    assert_eq!(
+        h.server.rhythm_action("speed_up"),
+        Some(("Afsun — Typing speed", "2 chars/s · Fixed".into()))
+    );
+    let status = h.server.status(&h.cfg, None);
+    assert_eq!(status[0].effective_pace, Some(Pace::Fixed { cps: 2 }));
+    assert!(status[0].pace_temporary);
+
+    h.server.advance(&h.cfg, Instant::now()).unwrap();
+    let due = h.due();
+    h.server.advance(&h.cfg, due).unwrap();
+    assert_eq!(h.read()["complete"], 3);
+    let keys = h
+        .trace
+        .borrow()
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Key(key, true) => Some(*key),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(keys, [KeyCode::KEY_A, KeyCode::KEY_B, KeyCode::KEY_C]);
+}
+
+#[test]
 fn only_designated_presses_cancel_idle_or_paced_stream() {
     for idle in [false, true] {
         let mut h = Harness::new(false);
@@ -307,6 +340,28 @@ fn only_designated_presses_cancel_idle_or_paced_stream() {
         assert_eq!(h.trace.borrow().destroyed, 1);
         assert_eq!(h.trace.borrow().events.len(), if idle { 0 } else { 4 });
     }
+}
+
+#[test]
+fn rhythm_cancel_uses_session_cleanup_and_stops_paced_output() {
+    let mut h = Harness::new(false);
+    h.settings().pace = Pace::Fixed { cps: 1 };
+    let id = h.text_session();
+    h.chunk(&id, "ABCDEFGH");
+    h.tick();
+    h.server.advance(&h.cfg, Instant::now()).unwrap();
+    assert_eq!(h.trace.borrow().events.len(), 4);
+    assert_eq!(
+        h.server.rhythm_action("cancel"),
+        Some((
+            "Afsun — Stream cancelled",
+            "External text session ended".into()
+        ))
+    );
+    assert_eq!(h.read()["error"], "stream_cancelled");
+    h.tick();
+    assert_eq!(h.trace.borrow().events.len(), 4);
+    assert_eq!(h.trace.borrow().destroyed, 1);
 }
 
 #[test]

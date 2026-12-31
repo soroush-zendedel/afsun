@@ -19,6 +19,10 @@ pub(super) struct Stream {
 }
 
 impl Stream {
+    pub fn pace_temporary(&self) -> bool {
+        self.settings.pace != self.policy.pace
+    }
+
     pub fn new(cfg: &Config, id: &str, layout: Option<Layout>) -> Self {
         let policy = cfg.streaming.get(id).copied().unwrap_or_default();
         let now = Instant::now();
@@ -69,6 +73,57 @@ impl Stream {
             "stop_on_press":self.settings.stop_on_press,
             "max_chars":MAX_CHARS,"max_line_bytes":MAX_LINE,"max_in_flight":1,
             "chunks_per_second":CHUNKS_PER_SECOND})
+    }
+
+    pub fn change_pace(&mut self, action: &str, now: Instant) -> Option<afsun::streaming::Pace> {
+        use afsun::streaming::Pace;
+        let next = match (action, self.settings.pace) {
+            ("speed_up", Pace::Native) => return None,
+            ("speed_down", Pace::Native) => Pace::Fixed { cps: 10 },
+            ("native_speed", _) => Pace::Native,
+            ("speed_up", Pace::Fixed { cps }) => Pace::Fixed {
+                cps: cps.saturating_add(1).min(1000),
+            },
+            ("speed_down", Pace::Fixed { cps }) => Pace::Fixed {
+                cps: cps.saturating_sub(1).max(1),
+            },
+            (
+                "speed_up",
+                Pace::Natural {
+                    cps,
+                    variation,
+                    word_ms,
+                    sentence_ms,
+                },
+            ) => Pace::Natural {
+                cps: cps.saturating_add(1).min(1000),
+                variation,
+                word_ms,
+                sentence_ms,
+            },
+            (
+                "speed_down",
+                Pace::Natural {
+                    cps,
+                    variation,
+                    word_ms,
+                    sentence_ms,
+                },
+            ) => Pace::Natural {
+                cps: cps.saturating_sub(1).max(1),
+                variation,
+                word_ms,
+                sentence_ms,
+            },
+            _ => return None,
+        };
+        if self.settings.pace == next {
+            return None;
+        }
+        self.settings.pace = next;
+        // The current chord is already complete; discard its stale deadline.
+        self.due = now.max(self.window);
+        Some(next)
     }
 
     pub fn accept(&mut self, text: &str, now: Instant) -> Check<Value> {
@@ -214,5 +269,70 @@ impl Server {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod rhythm_tests {
+    use super::*;
+    use afsun::{config::Config, streaming::Pace};
+
+    fn stream(pace: Pace) -> Stream {
+        let mut stream = Stream::new(&Config::initial().unwrap(), "test-device", None);
+        stream.settings.pace = pace;
+        stream
+    }
+
+    #[test]
+    fn native_decrease_enters_fixed_ten_and_native_return_is_explicit() {
+        let now = Instant::now();
+        let mut stream = stream(Pace::Native);
+        assert_eq!(stream.change_pace("speed_up", now), None);
+        assert_eq!(
+            stream.change_pace("speed_down", now),
+            Some(Pace::Fixed { cps: 10 })
+        );
+        assert_eq!(stream.change_pace("native_speed", now), Some(Pace::Native));
+    }
+
+    #[test]
+    fn fixed_and_natural_rates_clamp_and_natural_pauses_survive() {
+        let now = Instant::now();
+        let mut fixed = stream(Pace::Fixed { cps: 1000 });
+        assert_eq!(fixed.change_pace("speed_up", now), None);
+        fixed.settings.pace = Pace::Fixed { cps: 1 };
+        assert_eq!(fixed.change_pace("speed_down", now), None);
+        let mut natural_max = stream(Pace::Natural {
+            cps: 1000,
+            variation: 15,
+            word_ms: 120,
+            sentence_ms: 450,
+        });
+        assert_eq!(natural_max.change_pace("speed_up", now), None);
+        let mut natural_min = stream(Pace::Natural {
+            cps: 1,
+            variation: 15,
+            word_ms: 120,
+            sentence_ms: 450,
+        });
+        assert_eq!(natural_min.change_pace("speed_down", now), None);
+
+        let natural = Pace::Natural {
+            cps: 8,
+            variation: 15,
+            word_ms: 120,
+            sentence_ms: 450,
+        };
+        let mut stream = stream(natural);
+        assert_eq!(
+            stream.change_pace("speed_up", now),
+            Some(Pace::Natural {
+                cps: 9,
+                variation: 15,
+                word_ms: 120,
+                sentence_ms: 450,
+            })
+        );
+        assert_eq!(stream.change_pace("speed_down", now), Some(natural));
     }
 }

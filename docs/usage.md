@@ -2550,6 +2550,50 @@ Use the exact pace you want; for example `native` prioritizes throughput,
 `fixed 12` configures 12 characters per second, and Natural accepts a target
 rate, variation percentage, word pause, and sentence pause.
 
+### Live rhythm controls
+
+The saved pace above is the starting pace for a session. These internal
+actions adjust only the active text session; they do not write device
+settings. Use `stream.speed_up`, `stream.speed_down`, `stream.native_speed`,
+and `stream.cancel` on any enabled controller, including a controller other
+than the device authorizing the text session. With a dial, create and select
+a dedicated mode so existing bindings remain intact:
+
+```sh
+afsun dial create typing-speed
+afsun dial activate typing-speed
+afsun bind + stream.speed_up
+afsun bind - stream.speed_down
+afsun save
+```
+
+The commands explicitly replace the `+` and `-` actions in the selected dial
+mode. The equivalent TUI path is **Profiles & Groups → Dial modes → Create**,
+then **Devices → selected device → Select dial mode** and **Bindings → + / -
+→ Edit action**. On configurations without managed devices, select it under
+**Profiles & Groups → Dial modes** instead. For a programmable button, edit
+its row in **Bindings** and choose an action from the internal action list.
+No existing binding changes until the operator edits and saves them.
+
+Each dial turn changes Fixed or Natural by one character per second, clamped
+to 1–1000. Natural keeps its configured variation and word/sentence pauses.
+In Native mode, speed up does nothing; speed down enters Fixed at 10
+characters per second. Use `stream.native_speed` to return explicitly to
+Native. A change takes effect at the next character boundary. `stream.cancel`
+ends the authorized session through the normal cleanup path. An authorization
+device press still cancels first when stop-on-press is enabled; rhythm actions
+do not exempt it. Actions do nothing when there is no active text session.
+The session status distinguishes
+the effective active pace from the saved pace and labels a changed pace as
+temporary. Notification settings apply, with pace updates coalesced into one
+replaceable notification.
+
+Indefinite pause/resume is not offered: the current Afsun client waits for a
+completion ACK with a finite per-chunk timeout, and Ravi uses this
+completion-based flow. Holding an ACK during an indefinite pause would make
+the client time out. A coordinated protocol/client change is needed before
+adding pause controls.
+
 Launch Ravi with Afsun output:
 
 ```sh
@@ -2559,12 +2603,22 @@ ravi -m model.gguf --output afsun --afsun-layout fa
 
 Compare Ravi's pending session in `afsun external status DEVICE_ID` and
 manually approve its code with `afsun external approve DEVICE_ID CODE`. Then
-focus the intended application. Adjust the pace through the streaming command
-or TUI while working, or revoke the session with `afsun external revoke
+focus the intended application. Use the configured dial or button to adjust
+the temporary session pace, or revoke the session with `afsun external revoke
 DEVICE_ID`. Ravi receives producer-level backpressure from Afsun and can wait
 for output completion before continuing generation. An unrelated producer
 must cooperate with cancellation; Afsun does not automatically stop every
 producer's computation.
+
+**Owner physical check:** with the installed Ravi release and a spare device,
+configure a Fixed starting pace, launch `ravi -m model.gguf --output afsun`,
+approve the displayed request, and focus an empty editor. Generate a short
+line, turn the configured dial or press the configured button during the
+chunk, and check that output order is intact and the reported active pace
+changes. Exercise Native and `stream.cancel`; confirm cancellation ends the
+session in `afsun external status DEVICE_ID`. Repeat once with the rhythm
+controller separate from the authorization device. This procedure checks
+operator behavior only; it does not replace the focused automated regressions.
 
 The API permits one pending or active external session at a time and supports
 US English and Standard Persian text mappings. General Unicode input is not
