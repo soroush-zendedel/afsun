@@ -503,9 +503,7 @@ impl Server {
             return None;
         }
         let binding = self.client.as_mut()?.binding.as_mut()?;
-        if binding.grant.is_none() {
-            return None;
-        }
+        binding.grant.as_ref()?;
         let stream = binding.stream.as_mut()?;
         let pace = stream.change_pace(action, Instant::now())?;
         if pace == Pace::Native {

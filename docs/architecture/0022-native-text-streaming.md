@@ -166,3 +166,9 @@ for a direct Rust producer using `TextClient::type_and_wait`. Use the client's
 file descriptor in a producer event loop or call `wait` to observe idle
 cancellation. The CLI additionally polls a signal descriptor and reads
 at most 64 bytes of stdin at a time.
+
+## Owner-reported live rhythm validation
+
+The owner reported successful physical validation of live typing-speed
+changes. This records the observed behavior; it does not establish physical
+timing guarantees or validate every controller and dial configuration.
