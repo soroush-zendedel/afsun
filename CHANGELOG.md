@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.4.0-beta.1] — One Turn, One Token
+
+Give humans control over the rhythm of generation.
+
+- Add negotiated `manual_step_v1` for producer-confirmed manual inference
+  stepping, interoperable with Ravi v0.5.0-alpha.1.
+- Add profile-scoped Manual Inference dial setup. Each eligible detent spends
+  one fresh readiness ID; requests never accumulate credit, and generated
+  token counts come from producer-confirmed committed tokens.
+- Keep typing speed, inference tolerance, and token-step controls independent;
+  preserve native streaming behavior, authorization, revocation, and legacy
+  client compatibility.
+- Record owner-reported joint physical observations with Ravi: dial-controlled
+  token generation, interruption at the inference tolerance threshold, live
+  tolerance adjustment, and a fresh manual request required after hesitation
+  was cleared. No physical claim is made for disconnect, rapid-spin discard,
+  or extended manual idle behavior.
+
+See the [release notes](docs/releases/v0.4.0-beta.1.md).
+
 ## [0.3.0-beta.1] — The Courage Dial
 
 Give the producer a say in its inference tolerance.
