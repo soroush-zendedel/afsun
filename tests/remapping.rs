@@ -12,12 +12,12 @@ use evdev::KeyCode as K;
 #[test]
 fn canonical_internal_action_registry_matches_the_engine_parser() {
     let names = afsun::engine::internal_action_names(true);
-    assert_eq!(names.len(), 13);
+    assert_eq!(names.len(), 15);
     for name in names {
         assert!(afsun::engine::action(name).is_ok(), "{name}");
     }
     let without_dial = afsun::engine::internal_action_names(false);
-    assert_eq!(without_dial.len(), 11);
+    assert_eq!(without_dial.len(), 13);
     assert!(without_dial.iter().all(|name| !name.starts_with("dial.")));
 }
 
