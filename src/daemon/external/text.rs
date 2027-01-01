@@ -8,7 +8,10 @@ use std::collections::VecDeque;
 pub(super) struct Stream {
     pub settings: Settings,
     pub pause_resume: bool,
+    pub producer_controls: bool,
     pub paused: bool,
+    control_window: Instant,
+    control_count: u8,
     policy: Settings,
     managed: bool,
     pub observer: Option<RawDevice>,
@@ -30,7 +33,10 @@ impl Stream {
         let now = Instant::now();
         Self {
             pause_resume: false,
+            producer_controls: false,
             paused: false,
+            control_window: now,
+            control_count: 0,
             settings: Settings {
                 layout: layout.unwrap_or(policy.layout),
                 ..policy
@@ -77,11 +83,34 @@ impl Stream {
             "stop_on_press":self.settings.stop_on_press,
             "max_chars":MAX_CHARS,"max_line_bytes":MAX_LINE,"max_in_flight":1,
             "chunks_per_second":CHUNKS_PER_SECOND});
+        let mut features = Vec::new();
         if self.pause_resume {
-            data["features"] = json!(["pause_resume"]);
+            features.push("pause_resume");
+        }
+        if self.producer_controls {
+            features.push("producer_controls");
+        }
+        if !features.is_empty() {
+            data["features"] = json!(features);
+        }
+        if self.pause_resume {
             data["state"] = json!(if self.paused { "paused" } else { "running" });
         }
         data
+    }
+
+    /// Producer controls are sent immediately, with at most eight events in
+    /// each rolling one-second window. Excess dial turns are discarded.
+    pub fn allow_control(&mut self, now: Instant) -> bool {
+        if now.duration_since(self.control_window) >= Duration::from_secs(1) {
+            self.control_window = now;
+            self.control_count = 0;
+        }
+        if self.control_count >= 8 {
+            return false;
+        }
+        self.control_count += 1;
+        true
     }
 
     pub fn set_paused(&mut self, paused: bool, now: Instant) -> bool {

@@ -18,6 +18,7 @@ impl Harness {
         self.server.approve(&self.cfg, &self.id, code).unwrap();
         let reply = self.read();
         assert_eq!(reply["capabilities"], json!(["text"]));
+        assert!(reply.get("features").is_none());
         assert_eq!(reply["max_chars"], MAX_CHARS);
         reply["session"].as_str().unwrap().into()
     }
@@ -725,4 +726,70 @@ fn legacy_pause_is_unavailable_and_stream_keeps_running() {
     h.chunk(&id, "a");
     h.tick();
     assert_eq!(h.read()["complete"], 1);
+}
+
+#[test]
+fn producer_controls_require_negotiation_and_work_while_paused() {
+    let mut h = Harness::new(false);
+    assert!(h.server.rhythm_action("tolerance_up").is_none());
+    h.settings().default_device = true;
+    let pending = h.request(json!({"v":1,"op":"open","capability":"text","features":["pause_resume","producer_controls"]}));
+    assert!(
+        pending.get("pending").is_some(),
+        "unexpected open reply: {pending}"
+    );
+    assert!(h.server.rhythm_action("tolerance_up").is_none());
+    h.server
+        .approve(&h.cfg, &h.id, pending["pending"].as_str().unwrap())
+        .unwrap();
+    let grant = h.read();
+    assert_eq!(
+        grant["features"],
+        json!(["pause_resume", "producer_controls"])
+    );
+    h.server.rhythm_action("pause").unwrap();
+    assert_eq!(h.read()["event"], "session_state");
+    h.server.rhythm_action("tolerance_up").unwrap();
+    let event = h.read();
+    assert_eq!(event["event"], "producer_control");
+    assert_eq!(
+        event["control"],
+        json!({"type":"inference_tolerance","direction":"up"})
+    );
+    assert!(h.server.binding().unwrap().stream.as_ref().unwrap().paused);
+    h.server.rhythm_action("cancel").unwrap();
+    assert_eq!(h.read()["error"], "stream_cancelled");
+}
+
+#[test]
+fn producer_control_burst_is_bounded_and_legacy_receives_none() {
+    let mut h = Harness::new(false);
+    let id = h.text_session();
+    assert!(
+        h.server
+            .rhythm_action("tolerance_down")
+            .unwrap()
+            .0
+            .contains("unavailable")
+    );
+    h.server.rhythm_action("cancel").unwrap();
+    let mut h = Harness::new(false);
+    h.settings().default_device = true;
+    let pending =
+        h.request(json!({"v":1,"op":"open","capability":"text","features":["producer_controls"]}));
+    h.server
+        .approve(&h.cfg, &h.id, pending["pending"].as_str().unwrap())
+        .unwrap();
+    let grant = h.read();
+    assert_eq!(grant["features"], json!(["producer_controls"]));
+    for _ in 0..8 {
+        h.server.rhythm_action("tolerance_down").unwrap();
+        assert_eq!(h.read()["event"], "producer_control");
+    }
+    let limited = h.server.rhythm_action("tolerance_down").unwrap();
+    assert!(limited.0.contains("limited"));
+    assert!(h.server.binding().is_some());
+    h.server.rhythm_action("cancel").unwrap();
+    assert_eq!(h.read()["error"], "stream_cancelled");
+    assert_ne!(id, grant["session"].as_str().unwrap());
 }

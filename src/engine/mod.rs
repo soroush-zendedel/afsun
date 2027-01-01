@@ -83,6 +83,18 @@ pub const INTERNAL_ACTIONS: &[InternalAction] = &[
         requires_dial: false,
     },
     InternalAction {
+        name: "stream.tolerance_up",
+        scope: "stream",
+        operation: "tolerance_up",
+        requires_dial: false,
+    },
+    InternalAction {
+        name: "stream.tolerance_down",
+        scope: "stream",
+        operation: "tolerance_down",
+        requires_dial: false,
+    },
+    InternalAction {
         name: "stream.native_speed",
         scope: "stream",
         operation: "native_speed",

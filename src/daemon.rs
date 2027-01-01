@@ -1015,6 +1015,7 @@ impl Session {
                             | "profile-repeat"
                             | "profile-setting"
                             | "profile-dial-create"
+                            | "profile-inference-dial-create"
                             | "profile-cycle"
                             | "profile-cycle-repeat"
                             | "profile-cycle-config"

@@ -2448,6 +2448,50 @@ fn customized_typing_speed_mode_is_never_overwritten() {
 }
 
 #[test]
+fn inference_tolerance_mode_is_profile_scoped_and_preserves_typing_speed() {
+    let (tree, id, cfg) = typing_speed_fixture();
+    let (speed_cfg, _) =
+        afsun::devices::target_profile_typing_speed_mode(&cfg, &id, "work").unwrap();
+    let (created, changed) =
+        afsun::devices::target_profile_inference_tolerance_mode(&speed_cfg, &id, "work").unwrap();
+    assert!(changed);
+    let work = created
+        .profiles
+        .iter()
+        .find(|profile| profile.name == "work")
+        .unwrap();
+    let tolerance = work
+        .modes
+        .iter()
+        .find(|mode| mode.name == "inference-tolerance")
+        .unwrap();
+    assert_eq!(tolerance.clockwise, "stream.tolerance_up");
+    assert_eq!(tolerance.counterclockwise, "stream.tolerance_down");
+    assert!(
+        work.modes
+            .iter()
+            .any(|mode| mode.name == "typing-speed" && mode.clockwise == "stream.speed_up")
+    );
+    assert_eq!(created.streaming, speed_cfg.streaming);
+    let (again, changed) =
+        afsun::devices::target_profile_inference_tolerance_mode(&created, &id, "work").unwrap();
+    assert!(!changed);
+    assert!(again == created);
+
+    let path = tree.0.join("config.toml");
+    speed_cfg.save(&path).unwrap();
+    let (_, changes) = afsun::devices::command_at(
+        &speed_cfg,
+        &["profile-inference-dial-create", &id, "work"],
+        &path,
+        &tree.0,
+    )
+    .unwrap();
+    let dispatched = changes.unwrap();
+    assert!(dispatched == created);
+}
+
+#[test]
 fn managed_typing_speed_command_selects_mode_and_cycles_with_profile_modes() {
     let (tree, id, cfg) = typing_speed_fixture();
     let path = tree.0.join("config.toml");

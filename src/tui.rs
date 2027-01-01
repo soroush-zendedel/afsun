@@ -2143,7 +2143,20 @@ fn device_profiles_screen(row: &DeviceRow) -> Result<()> {
     }
 }
 
-fn typing_speed_mode_setup(row: &DeviceRow) -> Result<()> {
+fn profile_dial_mode_setup(row: &DeviceRow, inference_tolerance: bool) -> Result<()> {
+    let (label, mode, command) = if inference_tolerance {
+        (
+            "Inference Tolerance",
+            afsun::devices::INFERENCE_TOLERANCE_DIAL_MODE,
+            "profile-inference-dial-create",
+        )
+    } else {
+        (
+            "Typing Speed",
+            afsun::devices::TYPING_SPEED_DIAL_MODE,
+            "profile-dial-create",
+        )
+    };
     let path = cli::path()?;
     let cfg = if path.exists() {
         Config::load(&path)?
@@ -2166,11 +2179,18 @@ fn typing_speed_mode_setup(row: &DeviceRow) -> Result<()> {
     let mut choices = profiles.clone();
     choices.push("Cancel".into());
     let Some(index) = menu(
-        "Create Typing Speed dial mode",
-        format!(
-            "Add actions to one shared profile for {}. Existing modes and bindings stay in place.",
-            row.name
-        ),
+        &format!("Create {label} dial mode"),
+        if inference_tolerance {
+            format!(
+                "Add actions to one shared profile for {}. Clockwise: stream.tolerance_up. Counterclockwise: stream.tolerance_down. Existing modes and bindings stay in place.",
+                row.name
+            )
+        } else {
+            format!(
+                "Add actions to one shared profile for {}. Existing modes and bindings stay in place.",
+                row.name
+            )
+        },
         &choices,
     )?
     else {
@@ -2180,10 +2200,10 @@ fn typing_speed_mode_setup(row: &DeviceRow) -> Result<()> {
         return Ok(());
     };
 
-    match daemon::device_command(&path, &["profile-dial-create", &row.id, profile]) {
-        Ok(message) => show("Typing Speed mode ready", message),
+    match daemon::device_command(&path, &[command, &row.id, profile]) {
+        Ok(message) => show(&format!("{label} mode ready"), message),
         Err(error) => {
-            show("Typing Speed mode preserved", error.to_string());
+            show(&format!("{label} mode preserved"), error.to_string());
             return Ok(());
         }
     }
@@ -2227,7 +2247,9 @@ fn typing_speed_mode_setup(row: &DeviceRow) -> Result<()> {
         ))? {
             show(
                 "Overrides preserved",
-                "Typing Speed was created but not selected. Reopen this option to resolve the listed overrides and select the mode.",
+                format!(
+                    "{label} was created but not selected. Reopen this option to resolve the listed overrides and select the mode."
+                ),
             );
             return Ok(());
         }
@@ -2245,20 +2267,11 @@ fn typing_speed_mode_setup(row: &DeviceRow) -> Result<()> {
     }
 
     if confirm(&format!(
-        "Select Typing Speed for {} when it uses profile {profile}?",
+        "Select {label} for {} when it uses profile {profile}?",
         row.name
     ))? {
-        match daemon::device_command(
-            &path,
-            &[
-                "profile-setting",
-                &row.id,
-                profile,
-                "dial",
-                afsun::devices::TYPING_SPEED_DIAL_MODE,
-            ],
-        ) {
-            Ok(message) => show("Typing Speed selected", message),
+        match daemon::device_command(&path, &["profile-setting", &row.id, profile, "dial", mode]) {
+            Ok(message) => show(&format!("{label} selected"), message),
             Err(error) => show("Mode selection failed", error.to_string()),
         }
     }
@@ -2274,6 +2287,7 @@ fn device_settings_screen(row: &DeviceRow) -> Result<()> {
     if remote {
         options.push("Select dial mode".into());
         options.push("Create Typing Speed dial mode for profile".into());
+        options.push("Create Inference Tolerance dial mode for profile".into());
     }
     if remote || row.driver.as_deref() == Some(afsun::hardware::mouse::Mouse::ID) {
         options.push("Configure reversal filter".into());
@@ -2301,7 +2315,11 @@ fn device_settings_screen(row: &DeviceRow) -> Result<()> {
                 Err(error) => show("Device setting failed", error.to_string()),
             },
             "Create Typing Speed dial mode for profile" => {
-                typing_speed_mode_setup(row)?;
+                profile_dial_mode_setup(row, false)?;
+                return Ok(());
+            }
+            "Create Inference Tolerance dial mode for profile" => {
+                profile_dial_mode_setup(row, true)?;
                 return Ok(());
             }
             "Configure reversal filter" => {

@@ -545,6 +545,35 @@ impl Server {
                 state.into(),
             ));
         }
+        if matches!(action, "tolerance_up" | "tolerance_down") {
+            if !stream.producer_controls {
+                return Some((
+                    "Afsun — Producer controls unavailable",
+                    "Producer did not negotiate producer_controls".into(),
+                ));
+            }
+            if !stream.allow_control(Instant::now()) {
+                return Some((
+                    "Afsun — Producer controls limited",
+                    "Excess inference tolerance turns were discarded".into(),
+                ));
+            }
+            let direction = if action == "tolerance_up" {
+                "up"
+            } else {
+                "down"
+            };
+            if let Err(error) = reply(
+                &mut client.socket,
+                Ok(
+                    json!({"event":"producer_control","control":{"type":"inference_tolerance","direction":direction}}),
+                ),
+            ) {
+                self.end(Err(error));
+                return None;
+            }
+            return Some(("Afsun — Inference tolerance", direction.into()));
+        }
         let pace = stream.change_pace(action, Instant::now())?;
         if pace == Pace::Native {
             Some(("Afsun — Native speed", "Native typing mode".into()))
@@ -949,6 +978,7 @@ impl Server {
             let stream = (capability == "text").then(|| {
                 let mut stream = Stream::new(cfg, &device, layout);
                 stream.pause_resume = features.iter().any(|f| f == "pause_resume");
+                stream.producer_controls = features.iter().any(|f| f == "producer_controls");
                 stream
             });
             let link = if let Some(address) = presence.bluetooth.clone() {

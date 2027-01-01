@@ -226,3 +226,49 @@ handling. Afsun does not suspend external inference processes. Producers
 should opt in only when these behaviors are implemented; an older daemon may
 reject the new open field, requiring a fresh legacy connection and
 authorization.
+
+## Producer inference controls (Stage 26F-A)
+
+Producer control support is an optional open feature named
+`producer_controls`. A producer opts in on the existing text-session socket:
+
+```json
+{"v":1,"op":"open","capability":"text","features":["producer_controls"]}
+```
+
+Only the authorized grant reply echoes `producer_controls`; a pending reply
+does not grant it. Unknown features remain ignored. Without this feature the
+daemon emits no producer-control frames, and legacy request/reply behavior is
+unchanged. This feature does not imply or alter `pause_resume`.
+
+The only initial control types are `inference_tolerance` with direction `up`
+or `down`. A dial action produces one unsolicited frame on the same socket:
+
+```json
+{"v":1,"ok":true,"event":"producer_control","control":{"type":"inference_tolerance","direction":"up"}}
+```
+
+Frames are written in daemon poll-thread action order, relative to other
+unsolicited session events. They can arrive while the producer is idle between
+chunks or while the stream is paused. Afsun never puts these controls in the
+text slot, synthesizes keys, or changes typing pace. Ravi owns tolerance
+interpretation, step size, validation and inference state. Future controls
+extend `control.type` and its validated payload; they use this same envelope
+and socket. Token-step generation is not part of this contract.
+
+To bound bursts and prevent stale delayed adjustments, Afsun emits controls
+immediately and allows at most eight events in a one-second session window.
+Further dial turns in that window are discarded, not queued or replayed. A
+send failure ends the session. Cancellation, disconnect, physical revocation,
+authorization revocation and daemon shutdown discard the grant; controls
+cannot cross a session boundary. Reconnection still requires fresh approval.
+
+No producer status notification is required for tolerance controls: the
+producer applies each received direction according to its own policy. If a
+future control needs status reporting, it must define a bounded enum or
+integer field in this envelope's protocol extension and validate it at both
+ends; free-form producer commands or status strings are not supported.
+
+The profile-scoped `inference-tolerance` dial mode maps clockwise to
+`stream.tolerance_up` and counterclockwise to `stream.tolerance_down`. It is
+independent of `typing-speed` and does not change saved streaming pace.
