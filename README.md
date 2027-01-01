@@ -1,4 +1,4 @@
-# Afsun v0.2.0-beta.3 — Tea Break
+# Afsun v0.3.0-beta.1 — The Courage Dial
 
 A programmable input remapper and automation engine for Linux.
 
@@ -8,15 +8,21 @@ backwards, repeat an action while a control is held, or run a short input
 sequence from one press. Afsun is terminal-first and runs as an ordinary user
 after explicit device permission setup.
 
-[**Download Afsun v0.2.0-beta.3**](https://github.com/soroush-zendedel/afsun/releases/tag/v0.2.0-beta.3)
+[**Download Afsun v0.3.0-beta.1**](https://github.com/soroush-zendedel/afsun/releases/tag/v0.3.0-beta.1)
 
 Sometimes the most useful thing a machine can do is wait. This release adds
-negotiated pause and resume for native text streaming, preserving legacy
-client behavior. Paused sessions remain live; physical revocation and
-disconnect end access, and reconnecting never resumes automatically. Ravi
-cooperates by pausing inference at safe producer boundaries. Afsun does not
-independently suspend arbitrary external processes. The external input API
-remains experimental and manually authorized.
+an independent Inference Tolerance dial mode for negotiated text producers.
+Ravi can opt in to `producer_controls` and receive tolerance up/down events;
+it can separately opt in to `producer_status` and report confirmed active
+tolerance for Afsun's status and desktop notification feedback. These are
+independent of typing-speed controls and saved pace. Legacy clients that do
+not negotiate either feature retain their existing protocol behavior.
+Producer controls remain inside the manually authorized session and are
+discarded on revocation or session termination. The owner physically validated
+live Ravi tolerance adjustment and confirmed desktop tolerance notifications.
+These observations do not establish physical timing or complete hardware
+lifecycle behavior. The external input API remains experimental and manually
+authorized.
 
 **Physical presence. Programmable access.**
 
