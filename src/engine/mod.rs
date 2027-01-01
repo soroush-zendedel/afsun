@@ -95,6 +95,12 @@ pub const INTERNAL_ACTIONS: &[InternalAction] = &[
         requires_dial: false,
     },
     InternalAction {
+        name: "stream.token_step",
+        scope: "stream",
+        operation: "token_step",
+        requires_dial: false,
+    },
+    InternalAction {
         name: "stream.native_speed",
         scope: "stream",
         operation: "native_speed",

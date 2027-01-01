@@ -1756,6 +1756,7 @@ pub fn target_profile_setting_edit(
 
 pub const TYPING_SPEED_DIAL_MODE: &str = "typing-speed";
 pub const INFERENCE_TOLERANCE_DIAL_MODE: &str = "inference-tolerance";
+pub const MANUAL_INFERENCE_DIAL_MODE: &str = "manual-inference";
 
 /// Add the standard streaming pace dial to one shared profile without
 /// changing any of its existing modes or device bindings.
@@ -1788,6 +1789,22 @@ pub fn target_profile_inference_tolerance_mode(
         "stream.tolerance_up",
         "stream.tolerance_down",
         "Inference Tolerance",
+    )
+}
+
+pub fn target_profile_manual_inference_mode(
+    cfg: &Config,
+    id: &str,
+    profile_name: &str,
+) -> Result<(Config, bool)> {
+    target_profile_dial_mode(
+        cfg,
+        id,
+        profile_name,
+        MANUAL_INFERENCE_DIAL_MODE,
+        "stream.token_step",
+        "disabled",
+        "Manual Inference",
     )
 }
 
@@ -2633,6 +2650,15 @@ pub fn command_at(
                 Ok((format!("created {INFERENCE_TOLERANCE_DIAL_MODE} dial mode in profile {profile}"), Some(next)))
             } else {
                 Ok((format!("{INFERENCE_TOLERANCE_DIAL_MODE} dial mode is already configured in profile {profile}"), None))
+            }
+        }
+        ["profile-manual-dial-create", key, profile] => {
+            let (next, created) = target_profile_manual_inference_mode(cfg, key, profile)?;
+            if created {
+                next.save(path)?;
+                Ok((format!("created {MANUAL_INFERENCE_DIAL_MODE} dial mode in profile {profile}"), Some(next)))
+            } else {
+                Ok((format!("{MANUAL_INFERENCE_DIAL_MODE} dial mode is already configured in profile {profile}"), None))
             }
         }
         ["profile-cycle", key, profile, control, "list"] => {

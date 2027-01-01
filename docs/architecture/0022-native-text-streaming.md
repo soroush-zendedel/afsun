@@ -293,6 +293,77 @@ the `inference-tolerance` replacement key, so rapid reports replace and
 coalesce in the existing notification path. Feedback is memory-only and is
 discarded on cancellation, revocation, disconnection, or session termination.
 
+### Manual inference steps (Stage 27B-A)
+
+Manual inference uses the same authorized text socket. Ravi requests all four
+features in one `open` request:
+
+```json
+{"v":1,"op":"open","capability":"text","features":["pause_resume","producer_controls","producer_status","manual_step_v1"]}
+```
+
+Only an authorized grant echoes the supported features. `manual_step_v1` is
+echoed only when all four features above were requested; partial requests keep
+their existing behavior and never receive token-step events. The pending
+approval reply is not a grant. Liveness/capabilities replies include the
+negotiated feature list.
+
+Ravi reports manual state as an optional `manual` object on the existing
+`producer_status` request, retaining the required top-level `tolerance` field:
+
+```json
+{"v":1,"op":"producer_status","session":"SESSION","tolerance":0.66,"state":"paused","manual":{"phase":"waiting","committed":6,"ready_id":7}}
+```
+
+`phase` is exactly `waiting`, `blocked`, `generating`, `output`, or `idle`.
+`committed` is an unsigned 64-bit count of committed non-EOG tokens.
+`ready_id` is a positive unsigned 64-bit ID required only for `waiting`.
+Readiness IDs must be fresh and are never reusable within a grant; each new
+waiting ID must be greater than every readiness ID previously advertised in
+that grant. `last_id`
+and `result` are optional but must be supplied together; `last_id` is positive
+unsigned 64-bit and `result` is `accepted` or `discarded`. Optional
+`tolerance_enabled` is boolean and defaults to false. Unknown fields, invalid
+combinations, unnegotiated manual objects, and stale sessions follow protocol
+error cleanup. A valid request receives the existing
+`{"v":1,"ok":true,"accepted":true}` acknowledgement. Manual phases map to
+the informational producer state: waiting/blocked to paused, generating/output
+to generating, idle to idle. They do not change Afsun's operator pause state.
+An otherwise valid status request that omits `manual` preserves the last
+reported manual phase/count for display, disarms readiness, and leaves manual
+tolerance controls disabled until another manual object arrives.
+
+On one eligible clockwise physical detent while the current opportunity is
+armed, Afsun consumes it before writing exactly one unsolicited frame:
+
+```json
+{"v":1,"ok":true,"event":"producer_control","control":{"type":"token_step","ready_id":7}}
+```
+
+The frame is a provisional request, not a generated token. Ravi resolves it in
+a later status snapshot with matching `last_id` and `result`. `accepted` means
+Ravi accepted the request; `committed` still counts only committed non-EOG
+tokens, so an accepted EOG decision can leave it unchanged. `discarded` means
+the request produced no accepted token. Afsun never infers generation or
+increments `committed`. Duplicate status snapshots are idempotent. A spent ID,
+or one invalidated by a nonwaiting phase or any operator pause edge, cannot be
+restored; after resume Ravi must advertise a fresh ID. Disconnect, cancel,
+revocation, shutdown, and termination clear all readiness and feedback.
+
+Token-step and inference-tolerance events share the eight-events-per-one-
+second-session-window limit. Busy, blocked, unarmed, repeated, and excess
+detents are discarded immediately without queueing or catch-up. In a manual
+session inference-tolerance actions are discarded unless the latest manual
+status says `tolerance_enabled:true`. Nonmanual tolerance behavior is
+unchanged. The 2048-byte LF-delimited message limit and single socket ordering
+continue to apply.
+
+Configure the profile-scoped `manual-inference` dial mode with clockwise
+`stream.token_step` and counterclockwise `disabled`. It preserves other modes,
+the center binding, custom profile bindings, and the existing dial reversal
+filter. Manual state and the latest disposition appear in external session
+status; coalesced notifications use the `manual-inference` replacement key.
+
 The profile-scoped `inference-tolerance` dial mode maps clockwise to
 `stream.tolerance_up` and counterclockwise to `stream.tolerance_down`. It is
 independent of `typing-speed` and does not change saved streaming pace.

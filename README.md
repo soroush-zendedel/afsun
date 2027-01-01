@@ -1,4 +1,4 @@
-# Afsun v0.3.0-beta.1 — The Courage Dial
+# Afsun v0.4.0-beta.1 — One Turn, One Token
 
 A programmable input remapper and automation engine for Linux.
 
@@ -8,21 +8,26 @@ backwards, repeat an action while a control is held, or run a short input
 sequence from one press. Afsun is terminal-first and runs as an ordinary user
 after explicit device permission setup.
 
-[**Download Afsun v0.3.0-beta.1**](https://github.com/soroush-zendedel/afsun/releases/tag/v0.3.0-beta.1)
+[**Download Afsun v0.4.0-beta.1**](https://github.com/soroush-zendedel/afsun/releases/tag/v0.4.0-beta.1)
 
-Sometimes the most useful thing a machine can do is wait. This release adds
-an independent Inference Tolerance dial mode for negotiated text producers.
-Ravi can opt in to `producer_controls` and receive tolerance up/down events;
-it can separately opt in to `producer_status` and report confirmed active
-tolerance for Afsun's status and desktop notification feedback. These are
-independent of typing-speed controls and saved pace. Legacy clients that do
-not negotiate either feature retain their existing protocol behavior.
-Producer controls remain inside the manually authorized session and are
-discarded on revocation or session termination. The owner physically validated
-live Ravi tolerance adjustment and confirmed desktop tolerance notifications.
-These observations do not establish physical timing or complete hardware
-lifecycle behavior. The external input API remains experimental and manually
-authorized.
+**One Turn, One Token.** Give humans control over the rhythm of generation.
+This release adds negotiated manual inference steps for Ravi v0.5.0-alpha.1.
+With the profile-scoped Manual Inference dial mode, one eligible clockwise
+detent spends one fresh readiness ID and requests one token step. Readiness is
+single-use, never queues or accumulates credit, and only Ravi's confirmed
+committed-token count reports generated tokens. The independent
+Inference Tolerance and typing-speed dial modes keep their own controls and do
+not change one another or saved streaming pace. Existing authorization,
+revocation, legacy-client compatibility, and native streaming behavior remain
+in place.
+
+The owner reports joint physical observations with Ravi: dial-controlled token
+generation; generation interrupted when inference tolerance reached its
+threshold; live tolerance adjustment; and, after hesitation was cleared, Ravi
+waiting for a fresh manual generation request. These observations do not claim
+physical validation of disconnect handling, rapid-spin discard behavior, or
+extended manual idle intervals. The external input API remains experimental
+and manually authorized.
 
 **Physical presence. Programmable access.**
 

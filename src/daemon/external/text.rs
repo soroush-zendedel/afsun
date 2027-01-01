@@ -10,6 +10,7 @@ pub(super) struct Stream {
     pub pause_resume: bool,
     pub producer_controls: bool,
     pub producer_status: bool,
+    pub manual_step: bool,
     pub paused: bool,
     control_window: Instant,
     control_count: u8,
@@ -36,6 +37,7 @@ impl Stream {
             pause_resume: false,
             producer_controls: false,
             producer_status: false,
+            manual_step: false,
             paused: false,
             control_window: now,
             control_count: 0,
@@ -94,6 +96,9 @@ impl Stream {
         }
         if self.producer_status {
             features.push("producer_status");
+        }
+        if self.manual_step {
+            features.push("manual_step_v1");
         }
         if !features.is_empty() {
             data["features"] = json!(features);
@@ -210,6 +215,24 @@ impl Stream {
         }
         self.remaining -= 1;
         Ok(json!({"accepted":self.accepted}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn producer_control_limit_resets_at_one_second_boundary() {
+        let cfg = Config::initial().unwrap();
+        let mut stream = Stream::new(&cfg, "test-device", None);
+        let start = Instant::now();
+        stream.control_window = start;
+        for _ in 0..8 {
+            assert!(stream.allow_control(start));
+        }
+        assert!(!stream.allow_control(start + Duration::from_millis(999)));
+        assert!(stream.allow_control(start + Duration::from_secs(1)));
     }
 }
 
