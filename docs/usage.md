@@ -2629,6 +2629,23 @@ socket. Afsun reports tolerance and uncertainty as parameter percentages; it
 does not estimate them from dial turns or present them as factual correctness.
 See the [producer status wire contract](architecture/0022-native-text-streaming.md#producer-status-feedback).
 
+For Ravi's experimental manual inference protocol, configure a shared
+profile-scoped dial mode and select it for the device profile:
+
+```sh
+afsun devices profile-manual-dial-create DEVICE_ID PROFILE
+afsun devices profile-setting DEVICE_ID PROFILE dial manual-inference
+```
+
+The mode maps clockwise to `stream.token_step` and counterclockwise to
+`disabled`. The device TUI offers the same **Create Manual Inference dial mode
+for profile** setup and selection flow, including its existing conflict
+review. Center-button actions and other dial modes stay independent. Manual
+inference requires Ravi to negotiate `pause_resume`, `producer_controls`,
+`producer_status`, and `manual_step_v1` together. See the [manual inference
+wire contract](architecture/0022-native-text-streaming.md#manual-inference-steps-stage-27b-a)
+for readiness IDs, step events, confirmation semantics, and rate limits.
+
 **Owner physical check:** with the installed Ravi release and a spare device,
 configure a Fixed starting pace, launch `ravi -m model.gguf --output afsun`,
 approve the displayed request, and focus an empty editor. Generate a short

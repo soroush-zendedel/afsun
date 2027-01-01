@@ -2492,6 +2492,33 @@ fn inference_tolerance_mode_is_profile_scoped_and_preserves_typing_speed() {
 }
 
 #[test]
+fn manual_inference_mode_is_profile_scoped_with_one_unbound_direction() {
+    let (tree, id, cfg) = typing_speed_fixture();
+    let (created, added) =
+        afsun::devices::target_profile_manual_inference_mode(&cfg, &id, "work").unwrap();
+    assert!(added);
+    let mode = created
+        .profiles
+        .iter()
+        .find(|p| p.name == "work")
+        .unwrap()
+        .modes
+        .iter()
+        .find(|m| m.name == "manual-inference")
+        .unwrap();
+    assert_eq!(mode.clockwise, "stream.token_step");
+    assert_eq!(mode.counterclockwise, "disabled");
+    let (again, added) =
+        afsun::devices::target_profile_manual_inference_mode(&created, &id, "work").unwrap();
+    assert!(!added);
+    assert_eq!(
+        again.profiles[1].modes.len(),
+        created.profiles[1].modes.len()
+    );
+    drop(tree);
+}
+
+#[test]
 fn managed_typing_speed_command_selects_mode_and_cycles_with_profile_modes() {
     let (tree, id, cfg) = typing_speed_fixture();
     let path = tree.0.join("config.toml");

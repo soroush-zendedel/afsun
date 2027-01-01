@@ -67,6 +67,8 @@ enum Request {
         generation: Option<u64>,
         #[serde(default)]
         state: Option<String>,
+        #[serde(default)]
+        manual: Option<ManualStatus>,
     },
     Text {
         session: String,
@@ -96,6 +98,52 @@ enum Request {
     },
     Cancel {},
     Close {},
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ManualStatus {
+    phase: String,
+    committed: u64,
+    #[serde(default, deserialize_with = "deserialize_nonnull_option")]
+    ready_id: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_nonnull_option")]
+    last_id: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_nonnull_option")]
+    result: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_nonnull_option")]
+    tolerance_enabled: Option<bool>,
+}
+
+fn deserialize_nonnull_option<'de, D, T>(
+    deserializer: D,
+) -> std::result::Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+impl ManualStatus {
+    fn validate(&self) -> Check<()> {
+        let waiting = self.phase == "waiting";
+        if !matches!(
+            self.phase.as_str(),
+            "waiting" | "blocked" | "generating" | "output" | "idle"
+        ) || self.ready_id.is_some_and(|id| id == 0)
+            || self.last_id.is_some_and(|id| id == 0)
+            || waiting != self.ready_id.is_some()
+            || self.last_id.is_some() != self.result.is_some()
+            || self
+                .result
+                .as_deref()
+                .is_some_and(|v| !matches!(v, "accepted" | "discarded"))
+        {
+            return Err("invalid_producer_status");
+        }
+        Ok(())
+    }
 }
 
 // Paths and inode numbers are connection evidence only. A quick reconnect
@@ -283,6 +331,10 @@ struct Binding {
     approval: String,
     grant: Option<Grant>,
     producer_feedback: Option<ProducerFeedback>,
+    manual_max_id: u64,
+    manual_spent: bool,
+    manual_last_id: Option<u64>,
+    manual_result: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -291,6 +343,7 @@ struct ProducerFeedback {
     uncertainty: Option<f64>,
     generation: Option<u64>,
     state: Option<String>,
+    manual: Option<ManualStatus>,
 }
 
 impl ProducerFeedback {
@@ -422,6 +475,14 @@ pub(crate) struct Status {
     pub inference_generation: Option<u64>,
     #[serde(default)]
     pub producer_state: Option<String>,
+    #[serde(default)]
+    pub manual_phase: Option<String>,
+    #[serde(default)]
+    pub manual_committed: Option<u64>,
+    #[serde(default)]
+    pub manual_last_id: Option<u64>,
+    #[serde(default)]
+    pub manual_result: Option<String>,
     pub presence: String,
     pub authorization: String,
     pub virtual_keyboard: String,
@@ -485,6 +546,15 @@ impl Status {
             }
             if let Some(generation) = self.inference_generation {
                 description.push_str(&format!("\nGeneration · {generation}"));
+            }
+        }
+        if let Some(phase) = &self.manual_phase {
+            description.push_str(&format!("\nManual inference · {phase}"));
+            if let Some(committed) = self.manual_committed {
+                description.push_str(&format!("\nGenerated tokens · {committed}"));
+            }
+            if let (Some(id), Some(result)) = (self.manual_last_id, &self.manual_result) {
+                description.push_str(&format!("\nLatest turn · {id} {result}"));
             }
         }
         description
@@ -588,6 +658,9 @@ impl Server {
             if !stream.set_paused(paused, Instant::now()) {
                 return None;
             }
+            if stream.manual_step {
+                binding.manual_spent = true;
+            }
             let state = if paused { "paused" } else { "running" };
             if let Err(error) = reply(
                 &mut client.socket,
@@ -606,6 +679,15 @@ impl Server {
             ));
         }
         if matches!(action, "tolerance_up" | "tolerance_down") {
+            if stream.manual_step
+                && !binding
+                    .producer_feedback
+                    .as_ref()
+                    .and_then(|f| f.manual.as_ref())
+                    .is_some_and(|m| m.tolerance_enabled == Some(true))
+            {
+                return None;
+            }
             if !stream.producer_controls {
                 return Some((
                     "Afsun — Producer controls unavailable",
@@ -634,6 +716,30 @@ impl Server {
             }
             // The dial event is only a request; confirmed values arrive from
             // the producer through producer_status feedback.
+            return None;
+        }
+        if action == "token_step" {
+            if !stream.manual_step || !stream.producer_controls {
+                return None;
+            }
+            let manual = binding
+                .producer_feedback
+                .as_ref()
+                .and_then(|f| f.manual.as_ref())?;
+            let ready_id = manual.ready_id?;
+            let waiting = manual.phase == "waiting";
+            if !waiting || binding.manual_spent || !stream.allow_control(Instant::now()) {
+                return None;
+            }
+            binding.manual_spent = true;
+            if let Err(error) = reply(
+                &mut client.socket,
+                Ok(
+                    json!({"event":"producer_control","control":{"type":"token_step","ready_id":ready_id}}),
+                ),
+            ) {
+                self.end(Err(error));
+            }
             return None;
         }
         let pace = stream.change_pace(action, Instant::now())?;
@@ -835,6 +941,22 @@ impl Server {
                     producer_state: binding
                         .filter(|b| b.grant.is_some())
                         .and_then(|b| b.producer_feedback.as_ref().and_then(|f| f.state.clone())),
+                    manual_phase: binding.and_then(|b| {
+                        b.producer_feedback
+                            .as_ref()?
+                            .manual
+                            .as_ref()
+                            .map(|m| m.phase.clone())
+                    }),
+                    manual_committed: binding.and_then(|b| {
+                        b.producer_feedback
+                            .as_ref()?
+                            .manual
+                            .as_ref()
+                            .map(|m| m.committed)
+                    }),
+                    manual_last_id: binding.and_then(|b| b.manual_last_id),
+                    manual_result: binding.and_then(|b| b.manual_result.clone()),
                     last_cleanup: self.cleanup.get(&device).cloned(),
                     device,
                     enabled,
@@ -1055,6 +1177,10 @@ impl Server {
                 stream.pause_resume = features.iter().any(|f| f == "pause_resume");
                 stream.producer_controls = features.iter().any(|f| f == "producer_controls");
                 stream.producer_status = features.iter().any(|f| f == "producer_status");
+                stream.manual_step = features.iter().any(|f| f == "manual_step_v1")
+                    && stream.pause_resume
+                    && stream.producer_controls
+                    && stream.producer_status;
                 stream
             });
             let link = if let Some(address) = presence.bluetooth.clone() {
@@ -1089,6 +1215,10 @@ impl Server {
                 approval: approval.clone(),
                 grant: None,
                 producer_feedback: None,
+                manual_max_id: 0,
+                manual_spent: false,
+                manual_last_id: None,
+                manual_result: None,
             });
             return reply(&mut client.socket, Ok(json!({"pending":approval})));
         }
@@ -1118,6 +1248,7 @@ impl Server {
                     uncertainty,
                     generation,
                     state,
+                    manual,
                 } => {
                     if id != *session {
                         return Err("stale_session");
@@ -1125,11 +1256,38 @@ impl Server {
                     if !stream.producer_status {
                         return Err("producer_status_not_negotiated");
                     }
+                    if manual.is_some() && !stream.manual_step {
+                        return Err("manual_step_not_negotiated");
+                    }
+                    if let Some(manual) = &manual {
+                        manual.validate()?;
+                    } else if stream.manual_step {
+                        b.manual_spent = true;
+                    }
+                    let manual = manual.or_else(|| {
+                        if !stream.manual_step {
+                            return None;
+                        }
+                        let mut latest = b
+                            .producer_feedback
+                            .as_ref()
+                            .and_then(|f| f.manual.clone())?;
+                        latest.tolerance_enabled = None;
+                        Some(latest)
+                    });
                     let feedback = ProducerFeedback {
                         tolerance,
                         uncertainty,
                         generation,
-                        state,
+                        state: manual
+                            .as_ref()
+                            .map(|m| match m.phase.as_str() {
+                                "waiting" | "blocked" => "paused".into(),
+                                "generating" | "output" => "generating".into(),
+                                _ => "idle".into(),
+                            })
+                            .or(state),
+                        manual,
                     };
                     feedback.validate()?;
                     let mut body = format!("{:.0}%", feedback.tolerance * 100.0);
@@ -1146,8 +1304,51 @@ impl Server {
                             }
                         ));
                     }
+                    if let Some(manual) = &feedback.manual {
+                        if let Some(id) = manual.ready_id {
+                            if id < b.manual_max_id {
+                                return Err("invalid_producer_status");
+                            }
+                            if id > b.manual_max_id {
+                                b.manual_max_id = id;
+                                b.manual_spent = false;
+                            }
+                        } else {
+                            b.manual_spent = true;
+                        }
+                        if let (Some(id), Some(result)) = (manual.last_id, manual.result.as_deref())
+                        {
+                            if b.manual_last_id.is_some_and(|old_id| id < old_id)
+                                || (b.manual_last_id == Some(id)
+                                    && b.manual_result.as_deref() == Some("accepted")
+                                    && result != "accepted")
+                            {
+                                return Err("invalid_producer_status");
+                            }
+                            b.manual_last_id = Some(id);
+                            b.manual_result = Some(result.into());
+                            if result == "accepted" && id == b.manual_max_id {
+                                b.manual_spent = true;
+                            }
+                        }
+                        body = format!("Manual Inference\nGenerated tokens: {}", manual.committed);
+                        if manual.phase == "waiting" && !b.manual_spent {
+                            body = format!(
+                                "Manual Inference\nReady for next token\nGenerated tokens: {}",
+                                manual.committed
+                            );
+                        }
+                        if manual.result.as_deref() == Some("discarded") {
+                            body = format!(
+                                "Manual Inference\nWaiting — turn discarded\nGenerated tokens: {}",
+                                manual.committed
+                            );
+                        }
+                        feedback_notice = Some(("Afsun — Manual Inference".into(), body));
+                    } else {
+                        feedback_notice = Some(("Afsun — Inference Tolerance".into(), body));
+                    }
                     b.producer_feedback = Some(feedback);
-                    feedback_notice = Some(("Afsun — Inference Tolerance".into(), body));
                     json!({"accepted":true})
                 }
                 Request::Capabilities { session: id } | Request::Text { session: id, .. }

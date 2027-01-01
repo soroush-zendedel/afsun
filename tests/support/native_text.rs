@@ -876,3 +876,93 @@ fn producer_status_rejects_unnegotiated_wrong_session_and_malformed_values() {
     assert_eq!(result["error"], "invalid_producer_status");
     assert!(h.server.feedback_notice.is_none());
 }
+
+#[test]
+fn manual_step_uses_single_fresh_ready_id_and_status_is_strict() {
+    let mut h = Harness::new(false);
+    h.settings().default_device = true;
+    let pending = h.request(json!({"v":1,"op":"open","capability":"text","features":["pause_resume","producer_controls","producer_status","manual_step_v1"]}));
+    h.server
+        .approve(&h.cfg, &h.id, pending["pending"].as_str().unwrap())
+        .unwrap();
+    let grant = h.read();
+    assert_eq!(
+        grant["features"],
+        json!([
+            "pause_resume",
+            "producer_controls",
+            "producer_status",
+            "manual_step_v1"
+        ])
+    );
+    let session = grant["session"].as_str().unwrap();
+    let status = json!({"v":1,"op":"producer_status","session":session,"tolerance":0.66,"state":"paused","manual":{"phase":"waiting","committed":6,"ready_id":7}});
+    assert_eq!(h.request(status.clone())["accepted"], true);
+    assert!(h.server.rhythm_action("token_step").is_none());
+    assert_eq!(
+        h.read()["control"],
+        json!({"type":"token_step","ready_id":7})
+    );
+    assert!(h.server.rhythm_action("token_step").is_none());
+    // Repeated snapshots are idempotent and cannot restore the spent opportunity.
+    h.request(status);
+    assert!(h.server.rhythm_action("token_step").is_none());
+    let malformed = h.request(json!({"v":1,"op":"producer_status","session":session,"tolerance":0.66,"manual":{"phase":"waiting","committed":6,"ready_id":null,"unexpected":true}}));
+    assert_eq!(malformed["error"], "invalid_request");
+}
+
+#[test]
+fn manual_status_requires_full_negotiation_and_tolerance_opt_in() {
+    let mut h = Harness::new(false);
+    h.settings().default_device = true;
+    let pending = h.request(json!({"v":1,"op":"open","capability":"text","features":["producer_controls","producer_status","manual_step_v1"]}));
+    h.server
+        .approve(&h.cfg, &h.id, pending["pending"].as_str().unwrap())
+        .unwrap();
+    let grant = h.read();
+    assert_eq!(
+        grant["features"],
+        json!(["producer_controls", "producer_status"])
+    );
+    let session = grant["session"].as_str().unwrap();
+    let rejected = h.request(json!({"v":1,"op":"producer_status","session":session,"tolerance":0.5,"manual":{"phase":"idle","committed":0}}));
+    assert_eq!(rejected["error"], "manual_step_not_negotiated");
+}
+
+#[test]
+fn manual_pause_requires_new_readiness_and_tolerance_is_opt_in() {
+    let mut h = Harness::new(false);
+    h.settings().default_device = true;
+    let pending = h.request(json!({"v":1,"op":"open","capability":"text","features":["pause_resume","producer_controls","producer_status","manual_step_v1"]}));
+    h.server
+        .approve(&h.cfg, &h.id, pending["pending"].as_str().unwrap())
+        .unwrap();
+    let session = h.read()["session"].as_str().unwrap().to_owned();
+    let status = |ready_id, tolerance_enabled| json!({"v":1,"op":"producer_status","session":session,"tolerance":0.5,"manual":{"phase":"waiting","committed":0,"ready_id":ready_id,"tolerance_enabled":tolerance_enabled}});
+    h.request(status(1, false));
+    h.server.rhythm_action("tolerance_up");
+    assert!(h.server.rhythm_action("token_step").is_none());
+    assert_eq!(h.read()["control"]["type"], "token_step");
+    h.server.rhythm_action("pause");
+    let _ = h.read();
+    h.server.rhythm_action("resume");
+    let _ = h.read();
+    h.request(status(1, true));
+    assert!(h.server.rhythm_action("token_step").is_none());
+    h.request(status(2, true));
+    h.server.rhythm_action("tolerance_up");
+    assert_eq!(h.read()["control"]["type"], "inference_tolerance");
+    assert!(h.server.rhythm_action("token_step").is_none());
+    assert_eq!(h.read()["control"]["ready_id"], 2);
+    for _ in 0..5 {
+        assert!(h.server.rhythm_action("tolerance_down").is_none());
+        assert_eq!(h.read()["control"]["type"], "inference_tolerance");
+    }
+    assert!(
+        h.server
+            .rhythm_action("tolerance_down")
+            .unwrap()
+            .0
+            .contains("limited")
+    );
+}

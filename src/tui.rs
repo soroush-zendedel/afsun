@@ -2143,8 +2143,14 @@ fn device_profiles_screen(row: &DeviceRow) -> Result<()> {
     }
 }
 
-fn profile_dial_mode_setup(row: &DeviceRow, inference_tolerance: bool) -> Result<()> {
-    let (label, mode, command) = if inference_tolerance {
+fn profile_dial_mode_setup(row: &DeviceRow, inference_tolerance: bool, manual: bool) -> Result<()> {
+    let (label, mode, command) = if manual {
+        (
+            "Manual Inference",
+            afsun::devices::MANUAL_INFERENCE_DIAL_MODE,
+            "profile-manual-dial-create",
+        )
+    } else if inference_tolerance {
         (
             "Inference Tolerance",
             afsun::devices::INFERENCE_TOLERANCE_DIAL_MODE,
@@ -2180,7 +2186,12 @@ fn profile_dial_mode_setup(row: &DeviceRow, inference_tolerance: bool) -> Result
     choices.push("Cancel".into());
     let Some(index) = menu(
         &format!("Create {label} dial mode"),
-        if inference_tolerance {
+        if manual {
+            format!(
+                "Add actions to one shared profile for {}. Clockwise: stream.token_step. Counterclockwise: unbound. Existing modes and bindings stay in place.",
+                row.name
+            )
+        } else if inference_tolerance {
             format!(
                 "Add actions to one shared profile for {}. Clockwise: stream.tolerance_up. Counterclockwise: stream.tolerance_down. Existing modes and bindings stay in place.",
                 row.name
@@ -2288,6 +2299,7 @@ fn device_settings_screen(row: &DeviceRow) -> Result<()> {
         options.push("Select dial mode".into());
         options.push("Create Typing Speed dial mode for profile".into());
         options.push("Create Inference Tolerance dial mode for profile".into());
+        options.push("Create Manual Inference dial mode for profile".into());
     }
     if remote || row.driver.as_deref() == Some(afsun::hardware::mouse::Mouse::ID) {
         options.push("Configure reversal filter".into());
@@ -2315,11 +2327,15 @@ fn device_settings_screen(row: &DeviceRow) -> Result<()> {
                 Err(error) => show("Device setting failed", error.to_string()),
             },
             "Create Typing Speed dial mode for profile" => {
-                profile_dial_mode_setup(row, false)?;
+                profile_dial_mode_setup(row, false, false)?;
                 return Ok(());
             }
             "Create Inference Tolerance dial mode for profile" => {
-                profile_dial_mode_setup(row, true)?;
+                profile_dial_mode_setup(row, true, false)?;
+                return Ok(());
+            }
+            "Create Manual Inference dial mode for profile" => {
+                profile_dial_mode_setup(row, false, true)?;
                 return Ok(());
             }
             "Configure reversal filter" => {
