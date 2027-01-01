@@ -263,11 +263,35 @@ send failure ends the session. Cancellation, disconnect, physical revocation,
 authorization revocation and daemon shutdown discard the grant; controls
 cannot cross a session boundary. Reconnection still requires fresh approval.
 
-No producer status notification is required for tolerance controls: the
-producer applies each received direction according to its own policy. If a
-future control needs status reporting, it must define a bounded enum or
-integer field in this envelope's protocol extension and validate it at both
-ends; free-form producer commands or status strings are not supported.
+### Producer status feedback
+
+Producer status feedback is a separate optional feature named
+`producer_status`; it does not imply `producer_controls` or `pause_resume`.
+The producer opts in on `open`, and the authorized grant echoes the feature.
+An opted-in producer reports only values it has confirmed as active using a
+normal request/reply line on the same socket:
+
+```json
+{"v":1,"op":"producer_status","session":"SESSION","tolerance":0.7,"uncertainty":0.6917,"generation":42,"state":"generating"}
+```
+
+`session` must match the active grant. `tolerance` is required and is a JSON
+number from 0 through 1 inclusive. `uncertainty`, when present, has the same
+range. `generation` is an optional unsigned 64-bit integer. `state` is
+optional and is exactly `generating`, `paused`, or `idle`. Omit unavailable
+optional fields. The complete newline-terminated JSON request is limited to
+the existing 2048-byte message bound; unknown fields are rejected. The daemon
+replies `{"v":1,"ok":true,"accepted":true}` after accepting the report.
+Invalid values, stale sessions, or reporting without negotiated support are
+rejected and end the connection through normal session cleanup.
+
+The daemon displays the reported tolerance as a percentage, optionally with
+uncertainty and state, and exposes the latest report in active external
+session status. Percentages describe producer parameters, not factual
+correctness. Afsun does not predict a value from dial controls. Updates share
+the `inference-tolerance` replacement key, so rapid reports replace and
+coalesce in the existing notification path. Feedback is memory-only and is
+discarded on cancellation, revocation, disconnection, or session termination.
 
 The profile-scoped `inference-tolerance` dial mode maps clockwise to
 `stream.tolerance_up` and counterclockwise to `stream.tolerance_down`. It is

@@ -58,6 +58,16 @@ enum Request {
         #[serde(default)]
         features: Vec<String>,
     },
+    ProducerStatus {
+        session: String,
+        tolerance: f64,
+        #[serde(default)]
+        uncertainty: Option<f64>,
+        #[serde(default)]
+        generation: Option<u64>,
+        #[serde(default)]
+        state: Option<String>,
+    },
     Text {
         session: String,
         text: String,
@@ -272,6 +282,30 @@ struct Binding {
     presence: Presence,
     approval: String,
     grant: Option<Grant>,
+    producer_feedback: Option<ProducerFeedback>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ProducerFeedback {
+    tolerance: f64,
+    uncertainty: Option<f64>,
+    generation: Option<u64>,
+    state: Option<String>,
+}
+
+impl ProducerFeedback {
+    fn validate(&self) -> Check<()> {
+        if !(0.0..=1.0).contains(&self.tolerance)
+            || self.uncertainty.is_some_and(|v| !(0.0..=1.0).contains(&v))
+            || self
+                .state
+                .as_deref()
+                .is_some_and(|s| !matches!(s, "generating" | "paused" | "idle"))
+        {
+            return Err("invalid_producer_status");
+        }
+        Ok(())
+    }
 }
 
 // Diagnostic only. Neither a PID nor the socket owner's UID grants access.
@@ -380,6 +414,14 @@ pub(crate) struct Status {
     pub effective_pace: Option<Pace>,
     #[serde(default)]
     pub pace_temporary: bool,
+    #[serde(default)]
+    pub inference_tolerance: Option<f64>,
+    #[serde(default)]
+    pub inference_uncertainty: Option<f64>,
+    #[serde(default)]
+    pub inference_generation: Option<u64>,
+    #[serde(default)]
+    pub producer_state: Option<String>,
     pub presence: String,
     pub authorization: String,
     pub virtual_keyboard: String,
@@ -391,7 +433,7 @@ pub(crate) struct Status {
 
 impl Status {
     pub fn describe(&self) -> String {
-        format!(
+        let mut description = format!(
             "External access · {}\nPhysical presence · {}\nAuthorization · {}{}\nVirtual keyboard · {}\nExternal sessions · {}{}\nStreaming · {}{}\nRequest · {} · in flight {} characters",
             if self.enabled {
                 "keyboard allowed"
@@ -429,7 +471,23 @@ impl Status {
                 None => self.capability.clone().unwrap_or_else(|| "none".into()),
             },
             self.pending_chars
-        )
+        );
+        if let Some(tolerance) = self.inference_tolerance {
+            description.push_str(&format!(
+                "\nInference tolerance · {:.0}%",
+                tolerance * 100.0
+            ));
+            if let Some(uncertainty) = self.inference_uncertainty {
+                description.push_str(&format!("\nUncertainty · {:.2}%", uncertainty * 100.0));
+            }
+            if let Some(state) = &self.producer_state {
+                description.push_str(&format!("\nProducer state · {state}"));
+            }
+            if let Some(generation) = self.inference_generation {
+                description.push_str(&format!("\nGeneration · {generation}"));
+            }
+        }
+        description
     }
 }
 
@@ -472,6 +530,7 @@ pub(super) struct Server {
     window: Instant,
     remaining: u32,
     pub notice: Option<&'static str>,
+    pub feedback_notice: Option<(String, String)>,
 }
 
 impl Default for Server {
@@ -488,6 +547,7 @@ impl Default for Server {
             window: Instant::now(),
             remaining: REQUESTS,
             notice: None,
+            feedback_notice: None,
         }
     }
 }
@@ -572,7 +632,9 @@ impl Server {
                 self.end(Err(error));
                 return None;
             }
-            return Some(("Afsun — Inference tolerance", direction.into()));
+            // The dial event is only a request; confirmed values arrive from
+            // the producer through producer_status feedback.
+            return None;
         }
         let pace = stream.change_pace(action, Instant::now())?;
         if pace == Pace::Native {
@@ -656,6 +718,7 @@ impl Server {
     }
 
     fn end(&mut self, result: Check<Value>) {
+        self.feedback_notice = None;
         let detected_monotonic_ns = monotonic_ns();
         let Some(mut client) = self.client.take() else {
             return;
@@ -760,6 +823,18 @@ impl Server {
                         .filter(|b| b.grant.is_some())
                         .and_then(|b| b.stream.as_ref())
                         .is_some_and(Stream::pace_temporary),
+                    inference_tolerance: binding
+                        .filter(|b| b.grant.is_some())
+                        .and_then(|b| b.producer_feedback.as_ref().map(|f| f.tolerance)),
+                    inference_uncertainty: binding
+                        .filter(|b| b.grant.is_some())
+                        .and_then(|b| b.producer_feedback.as_ref().and_then(|f| f.uncertainty)),
+                    inference_generation: binding
+                        .filter(|b| b.grant.is_some())
+                        .and_then(|b| b.producer_feedback.as_ref().and_then(|f| f.generation)),
+                    producer_state: binding
+                        .filter(|b| b.grant.is_some())
+                        .and_then(|b| b.producer_feedback.as_ref().and_then(|f| f.state.clone())),
                     last_cleanup: self.cleanup.get(&device).cloned(),
                     device,
                     enabled,
@@ -979,6 +1054,7 @@ impl Server {
                 let mut stream = Stream::new(cfg, &device, layout);
                 stream.pause_resume = features.iter().any(|f| f == "pause_resume");
                 stream.producer_controls = features.iter().any(|f| f == "producer_controls");
+                stream.producer_status = features.iter().any(|f| f == "producer_status");
                 stream
             });
             let link = if let Some(address) = presence.bluetooth.clone() {
@@ -1012,6 +1088,7 @@ impl Server {
                 presence,
                 approval: approval.clone(),
                 grant: None,
+                producer_feedback: None,
             });
             return reply(&mut client.socket, Ok(json!({"pending":approval})));
         }
@@ -1032,8 +1109,47 @@ impl Server {
         let client = self.client.as_mut().unwrap();
         let b = client.binding.as_mut().unwrap();
         if let Some(stream) = &mut b.stream {
+            let mut feedback_notice = None;
             let session = &b.grant.as_ref().unwrap().session;
             let response = match request {
+                Request::ProducerStatus {
+                    session: id,
+                    tolerance,
+                    uncertainty,
+                    generation,
+                    state,
+                } => {
+                    if id != *session {
+                        return Err("stale_session");
+                    }
+                    if !stream.producer_status {
+                        return Err("producer_status_not_negotiated");
+                    }
+                    let feedback = ProducerFeedback {
+                        tolerance,
+                        uncertainty,
+                        generation,
+                        state,
+                    };
+                    feedback.validate()?;
+                    let mut body = format!("{:.0}%", feedback.tolerance * 100.0);
+                    if let Some(value) = feedback.uncertainty {
+                        body.push_str(&format!("\nUncertainty: {:.2}%", value * 100.0));
+                    }
+                    if let Some(state) = &feedback.state {
+                        body.push_str(&format!(
+                            "\n{}",
+                            match state.as_str() {
+                                "generating" => "Generating",
+                                "paused" => "Paused",
+                                _ => "Idle",
+                            }
+                        ));
+                    }
+                    b.producer_feedback = Some(feedback);
+                    feedback_notice = Some(("Afsun — Inference Tolerance".into(), body));
+                    json!({"accepted":true})
+                }
                 Request::Capabilities { session: id } | Request::Text { session: id, .. }
                     if id != *session =>
                 {
@@ -1045,7 +1161,11 @@ impl Server {
                 Request::Text { text, .. } => stream.accept(&text, Instant::now())?,
                 _ => return Err("capability_denied"),
             };
-            return reply(&mut client.socket, Ok(response));
+            let result = reply(&mut client.socket, Ok(response));
+            if result.is_ok() {
+                self.feedback_notice = feedback_notice;
+            }
+            return result;
         }
         let data = client
             .binding

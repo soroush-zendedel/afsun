@@ -9,6 +9,7 @@ pub(super) struct Stream {
     pub settings: Settings,
     pub pause_resume: bool,
     pub producer_controls: bool,
+    pub producer_status: bool,
     pub paused: bool,
     control_window: Instant,
     control_count: u8,
@@ -34,6 +35,7 @@ impl Stream {
         Self {
             pause_resume: false,
             producer_controls: false,
+            producer_status: false,
             paused: false,
             control_window: now,
             control_count: 0,
@@ -89,6 +91,9 @@ impl Stream {
         }
         if self.producer_controls {
             features.push("producer_controls");
+        }
+        if self.producer_status {
+            features.push("producer_status");
         }
         if !features.is_empty() {
             data["features"] = json!(features);

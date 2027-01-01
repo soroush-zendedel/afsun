@@ -2622,6 +2622,13 @@ for output completion before continuing generation. An unrelated producer
 must cooperate with cancellation; Afsun does not automatically stop every
 producer's computation.
 
+For confirmed inference feedback, Ravi may negotiate the optional
+`producer_status` feature and report its actual active tolerance, pending
+uncertainty, generation number, and state on the same authorized session
+socket. Afsun reports tolerance and uncertainty as parameter percentages; it
+does not estimate them from dial turns or present them as factual correctness.
+See the [producer status wire contract](architecture/0022-native-text-streaming.md#producer-status-feedback).
+
 **Owner physical check:** with the installed Ravi release and a spare device,
 configure a Fixed starting pace, launch `ravi -m model.gguf --output afsun`,
 approve the displayed request, and focus an empty editor. Generate a short
