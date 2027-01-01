@@ -226,3 +226,73 @@ handling. Afsun does not suspend external inference processes. Producers
 should opt in only when these behaviors are implemented; an older daemon may
 reject the new open field, requiring a fresh legacy connection and
 authorization.
+
+## Producer inference controls (Stage 26F-A)
+
+Producer control support is an optional open feature named
+`producer_controls`. A producer opts in on the existing text-session socket:
+
+```json
+{"v":1,"op":"open","capability":"text","features":["producer_controls"]}
+```
+
+Only the authorized grant reply echoes `producer_controls`; a pending reply
+does not grant it. Unknown features remain ignored. Without this feature the
+daemon emits no producer-control frames, and legacy request/reply behavior is
+unchanged. This feature does not imply or alter `pause_resume`.
+
+The only initial control types are `inference_tolerance` with direction `up`
+or `down`. A dial action produces one unsolicited frame on the same socket:
+
+```json
+{"v":1,"ok":true,"event":"producer_control","control":{"type":"inference_tolerance","direction":"up"}}
+```
+
+Frames are written in daemon poll-thread action order, relative to other
+unsolicited session events. They can arrive while the producer is idle between
+chunks or while the stream is paused. Afsun never puts these controls in the
+text slot, synthesizes keys, or changes typing pace. Ravi owns tolerance
+interpretation, step size, validation and inference state. Future controls
+extend `control.type` and its validated payload; they use this same envelope
+and socket. Token-step generation is not part of this contract.
+
+To bound bursts and prevent stale delayed adjustments, Afsun emits controls
+immediately and allows at most eight events in a one-second session window.
+Further dial turns in that window are discarded, not queued or replayed. A
+send failure ends the session. Cancellation, disconnect, physical revocation,
+authorization revocation and daemon shutdown discard the grant; controls
+cannot cross a session boundary. Reconnection still requires fresh approval.
+
+### Producer status feedback
+
+Producer status feedback is a separate optional feature named
+`producer_status`; it does not imply `producer_controls` or `pause_resume`.
+The producer opts in on `open`, and the authorized grant echoes the feature.
+An opted-in producer reports only values it has confirmed as active using a
+normal request/reply line on the same socket:
+
+```json
+{"v":1,"op":"producer_status","session":"SESSION","tolerance":0.7,"uncertainty":0.6917,"generation":42,"state":"generating"}
+```
+
+`session` must match the active grant. `tolerance` is required and is a JSON
+number from 0 through 1 inclusive. `uncertainty`, when present, has the same
+range. `generation` is an optional unsigned 64-bit integer. `state` is
+optional and is exactly `generating`, `paused`, or `idle`. Omit unavailable
+optional fields. The complete newline-terminated JSON request is limited to
+the existing 2048-byte message bound; unknown fields are rejected. The daemon
+replies `{"v":1,"ok":true,"accepted":true}` after accepting the report.
+Invalid values, stale sessions, or reporting without negotiated support are
+rejected and end the connection through normal session cleanup.
+
+The daemon displays the reported tolerance as a percentage, optionally with
+uncertainty and state, and exposes the latest report in active external
+session status. Percentages describe producer parameters, not factual
+correctness. Afsun does not predict a value from dial controls. Updates share
+the `inference-tolerance` replacement key, so rapid reports replace and
+coalesce in the existing notification path. Feedback is memory-only and is
+discarded on cancellation, revocation, disconnection, or session termination.
+
+The profile-scoped `inference-tolerance` dial mode maps clockwise to
+`stream.tolerance_up` and counterclockwise to `stream.tolerance_down`. It is
+independent of `typing-speed` and does not change saved streaming pace.

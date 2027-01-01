@@ -1755,6 +1755,7 @@ pub fn target_profile_setting_edit(
 }
 
 pub const TYPING_SPEED_DIAL_MODE: &str = "typing-speed";
+pub const INFERENCE_TOLERANCE_DIAL_MODE: &str = "inference-tolerance";
 
 /// Add the standard streaming pace dial to one shared profile without
 /// changing any of its existing modes or device bindings.
@@ -1763,6 +1764,42 @@ pub fn target_profile_typing_speed_mode(
     id: &str,
     profile_name: &str,
 ) -> Result<(Config, bool)> {
+    target_profile_dial_mode(
+        cfg,
+        id,
+        profile_name,
+        TYPING_SPEED_DIAL_MODE,
+        "stream.speed_up",
+        "stream.speed_down",
+        "Typing Speed",
+    )
+}
+
+pub fn target_profile_inference_tolerance_mode(
+    cfg: &Config,
+    id: &str,
+    profile_name: &str,
+) -> Result<(Config, bool)> {
+    target_profile_dial_mode(
+        cfg,
+        id,
+        profile_name,
+        INFERENCE_TOLERANCE_DIAL_MODE,
+        "stream.tolerance_up",
+        "stream.tolerance_down",
+        "Inference Tolerance",
+    )
+}
+
+fn target_profile_dial_mode(
+    cfg: &Config,
+    id: &str,
+    profile_name: &str,
+    mode_name: &str,
+    clockwise: &str,
+    counterclockwise: &str,
+    label: &str,
+) -> Result<(Config, bool)> {
     let saved = cfg
         .devices
         .iter()
@@ -1770,7 +1807,7 @@ pub fn target_profile_typing_speed_mode(
         .find(|device| device.id == id)
         .ok_or("device is not saved")?;
     if saved.driver != RemoteDriver::ID && saved.driver != RemoteDriver::BLUETOOTH_ID {
-        return Err("Typing Speed dial mode requires a remote with a dial".into());
+        return Err(format!("{label} dial mode requires a remote with a dial").into());
     }
     if !saved.profile_order.is_empty()
         && !saved.profile_order.iter().any(|name| name == profile_name)
@@ -1783,25 +1820,19 @@ pub fn target_profile_typing_speed_mode(
         .iter_mut()
         .find(|profile| profile.name == profile_name)
         .ok_or("unknown profile")?;
-    if let Some(existing) = profile
-        .modes
-        .iter()
-        .find(|mode| mode.name == TYPING_SPEED_DIAL_MODE)
-    {
-        if existing.clockwise == "stream.speed_up"
-            && existing.counterclockwise == "stream.speed_down"
-        {
+    if let Some(existing) = profile.modes.iter().find(|mode| mode.name == mode_name) {
+        if existing.clockwise == clockwise && existing.counterclockwise == counterclockwise {
             return Ok((cfg.clone(), false));
         }
         return Err(format!(
-            "{TYPING_SPEED_DIAL_MODE} already exists in profile {profile_name} with customized actions; it was preserved. Rename or edit that mode explicitly before retrying."
+            "{mode_name} already exists in profile {profile_name} with customized actions; it was preserved. Rename or edit that mode explicitly before retrying."
         )
         .into());
     }
     profile.modes.push(Mode {
-        name: TYPING_SPEED_DIAL_MODE.into(),
-        clockwise: "stream.speed_up".into(),
-        counterclockwise: "stream.speed_down".into(),
+        name: mode_name.into(),
+        clockwise: clockwise.into(),
+        counterclockwise: counterclockwise.into(),
     });
     next.validate()?;
     Ok((next, true))
@@ -2593,6 +2624,15 @@ pub fn command_at(
                     format!("{} dial mode is already configured in profile {profile}", TYPING_SPEED_DIAL_MODE),
                     None,
                 ))
+            }
+        }
+        ["profile-inference-dial-create", key, profile] => {
+            let (next, created) = target_profile_inference_tolerance_mode(cfg, key, profile)?;
+            if created {
+                next.save(path)?;
+                Ok((format!("created {INFERENCE_TOLERANCE_DIAL_MODE} dial mode in profile {profile}"), Some(next)))
+            } else {
+                Ok((format!("{INFERENCE_TOLERANCE_DIAL_MODE} dial mode is already configured in profile {profile}"), None))
             }
         }
         ["profile-cycle", key, profile, control, "list"] => {

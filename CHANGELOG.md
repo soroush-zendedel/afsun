@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.3.0-beta.1] — The Courage Dial
+
+Give the producer a say in its inference tolerance.
+
+- Add independently negotiated `producer_controls` events for inference
+  tolerance up/down, and `producer_status` reports for confirmed producer
+  feedback.
+- Add the profile-scoped Inference Tolerance dial mode, independent of
+  typing-speed controls and saved streaming pace.
+- Show confirmed tolerance feedback in external-session status and coalesced
+  desktop notifications.
+- Preserve manual authorization, fresh approval after revocation, and legacy
+  behavior for clients that do not negotiate the features.
+- Record the owner's physical validation of live Ravi tolerance adjustment
+  and confirmation of desktop tolerance notifications. Automated protocol
+  regressions cover negotiation, validation and feedback handling; they do
+  not establish physical timing or complete hardware lifecycle behavior.
+
+See the [release notes](docs/releases/v0.3.0-beta.1.md).
+
 ## [0.2.0-beta.3] — Tea Break
 
 Sometimes the most useful thing a machine can do is wait.

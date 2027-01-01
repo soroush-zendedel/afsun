@@ -1015,6 +1015,7 @@ impl Session {
                             | "profile-repeat"
                             | "profile-setting"
                             | "profile-dial-create"
+                            | "profile-inference-dial-create"
                             | "profile-cycle"
                             | "profile-cycle-repeat"
                             | "profile-cycle-config"
@@ -1944,6 +1945,10 @@ impl Session {
             }
             if let Some(body) = self.external.notice.take() {
                 self.notifications.event("external", "Afsun", body, true);
+            }
+            if let Some((title, body)) = self.external.feedback_notice.take() {
+                self.notifications
+                    .event("inference-tolerance", &title, &body, true);
             }
             // Read ready releases and apply IPC changes before firing timers,
             // avoiding a repeat after a release already queued by the device.
